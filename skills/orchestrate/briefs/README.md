@@ -1,8 +1,11 @@
 # Standard cloud briefs
 
-`implement.md` and `repair.md` are the templates `cloud-dispatch.sh briefs install` writes into a
-target repository as `.claude/briefs/K.md` (see `../roles/cloud-dispatch.md`, "Briefs in the
-repository"). Their first line carries the version, `<!-- waaagh-brief K vV ... -->`, and
+`implement.md`, `repair.md` and `review.md` are the templates `cloud-dispatch.sh briefs install`
+writes into a target repository as `.claude/briefs/K.md` (see `../roles/cloud-dispatch.md`, "Briefs
+in the repository"). A cloud routine or a Hive worker follows one from its one-line prompt
+(`payload --brief-ref K`; `repair` and `review` name the PR with `--pr`). They carry the checks
+reviews kept finding across campaigns in generic form; a repository adds its own (its redaction
+rules, budgets, registries) in its working rules, which every brief tells the session to read. Their first line carries the version, `<!-- waaagh-brief K vV ... -->`, and
 `briefs check` compares an installed copy's version with the template's: that version is how a cloud
 session's repository learns its copy is outdated.
 

@@ -1,6 +1,6 @@
 {
   "name": "waaagh",
-  "description": "Run a repository's delivery loop with parallel agents: plan from the issue tracker, implement in isolated Claude subagent lanes (Sonnet for routine work, Opus for judgment), review with an independent Opus reviewer, merge through guarded scripts, and verify what merged.",
+  "description": "Run a repository's delivery loop with parallel agents: plan from the issue tracker, implement in isolated Claude subagent lanes (Sonnet for routine work, Opus for judgment), review with an independent Opus reviewer, merge through guarded scripts, and verify what merged. Hive workers and Claude cloud routines can take cloud-ready work alongside the local lanes.",
   "author": {
     "name": "Jason Pearson",
     "url": "https://github.com/kaeawc"
@@ -8,5 +8,5 @@
   "homepage": "https://github.com/kaeawc/waaagh",
   "repository": "https://github.com/kaeawc/waaagh",
   "license": "MIT",
-  "keywords": ["orchestration", "agents", "pull-requests", "merge-queue", "issue-triage", "sdlc"]
+  "keywords": ["orchestration", "agents", "pull-requests", "merge-queue", "issue-triage", "sdlc", "hive", "cloud-agents"]
 }

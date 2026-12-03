@@ -62,7 +62,7 @@ message() { jq -r '.job_config.ccr.events[0].data.message' <<<"$1"; }
   mkdir -p "$CO"
   run cd_ briefs install --dir "$CO" --base main --gates "$GATES"
   [ "$status" -eq 0 ]
-  for k in implement repair; do
+  for k in implement repair review; do
     bytes=$(wc -c <"$CO/.claude/briefs/$k.md")
     echo "$k brief: $bytes bytes installed, cap $BRIEF_CAP"
     # 400 bytes is a short rule or two: adding one must not force rewording other steps (#239).

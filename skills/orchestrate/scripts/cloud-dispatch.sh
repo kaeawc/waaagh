@@ -4,18 +4,19 @@
 # RemoteTrigger, and its one GitHub write is the REPAIR-START marker of record --kind repair
 # (repair-writer.sh mark); it keeps the todo queue and the dispatch ledger (both survive
 # compaction), renders the short per-issue brief, builds the create payload, and paces creates.
-# The standard briefs can instead live in the target repository (.claude/briefs/implement.md and
-# repair.md, versioned and changed by PR); the dispatched prompt is then one line (--brief-ref).
+# The standard briefs can instead live in the target repository (.claude/briefs/implement.md,
+# repair.md and review.md, versioned and changed by PR); the dispatched prompt is then one line
+# (--brief-ref).
 #
 # Usage: cloud-dispatch.sh queue add|drop N... [--no-blocker-check] [--repo OWNER/REPO]
 #        cloud-dispatch.sh queue list [--repo OWNER/REPO]
 #        cloud-dispatch.sh next [--count K] [--repo OWNER/REPO]
 #        cloud-dispatch.sh fixtures --issue N [--require] [--repo OWNER/REPO]
 #        cloud-dispatch.sh brief --issue N [--base B] [--gates TEXT] [--fixtures REFS] [--repo R]
-#                          [--brief-ref implement|repair [--pr P]] [--branch B] [--note TEXT]
+#                          [--brief-ref implement|repair|review [--pr P]] [--branch B] [--note TEXT]
 #        cloud-dispatch.sh payload --issue N --env ENV_ID --source URL [--model M] [--at EPOCH]
 #                          [--base B] [--gates TEXT] [--fixtures REFS|none] [--lead S]
-#                          [--stagger S] [--brief-ref implement|repair [--pr P]] [--no-blocker-check]
+#                          [--stagger S] [--brief-ref implement|repair|review [--pr P]] [--no-blocker-check]
 #                          [--branch B] [--note TEXT] [--repo R]
 #        cloud-dispatch.sh briefs install [--dir D] [--kind K] [--base B] [--gates TEXT] [--force]
 #        cloud-dispatch.sh briefs check [--dir D | --remote] [--kind K] [--base B] [--repo R]
@@ -51,7 +52,8 @@
 #               template without that placeholder gets it appended). With --brief-ref it prints
 #               the one-line prompt instead: "Follow .claude/briefs/implement.md for issue #N
 #               (branch work/N-auto)." (repair: "... repair.md for PR #P (issue #N, branch
-#               work/N-auto)."), plus " Fixtures: REFS (commit verbatim)." when REFS name any.
+#               work/N-auto)."; review: "... review.md for PR #P (issue #N)."), plus
+#               " Fixtures: REFS (commit verbatim)." when REFS name any.
 #               --branch B names another branch than work/N-auto (a redispatch after a stalled
 #               run, #260); --note TEXT appends "Note from an earlier run: TEXT" (what that run
 #               learned) to the brief or the one-line prompt.
@@ -68,8 +70,10 @@
 #               as the message; repair needs --pr, skips the ledger refusal, the blocker check
 #               and the fixtures check (the issue was dispatched before; its PR exists), and is
 #               refused (exit 3) while a repair is in flight on PR P (review-ledger.sh inflight).
+#               review is the same as repair: it needs --pr, skips those checks, and is refused
+#               while a repair is in flight (the head is about to move).
 #   briefs      the standard briefs kept in the target repository at .claude/briefs/K.md (K:
-#               implement, repair, or all, the default). install renders waaagh's template
+#               implement, repair, review, or all, the default). install renders waaagh's template
 #               (<state dir>/briefs/K.md if present, else ../briefs/K.md) with {{REPO}} {{BASE}}
 #               {{GATES}} filled into checkout --dir (default .) and prints "installed <path>" or
 #               "current <path>"; a different existing file is refused (exit 3) without --force.
@@ -222,9 +226,9 @@ for v in "$count" "$lead" "$stagger" "$per_minute" "$hours" "$cap" "$minutes" "$
 [[ -z "$at" ]] || is_num "$at" || usage
 [[ -z "$seconds" ]] || is_num "$seconds" || usage
 [[ -z "$pr" ]] || is_num "$pr" || usage
-case "$brief_ref" in "" | implement) ;; repair) [[ -n "$pr" ]] || usage ;; *) usage ;; esac
+case "$brief_ref" in "" | implement) ;; repair | review) [[ -n "$pr" ]] || usage ;; *) usage ;; esac
 if [[ "$cmd" == briefs ]]; then
-  case "${kind:=all}" in all) kinds="implement repair" ;; implement | repair) kinds=$kind ;; *) usage ;; esac
+  case "${kind:=all}" in all) kinds="implement repair review" ;; implement | repair | review) kinds=$kind ;; *) usage ;; esac
 else
   case "${kind:=implement}" in implement | repair) ;; *) usage ;; esac
   if [[ "$kind" == repair && -n "$issue" && -z "$pr" ]] && [[ "$cmd" == record || "$cmd" == created ]]; then
@@ -349,6 +353,8 @@ prompt_line() {
   local line b=${branch:-work/$issue-auto}
   if [[ "$brief_ref" == repair ]]; then
     line="Follow .claude/briefs/repair.md for PR #$pr (issue #$issue, branch $b)."
+  elif [[ "$brief_ref" == review ]]; then
+    line="Follow .claude/briefs/review.md for PR #$pr (issue #$issue)."
   else
     line="Follow .claude/briefs/implement.md for issue #$issue (branch $b)."
   fi
@@ -494,10 +500,10 @@ case "$cmd" in
   payload)
     need_issue
     [[ -n "$env_id" && -n "$source_arg" ]] || { echo "cloud-dispatch.sh: payload needs --env and --source" >&2; exit 2; }
-    if [[ "$brief_ref" == repair ]]; then
+    if [[ "$brief_ref" == repair || "$brief_ref" == review ]]; then
       [[ -n "$fixtures" ]] || fixtures=none
       fl=$("$here/review-ledger.sh" inflight --repo "$repo" --pr "$pr") ||
-        { echo "cloud-dispatch.sh: the review ledger could not be read; do not dispatch a repair of PR #$pr" >&2; exit 7; }
+        { echo "cloud-dispatch.sh: the review ledger could not be read; do not dispatch a $brief_ref of PR #$pr" >&2; exit 7; }
       if [[ -n "$fl" ]]; then
         echo "cloud-dispatch.sh: a repair is already in flight on PR #$pr (session $(cut -f2 <<<"$fl") since $(cut -f3 <<<"$fl"))" >&2
         exit 3
@@ -506,7 +512,7 @@ case "$cmd" in
       echo "cloud-dispatch.sh: #$issue already dispatched: $(live | awk -F'\t' -v n="$issue" '$1 == n { print $2 " at " $3 }')" >&2
       exit 3
     fi
-    if [[ "$brief_ref" != repair && "$blocker_check" == yes ]]; then check_blockers; fi
+    if [[ "$brief_ref" != repair && "$brief_ref" != review && "$blocker_check" == yes ]]; then check_blockers; fi
     if [[ -z "$fixtures" ]]; then fixtures=$(check_fixtures); fi
     if [[ -z "$at" ]]; then
       at=$((now + lead))
@@ -524,6 +530,7 @@ case "$cmd" in
     name="${repo##*/} #$issue cloud lane"
     if [[ -n "$brief_ref" ]]; then msg=$(prompt_line); else msg=$(render_brief); fi
     if [[ "$brief_ref" == repair ]]; then name="${repo##*/} #$issue cloud repair of PR #$pr"; fi
+    if [[ "$brief_ref" == review ]]; then name="${repo##*/} #$issue cloud review of PR #$pr"; fi
     jq -n --arg name "$name" --arg at "$(orch_iso "$at")" --arg env "$env_id" \
       --argjson src "$src" --arg model "$model" --arg msg "$msg" '
       {name: $name, run_once_at: $at,

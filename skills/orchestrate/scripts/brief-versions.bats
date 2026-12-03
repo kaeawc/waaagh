@@ -13,7 +13,7 @@ setup() {
   # version, so those tests hold while the real tree is mid-edit (the first test checks the real one).
   cp "$BRIEFS"/*.md "$W/"
   local k v
-  for k in implement repair; do
+  for k in implement repair review; do
     v=$(sed -n '1s/.*waaagh-brief [a-z]* v\([0-9]*\).*/\1/p' "$W/$k.md")
     printf '%s\t%s\t%s\n' "$k" "$v" "$(tail -n +2 "$W/$k.md" | git hash-object --stdin)" >>"$W/versions.tsv"
   done
@@ -56,6 +56,7 @@ bump() { # bump K: raise K.md's version by one in $W
   check_briefs "$BRIEFS"
   [ "$(grep -c '^implement	' "$BRIEFS/versions.tsv")" -ge 1 ]
   [ "$(grep -c '^repair	' "$BRIEFS/versions.tsv")" -ge 1 ]
+  [ "$(grep -c '^review	' "$BRIEFS/versions.tsv")" -ge 1 ]
 }
 
 @test "editing a brief without a bump fails and names the row to append" {

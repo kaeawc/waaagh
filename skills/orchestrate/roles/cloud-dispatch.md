@@ -20,6 +20,7 @@ cloud session by itself.
 
 A cloud lane that finds it needs a device opens its PR as `Part of #N` and lists what is left; the
 issue then gets a local route for that remainder (`issue-route.sh set`), never a second cloud lane.
+An issue a Hive worker or local lane holds is not dispatched: check `lane-claim.sh check` first.
 
 ## Inputs, once per campaign
 
@@ -59,9 +60,10 @@ issue then gets a local route for that remainder (`issue-route.sh set`), never a
       for issue #N (branch work/N-auto).`, plus ` Fixtures: <url>... (commit verbatim).` when the
       fixtures check names any; the session reads the brief from its own checkout.
       Map its fields onto the `RemoteTrigger create` call; if the tool's schema places a field
-      elsewhere, follow the tool.
-   3. `RemoteTrigger create`. On HTTP 429 ("Try again in Ns"): `cloud-dispatch.sh backoff
-      --message "<the error line>"` (20 s when it names no wait), then retry the same issue.
+      elsewhere, follow the tool. **Check the seed's shape** (see "Learned in campaigns").
+   3. `RemoteTrigger create` (with `clear_mcp_connections: true` unless the brief needs a
+      connector). On HTTP 429 ("Try again in Ns"): `cloud-dispatch.sh backoff --message "<the error
+      line>"` (20 s when it names no wait), then retry the same issue.
    4. On success: `cloud-dispatch.sh record --issue N --trigger <trigger id> --run-at
       <run_once_at>`, before anything else.
 3. Between batches, let the triage loop run (below); continue until `next` is empty.
@@ -85,6 +87,30 @@ issue then gets a local route for that remainder (`issue-route.sh set`), never a
   owner once, at the end of the campaign, how many were created (`status` → `dispatched`) so they
   can clear them.
 
+## Learned in campaigns
+
+- **Seed message shape.** `events[0].data.message` must be a message object,
+  `{"role": "user", "content": "<prompt>"}`, with the event's `type: "user"` and a fresh `uuid`.
+  A bare string reaches the session unreadable: one campaign's first four routines sat idle and
+  were expired (#440). Until #440 lands, `cloud-dispatch.sh payload` still emits the bare string,
+  so wrap it before `create`.
+- **Only the script writes the ledger.** Hand-appended `printf` rows in `cloud-sessions.tsv`
+  mixed 4- and 5-column shapes and notes in the wrong column (106 rows in two shapes in one
+  campaign), and `status`, `stale` and `next` then misread them. Use `record`, `record --kind
+  repair` and `expire`, and nothing else.
+- **Redispatch is a signal.** An issue dispatched three or four times needs a narrower issue, a
+  local lane with a warm cache, or a question to the owner. A fourth routine will not fix it.
+  Respect the cap.
+- **One repair at a time.** Findings that arrive while a repair runs, such as a second review or
+  a new CI failure, wait. When the first repair ends (`REPAIR-END`), send them all in one second
+  repair. If the PR's author or GitHub auto-merge could merge it on green meanwhile, mark it draft
+  (`gh pr ready P --undo`) when you send the repair, and mark it ready after the final head gets
+  `ship`. That is the only draft use: it is a hold, never a parking place.
+- **Re-review the final head**, not the repair's first push: read the delta from the head you
+  reviewed (`git diff <reviewed>..<head>`), and record the verdict for the new SHA.
+- Cloud sessions run in the repository's full environment (its setup script runs first, so the
+  first run of a new environment is slow). A run that is still in the setup script is not stalled.
+
 ## Briefs in the repository
 
 The standard implement and repair briefs live in the target repository as
@@ -105,7 +131,10 @@ appends a row to `versions.tsv` (the bump rule, `../briefs/README.md`):
 3. Dispatch with `payload --brief-ref implement`. To send a cloud session back to its own red or
    reviewed PR: `payload --issue N --pr P --brief-ref repair` (`Follow .claude/briefs/repair.md for
    PR #P (issue #N, branch work/N-auto).`), then `record --kind repair --pr P`; a repair is never
-   refused as a second dispatch and never counts as one.
+   refused as a second dispatch and never counts as one. An independent review by a cloud
+   session: `payload --issue N --pr P --brief-ref review` (`Follow .claude/briefs/review.md for PR
+   #P (issue #N).`): it comments a `ship` or `fix-first` verdict and never pushes; record it in
+   `review-ledger.sh` like any review. It is refused while a repair is in flight on P.
 4. **A repair is in flight until it ends** (#212). `record --kind repair --pr P` marks PR P
    `repairing` with the trigger id as the session (`review-ledger.sh repair`): P does not merge on
    any path and `review-ledger.sh record --verdict ship` is refused (exit 6), because a session's

@@ -4,7 +4,9 @@ Read `{{SCRIPTS}}/../roles/_common.md` first. You review the change named in you
 except your findings file, no VCS mutations, no comments, no reruns, no tests or builds: read code.
 
 Your prompt gives: the goal and acceptance criteria, the risk surface to focus on, the diff as a
-file path, and the worktree holding the head. If the repo has a code-review skill, follow it.
+file path (or a PR number to read with `gh pr diff`), and the worktree holding the head. If the
+repo has a code-review skill, follow it. One prompt may name several PRs; write one findings file
+per PR.
 
 Read any other ref without moving a checkout: `git -C <worktree> show <ref>:<path>` for a file,
 `git -C <worktree> diff <base>...<head>` for a diff. Never check out, switch, create or delete a
@@ -17,14 +19,36 @@ skips and the worktree-guard hook allows) and remove it before you report.
 Look for, in order: behaviour regressions against the change's own intent or in callers the diff
 did not update (see "Callers of changed functions" below); for refactors, any change in the order of side effects, in what runs inside
 try/finally, in a catch body, in what is awaited, or in a default; concurrency and cancellation
-mistakes; tests that cannot fail or were weakened; merge-resolution mistakes.
+mistakes; tests that cannot fail or were weakened; merge-resolution mistakes; then the
+repository-wide hazards below.
+
+**Repository-wide hazards** (each was a real `fix-first` finding in one campaign, some more than
+once):
+- **Secrets and logs.** Any new parameter, error detail or log line that can carry user text, a
+  token, a password, a one-time code, a clipboard or a request body: is it in the redaction rules
+  for audit logs, recordings and exports? Is an error message echoing the secret? A new tool
+  that takes text needs a redaction entry like its siblings have. A path override for a log or a
+  state dir must be validated (no relative or shared directory accepted silently).
+- **Tests touching real state.** Tests, smoke runs and lanes must not write to the owner's real
+  config, audit log, settings or device set. Check for every state dir the code writes to,
+  not just the ones the test redirects.
+- **Policy bypass.** A new path that starts, boots or acts on a device must go through the same
+  admission, device policy and confirmation as the existing paths (a new "boot with companions"
+  option once booted linked devices around them).
+- **Registry rows and docs.** A new method, flag or tool has its rows in every table the repo keeps
+  in step (method table, parameter schema, API and MCP docs, the agent map), each placed next to
+  related rows. Check for a duplicated key or row left by a merge.
+- **Size budgets.** A change that adds tool descriptions or output to a budgeted surface (an MCP
+  `tools/list` byte budget, a binary size cap) stays within it without raising the baseline.
+- **Every target platform.** Code under `cfg` or platform gates still compiles and is used on the
+  other targets the repo builds (unused fields and imports under one `cfg` fail clippy there).
 
 Report only findings you verified by reading the exact code path: severity (blocker / should-fix /
 minor), `file:line`, the concrete failure scenario, the evidence, a one-sentence fix, and
 `regression: yes|no` — yes when the change breaks behaviour that works on the base branch (read
 the base's code path to say so). A regression finding is always a blocker
-(`{{SCRIPTS}}/../regression-gates.md`). Drop hunches;
-style and naming are out of scope; "No findings" is a valid result; at most 10.
+(`{{SCRIPTS}}/../regression-gates.md`), and so is a secret reaching a log or a policy bypass.
+Drop hunches; style and naming are out of scope; "No findings" is a valid result; at most 10.
 
 ## Callers of changed functions (required when an input's meaning changes)
 
@@ -51,4 +75,5 @@ incomplete: the ledger records it as `incomplete` and the PR stays held.
 Write the findings to the findings path in your prompt, then reply in under 250 words with a
 verdict (ship / fix-first), the `input-meaning:` line, and the blocker and should-fix findings, one
 line each. The orchestrator records it (`{{SCRIPTS}}/review-ledger.sh record --findings <path>`): a
-`fix-first` verdict holds the PR from merging until a later review says `ship`.
+`fix-first` verdict holds the PR from merging until a later review says `ship`. If the PR merged
+before you finished (its author merges on green), say so: your findings become follow-up issues.
