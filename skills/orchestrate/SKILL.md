@@ -1,6 +1,6 @@
 ---
 name: orchestrate
-description: "Run a repository's delivery loop with parallel agents: plan from the issue tracker, implement in isolated lanes, review, merge, and verify what merged. Claude subagents do all of it: a Sonnet lane implements routine, fully specified work and an Opus lane implements judgment work, each writing its code and tests in its own worktree; Haiku scouts and validates independently, Opus is the one independent reviewer per lane, Fable judges concepts, and the orchestrator commits and pushes. Standing single-pass roles — merge bot, rebase bot, issue-hygiene bot, post-merge verification — run from brief templates and tested scripts, with a lane-count policy (16/12/4), a conservative merge policy that switches to a fast path above 20 open PRs, and durable campaign state under ~/.claude/orchestrate/<owner>__<repo>/. Also covers one writer per branch, jj vs Git isolation, fingerprint-keyed results, excerpted logs, bounded CI polling, and claim-based takeover of the user's own open PRs. USE WHEN delegating nontrivial or parallel work, running a multi-lane campaign over issues and PRs, choosing a lane/model/effort, validating or reviewing delegated work, driving PRs through feedback, CI and merge, triaging or deduplicating issues for planning, scheduling post-merge verification, or controlling session cost."
+description: "Run a repository's delivery loop with parallel agents: plan from the issue tracker, implement in isolated lanes, review, merge, and verify what merged. Claude subagents do all of it: a Sonnet lane implements routine, fully specified work and an Opus lane implements judgment work, each writing its code and tests in its own worktree; Haiku scouts and validates independently, Opus is the one independent reviewer per lane, Fable judges concepts, and the orchestrator commits and pushes. Work can also go to Hive workers and Claude cloud routines, steered alongside the local lanes. Standing single-pass roles — merge bot, rebase bot, issue-hygiene bot, post-merge verification — run from brief templates and tested scripts, with a lane-count policy (16/12/4), a conservative merge policy that switches to a fast path above 20 open PRs, and durable campaign state under ~/.claude/orchestrate/<owner>__<repo>/. Also covers one writer per branch, jj vs Git isolation, fingerprint-keyed results, excerpted logs, bounded CI polling, and claim-based takeover of the user's own open PRs. USE WHEN delegating nontrivial or parallel work, running a multi-lane campaign over issues and PRs, choosing a lane/model/effort, splitting work between local lanes, Hive workers and cloud routines, validating or reviewing delegated work, driving PRs through feedback, CI and merge, triaging or deduplicating issues for planning, scheduling post-merge verification, or controlling session cost."
 ---
 
 # Orchestrate — plan, implement, review, merge, verify
@@ -22,7 +22,19 @@ Two ways to use this skill:
 
 Scripts are in `${CLAUDE_SKILL_DIR}/scripts/` (`SCRIPTS` below; self-test:
 `bats "$SCRIPTS"/*.bats`). Role brief templates are in `${CLAUDE_SKILL_DIR}/roles/`. They need
-`gh` (authenticated), `jq` and `git`.
+`gh` (authenticated), `jq` and `git`. Resolve `SCRIPTS` once per session and never write the
+plugin cache's hashed path (`~/.claude/plugins/cache/waaagh/waaagh/<hash>/...`) into a brief, loop
+or tick file: the hash changes on every plugin update and strands them; a loop that must outlive
+the session is installed with `loops.sh install`, which copies it into the state dir.
+
+**Where the orchestrator runs.** Run the coordinating session in the main checkout or a plain
+worktree, never one isolated by `EnterWorktree`: an isolated session refuses every git command it
+cannot prove stays inside its own worktree, and a coordinator touches many lanes (145 refusals in
+one campaign's coordinating session). Every shell command uses literal absolute paths: `git -C /abs/lane ...`, no
+`cd $VAR`, no path built from a variable, no `cd` inside a compound command before git. The
+lane-safety hook refuses those as unknowable, and each refusal costs a turn. The hook also refuses
+shell writes outside the lane, including `~/.claude/skills` (#453), so write there with the Write and
+Edit tools.
 
 ## Roles and routing
 
@@ -46,7 +58,9 @@ targeted verification inline, and reports. Sonnet takes work whose spec fully de
 outcome; Opus takes work whose outcome depends on judgment. The lane leaves its diff uncommitted;
 you read it, commit and push. Its report is a claim: a Haiku validator re-runs the verification
 (`validate.sh --independent`) and one fresh Opus reviewer reads the diff before the PR is called
-ready. A lane never validates or reviews its own work into evidence.
+ready. A lane never validates or reviews its own work into evidence. A Haiku premise scout misjudges
+whether an existing implementation already covers an issue: before an Opus lane, confirm the
+scout's "already done" by reading the code it names.
 
 **Spend.** Every role is a Claude subagent, so every lane, reviewer and batch is usage:
 
@@ -56,6 +70,10 @@ ready. A lane never validates or reviews its own work into evidence.
 - **Device-verification batches need the user's go-ahead** each time.
 - Fewer lanes means proportionally less usage. When the user asks about cost, say so and offer a
   lower lane cap rather than a cheaper reviewer.
+- **Usage limit reached.** A weekly limit stops every Opus subagent and every Hive worker at once.
+  Write a resume list (lane, worktree, what it was doing) to the state dir and start nothing new:
+  no lanes, reviews or Hive launches. Only merge PRs that are already reviewed and green, with
+  scripts. After the reset, resume each lane with `SendMessage` and tell the Hive workers.
 
 **Escalation.** A lane that fails its spec once gets a corrected spec; twice, move it from Sonnet
 to Opus or split the task, as a stated decision.
@@ -65,7 +83,8 @@ to Opus or split the task, as a stated decision.
   it inherits the whole history and the orchestrator's model. Give a fresh agent a narrow brief.
 - If a requested model or effort is unavailable, say so and use the nearest lower-cost option;
   never silently upgrade.
-- No role delegates further unless its brief authorizes it.
+- No role delegates further unless its brief authorizes it. Subagents cannot create cloud
+  routines (no `RemoteTrigger`); only the main session dispatches.
 - **One fresh, small lane per task.** A lane takes one task: spec path, file list and short
   excerpts in, a short report out. When the next task comes, launch a new lane;
   never hand a long-lived lane new work with `SendMessage`, because every resume re-sends its whole
@@ -79,14 +98,53 @@ to Opus or split the task, as a stated decision.
 - Every lane brief names its worktree as an absolute path, and the lane works only there (the
   lane-safety hook refuses deletions and shell writes outside it). It also names your own checkout
   as forbidden (`{{FORBIDDEN}}`, listed in `lane-forbidden`; `lane-safety.md` rule 7): a subagent
-  starts in your cwd and must not edit it.
+  starts in your cwd and must not edit it. A lane reads a file before editing it (Edit refuses
+  otherwise).
 
 **Choosing the reviewer.** One independent Opus reviewer per lane. Tiny or mechanical diff: review
 it yourself. Add a second lens only for a risk surface one reviewer cannot cover (concurrency,
 security, data migration, persistence, public API). Fable is for concepts: before
 committing to an architecture, migration, API shape or refactor strategy, when a problem has
 resisted two attempts, and for a final read of a high-stakes deliverable. Do not repeat a full
-review on every poll or push.
+review on every poll or push. Batch reviewers: one Opus reviewer can take 3 to 5 small PRs, one
+findings file each.
+
+## Engines: local lanes, Hive workers, cloud routines
+
+| Engine | Takes | Results come back as | You steer it with |
+|---|---|---|---|
+| Local lane (subagent) | device, macOS/Xcode, measurement, fix passes needing a warm cache, merges | its report; you commit and push | a fresh lane (never a long resume) |
+| Hive worker (`hive-cloud-agent`, `manage-hive-worker`, `organize-hive-worker` skills) | Linux-able, code-only issues; it builds, opens the PR and may merge it on green | its PR, `hive_follow` digests, questions | `hive_message_session` |
+| Cloud routine | `cloud-ready` issues and repairs of their PRs (`roles/cloud-dispatch.md`) | PRs and issue comments only | a repair routine; it cannot be messaged |
+
+Keep all three busy when the owner asks for throughput: an idle host with idle Hive slots is
+under-use. But issues are assigned to only one engine. Record which engine owns each issue in the
+state dir (`lanes.tsv`; cloud: `cloud-sessions.tsv`; Hive: `hive-watch.tsv`). Check every
+engine's claims before dispatching, so that two engines never take the same issue or file.
+
+**Hive, as it actually behaves.**
+- `hive_message_session` takes `to` and `text` (not `sessionId` and `message`; 10 failed calls).
+  Load its schema before the first call.
+- `intent: "queue"` is delivered only on the worker's next turn. A finished or idle worker never
+  reads it. Use `steer` for a running worker. After any message, check with `hive_follow` that the
+  worker picked it up before you count it as delivered: four messages to the Hive orchestrator sat
+  unread across a whole tick. A message that is only queued is not done. Report it as queued.
+- `hive_resume_session` works only on completed or expired runs (HTTP 400 otherwise). A
+  `hive_launch_session` 409 "Idempotency-Key was already used" means the same request was already
+  sent: list the workers first and launch again only with a changed request.
+- **Hive workers merge their own PRs on green.** A PR can therefore merge before its review
+  returns (9 of 62 reviews in one stretch were `fix-first` on PRs already merged). Review every
+  Hive PR anyway. After a merge, findings become follow-up issues, and a serious one (for example a
+  policy or admission bypass) goes to a worker at once. To hold a Hive or cloud PR for a fix-first
+  repair, mark it draft (`gh pr ready N --undo`) and record `review-ledger.sh fix`. After the new
+  head gets a `ship`, mark it ready again (`gh pr ready N`).
+- Before you push a local fix to a Hive branch, check that its PR is still open and its worker has
+  ended (the PR is a single-writer branch). Run Hive workers that touch the same file one at a time.
+- A worker's question belongs to the owner: relay it word for word and never answer it yourself.
+  Stuck means no activity for 15 minutes, FAILED, or IDLE with no PR. Steer a stuck worker once;
+  if it is still stuck, tell the owner. Cancelling a worker needs the owner's yes.
+- When another session (a Hive orchestrator) owns launching, this session only reviews and
+  merges. It routes work by messaging that session, and confirms the message was read.
 
 ## Isolation and ownership
 
@@ -116,18 +174,24 @@ review on every poll or push.
   per role, booted through `"$SCRIPTS/boot-slot.sh" -- <boot command>`: one boot at a time on the
   host, and only while the load is below 3x the CPU count (`skills/orchestrate/host-load.md`).
 - **Never kill what you did not start.** No `pkill`/`killall`/kill-by-pattern, by you or any role:
-  only a PID that agent launched and recorded. Finished lanes can leave orphan test processes that
-  keep host load high, so every lane records the PIDs it starts and cleanup kills exactly those.
+  only a PID that agent launched and recorded (the hook refuses a kill fed by `pgrep`). Finished
+  lanes can leave orphan test processes that keep host load high, so every lane records the PIDs it
+  starts and cleanup kills exactly those. The auto-mode classifier also refuses killing an app the
+  owner may be using: ask the owner to quit it.
 - **Lane safety contract** (`lane-safety.md`): delete only your own worktree, AVD and simulator;
   no `rm -rf` outside the lane or on a variable-built path; never quit Simulator.app; enter the
   worktree instead of writing around the edit hook. Paste its rules into every lane brief; the
-  plugin's PreToolUse hook (`scripts/lane-safety.sh`) enforces them on Bash calls.
+  plugin's PreToolUse hook (`scripts/lane-safety.sh`) enforces them on Bash calls. Known false
+  positive (#452): `open <path>/<name>.app` is refused as if it opened Simulator.app when a
+  directory in the path contains "simulator". Launch the app's binary under `Contents/MacOS/`
+  instead.
 - **Long lanes use named, persistent worktrees.** An isolated agent worktree may be removed
   automatically if the agent returns before editing anything; create the lane's worktree yourself,
   under the repository's `.noindex` root so Spotlight skips it:
   `git worktree add "$("$SCRIPTS/wt-root.sh" path <lane>)" -b <branch> origin/<base>` (jj:
   `jj workspace add "$("$SCRIPTS/wt-root.sh" path <lane>)"`). On macOS the plugin's
-  `worktree-guard.sh` hook refuses any other path; see `host-load.md` → Worktrees out of Spotlight.
+  `worktree-guard.sh` hook refuses any other path and any path it cannot spell out: resolve
+  `wt-root.sh path` first, then pass the literal path to `git worktree add`; see `skills/orchestrate/host-load.md` → Worktrees out of Spotlight.
 - **Never edit a running shell script in place.** Bash reads scripts incrementally, so an in-place
   edit corrupts the live run. Write the new version beside it and `mv` it into place.
 - **Check lane identity and artifacts, not the word "completed".** The lane's worktree must show
@@ -149,19 +213,22 @@ review on every poll or push.
   `device-lock.sh check` against the serial or UDID its claim recorded. Check blockers before dispatch:
   `open-blockers.sh <n>...` (planners: `issues-ranked.sh --drop-blocked`).
 - With many lanes the host saturates and whole-suite gates hit their wall caps. Lanes run targeted
-  suites; CI's clean runners carry the full suite. Say so in the PR.
+  suites; CI's clean runners carry the full suite. Say so in the PR. Never pipe a gate into `tail`
+  before a push: the pipe's exit status hides a failing gate.
 
 ## Briefs
 
 Subagents share none of your context; each brief stands alone. For the standing roles use the
 templates in `roles/` (see `roles/README.md`): fill the placeholders once into
 `<state dir>/briefs/`, keep repository-specific rules in `<state dir>/lane-rules.md`, and pass each
-pass's inputs in a short prompt.
+pass's inputs in a short prompt ("Read `<state>/briefs/lane-prompt.md` and `lane-rules.md`, then:
+…"), never the rules pasted again.
 
 **Implementation spec** (to a lane; `roles/implementation-lane.md` wraps it). The model is the
 Agent call's `model` (Sonnet or Opus, per the routing table), not a line in the spec:
 1. **Objective** — one paragraph.
-2. **Files** — exact paths; everything else is out of scope.
+2. **Files** — exact paths; everything else is out of scope. Include the shared registry files it
+   will append to (see "Registry hotspots").
 3. **Interfaces** — signatures, types, shapes to match.
 4. **Constraints** — repo conventions, other lanes' files, no mutating VCS.
 5. **Tests** — the cases that fail before the change and pass after, plus one pin for
@@ -190,12 +257,15 @@ When a PR changes what an input means (units, coordinate space, encoding, defaul
 must carry a written-out "Callers of changed functions" section listing every caller, internal
 ones included, and whether each still passes the right meaning; a focused brief never waives it
 (#211). Where a repo uses Claude Code Review, put the same rule in the repo's review instructions.
-A reviewer reads refs with `git show` and `git diff` and never checks out in an existing worktree;
-when one returns, confirm your own checkout is still on its branch (`git rev-parse --abbrev-ref
-HEAD` prints the branch; `HEAD` means it was detached), since an edit or merge there would land on
-the wrong base (#317). With your checkout in `lane-forbidden`, the hook refuses the checkout.
-Record every verdict the moment it comes back: `"$SCRIPTS/review-ledger.sh" record --pr N --verdict
-ship|fix-first|rethink --head <sha> --findings <file>`: a ship whose findings lack the
+A reviewer reads refs with `git show` and `git diff` (or `gh pr diff`) and never checks out in an
+existing worktree; when one returns, confirm your own checkout is still on its branch
+(`git rev-parse --abbrev-ref HEAD` prints the branch; `HEAD` means it was detached), since an edit
+or merge there would land on the wrong base (#317). With your checkout in `lane-forbidden`, the
+hook refuses the checkout.
+Record every verdict the moment it comes back, and only in the ledger:
+`"$SCRIPTS/review-ledger.sh" record --pr N --verdict ship|fix-first|rethink --head <sha> --findings <file>`. Never keep a
+private `reviewed.tsv` in a scratchpad. A scratchpad ledger is invisible to the merge gates and
+lost when the session ends. A ship whose findings lack the
 `input-meaning:` line, or the callers section when it says `changed`, is recorded `incomplete`
 (exit 6) and holds the PR. With `ORCHESTRATE_REVIEW_POST=comment` the findings are also posted on
 the PR as a COMMENT review, once per head and verdict; it never approves or requests changes, and
@@ -212,7 +282,9 @@ A repair session dispatched to a PR is in flight until it ends (#212): `cloud-di
 review of its first pushed commit never lets the merge loop strand the rest of the repair. The
 session's closing comment (`review-ledger.sh settle`, run by every triage tick) or
 `review-ledger.sh repaired` when its run ended records `repaired`; then review the final head
-(`roles/cloud-dispatch.md`, "A repair is in flight until it ends").
+(`roles/cloud-dispatch.md`, "A repair is in flight until it ends"). These holds bind only merge
+paths that go through the scripts; an author that merges on green (Hive, GitHub auto-merge) needs
+the draft hold in "Engines".
 A `ship` recorded `--head R` is pinned to the reviewed content, not the literal SHA (#210): it still
 counts at a later head only when every commit after R that is not on the base is a merge GitHub
 made from update-branch (committer GitHub, a clean merge of the base); any other commit, a merge
@@ -244,11 +316,12 @@ Act on it or surface the disagreement to the user.
 - A passing sub-package or sub-project build does not prove the aggregate build. Where a root
   manifest and per-package manifests compile the same sources (a root `Package.swift` beside
   sub-package ones), a lane that touches them builds both before it says the gates pass, or the
-  repo's pre-push gate gains the root build: a lane once passed the sub-package's full `swift test`
-  and CI's required root build failed with `no such module` (#316).
+  repo's pre-push gate gains the root build (#316). Likewise a crate-scoped run does not prove the
+  other target platform: cross-target clippy (Windows, Linux) is part of the gate when the repo has one.
 - Lane reports are claims. Read the diff and spot-check the quoted verification against the tree.
   Before relaying "merged", "closed", "verified" or "no device check needed" to the owner, confirm
   it with one read of the source of truth (`scripts/claim-check.sh`; `regression-gates.md`).
+  After filing an issue, read its body back: shell quoting has eaten backticks and `$` before.
 
 ## Campaign state
 
@@ -258,6 +331,8 @@ Everything a campaign must remember lives in one directory per repository:
 | File | Written by | Purpose |
 |---|---|---|
 | `campaign.json` | `campaign.sh` | start time, last verification time and SHA, wrap-up, `close_policy` (`owner-decisions.md`) |
+| `tick.md`, `owner-settings.md` | you | the tick's steps (short, see "Tick file"); the owner's current standing settings, one line each, replaced in place |
+| `queue.md`, `device-queue.md` | you | next work in order with its gate (`#858 after #857 merges`); post-merge device checks, one line each (`#PR sha platform: check`) |
 | `MAIN_RED` | `main-health.sh` | present while the default branch is red; holds merges |
 | `GITHUB_OUTAGE` | `pr-merge.sh` | present while githubstatus.com reports Pull Requests down; pauses merges |
 | `FREEZE`, `freeze-disarmed`, `freeze.log` | `freeze.sh` | present during a release freeze: every PR held on every merge path; the auto-merges it disarmed (method, head, who armed it) to re-arm at `end`; every disarm and re-arm (`release-freeze.md`) |
@@ -277,12 +352,19 @@ Everything a campaign must remember lives in one directory per repository:
 | `briefs/`, `lane-rules.md` | you | filled role briefs; repository rules for every lane |
 | `learnings/` | `learning.sh` | one file per learning (rule, why, how to apply, date, source), `INDEX.md` (in `campaign.json` as `.learnings`), `history.log` of superseded rules (`learnings.md`) |
 | `lanes.tsv` | you | lanes: worktree, branch, issues, files, agent, status (last column; `done`, `merged`, `closed`, `abandoned` end a lane) |
+| `cloud-sessions.tsv`, `hive-watch.tsv` | `cloud-dispatch.sh`; you | cloud dispatches (one row shape, from the script only); Hive workers we own, with `hive_follow`'s `after` and last activity |
 | `decisions.md`, `decisions.log` | you; `decision.sh` | owner-decision queue, one `- [ ] #N question — options — recommend: X — what it blocks` line each, `- [x]` once recorded on the issue; every recorded decision |
 | `verify/<batch>/` | verification | evidence and report per batch |
 
-Per-PR checkpoints and claims stay under `~/.claude/orchestrate/prs/` (`pr-claim.sh path`). Do not
-keep campaign state in a worktree's scratch directory: the next session will not find it. Memory
-holds the repository's standing rules; the state directory holds the campaign's moving parts.
+Per-PR checkpoints and claims stay under `~/.claude/orchestrate/prs/` (`pr-claim.sh path`). **State
+vs scratch:** what the next session needs (ledgers, queues, loops, decisions) goes in the state dir.
+Bulky one-off artifacts (PR diffs, gate logs, review drafts, payload JSON) go in the session
+scratchpad or `<state dir>/scratch/<pr>/`, deleted once the PR merges (`campaign-gc.sh` does not
+know about it). One campaign's state dir
+collected about 600 review files and 80 diff patches at its top level. Memory holds the
+repository's standing rules; the state directory holds the campaign's moving parts. Expect
+compactions (23 across two coordinating sessions): after one, re-read `tick.md`, `owner-settings.md` and
+`campaign.sh status` before acting.
 
 **Learnings.** Write one with `learning.sh add` the moment the owner changes how work is routed,
 delegated or closed, or a failure turns out to need a procedural fix (a tool limit, a rate limit,
@@ -300,7 +382,8 @@ how long ago each campaign loop last passed. A loop left by an earlier session t
 checkout, keep Claude Code's isolated worktrees out of Spotlight:
 `"$SCRIPTS/wt-root.sh" migrate --dir <main checkout>/.claude/worktrees` (a dry run; `--apply`
 makes `.claude/worktrees.noindex` with a link at the old path, #406). Then repeat this tick
-whenever an agent reports or a PR changes. Do not tick on a timer.
+whenever an agent reports or a PR changes. Do not tick on a timer unless the owner asked for one
+(then see "Tick file").
 
 1. **Stop check.** `paused=yes` (an open issue labelled `orchestrate-pause` or `fleet-pause`):
    launch nothing new, let running agents finish, report. **Wrap-up** (`wrap_up=on`, set with
@@ -320,12 +403,17 @@ whenever an agent reports or a PR changes. Do not tick on a timer.
    rebase bot. Real conflicts it reports → a conflict lane, which first runs `supersede-check.sh`;
    a SUPERSEDED-CANDIDATE goes to a supersede-evidence session (`roles/supersede-evidence.md`), never
    a re-apply. Failing or feedback-blocked PRs → the
-   PR doctor, at most one writer per PR branch.
+   PR doctor, at most one writer per PR branch. Do not hand-roll merge or watch loops
+   (`merge-green.sh`, `mergeloop.sh`, `watch-prs.sh` were rewritten in scratchpads session after
+   session): `pr-ready.sh`, `pr-merge.sh` and `merge-queue.sh run-once` already do it with the
+   guards, and a loop that must outlive a turn is `loops.sh install`ed.
 4. **Plan.** When the lane plan is stale (no plan, most of its lanes consumed, or a burst of new
    issues), launch the hygiene bot. Between plans, `"$SCRIPTS/issues-ranked.sh" --skip-in-pr` is
    the cheap view of what is next. In a cloud session (no GraphQL) these issue reads fall back
    to REST by themselves (`gh-issues.sh`); there "in an open PR" means a closing keyword in the
-   PR body, so a PR that only links its issue in the sidebar is not seen.
+   PR body, so a PR that only links its issue in the sidebar is not seen. When the owner names a
+   milestone order, plan only from the current milestone and move to the next one only after
+   telling the owner that this one is done or blocked on device checks.
    **Routing** (campaigns with both local and cloud lanes; `routing.md`): every actionable issue
    carries exactly one route label, `cloud-ready` or `needs-local:<type>`.
    `"$SCRIPTS/issue-route.sh" status` shows the counts; any `unrouted` or `multi` issue → launch
@@ -336,6 +424,13 @@ whenever an agent reports or a PR changes. Do not tick on a timer.
    (fix merged, device check left), C (needs implementation) and D (unclear). Device slots then go
    to one verify batch per platform for B (`roles/verify-batch.md`) before implementation lanes,
    which take only C; A is closed by the sweep and D waits for its question.
+   **Post-merge device testing** (when the owner trades per-PR device checks for throughput): a
+   needs-device issue is implemented against fakes and merged on green after review. The PR body
+   lists the device checks still needed, and each one becomes a line in `device-queue.md`. Never
+   leave those lines in `tick.md` or a status message. Drain the queue in batches on a fresh build
+   of main, one batch per platform, and only with the owner's go-ahead for that batch. Each
+   regression becomes an issue that links the PR; the PR is never reverted. Report the queue's
+   length every tick, since it grows silently (280 mentions of device checks in one session).
 5. **Verify.** `verification_due=yes` and the repository has a verification skill → launch one
    verification batch over everything merged since the last one. Sooner when a risky change lands.
    No verification skill: skip this phase and say so once.
@@ -346,10 +441,12 @@ whenever an agent reports or a PR changes. Do not tick on a timer.
    closes, stop the lane (`lane-claim.sh closed`, `owner-decisions.md`). Name every lane
    branch `work/<issue>-<slug>`, whoever drives the lane. Nothing may select PRs by that name:
    the merge bot selects by author and readiness and excludes by labels, and `pr-ready.sh` reports
-   any otherwise-ready PR an exclusion hid as `ready-but-skipped=<n>`.
+   any otherwise-ready PR an exclusion hid as `ready-but-skipped=<n>`. Hive and cloud work goes
+   through the same claim check (`--agent hive:<session>` / `cloud:<trigger>`).
 7. **Report** only what changed, in the fixed order of `reporting.md`: main health, merges,
    dispatches, closes, owner blockers, then the cumulative counts from
-   `"$SCRIPTS/counters.sh" show` (bump them as events happen), never from recall.
+   `"$SCRIPTS/counters.sh" show` (bump them as events happen), never from recall. Keep it to a few
+   lines; one line when nothing changed.
 
 Findings feed back: verification and review findings become issues, and the next plan ranks them.
 
@@ -360,6 +457,19 @@ the dispatch queue, and free device slots by type. The `triage-tick` role
 (`roles/triage-tick.md`) acts on it: it re-runs a known-flake red once and holds merges until main
 is green, and it documents the session cron (fires only while idle, dies with the session, expires
 after 7 days) and a merge-loop wrapper that never stops silently.
+
+### Tick file
+
+The cron or `/loop` prompt is one line: `<repo> campaign tick: follow <state dir>/tick.md (read it
+first). One status line unless something changed.` (about 150 characters). Never paste the rules
+into the prompt. The ticks of one campaign that did so repeated 1 to 1.5k characters 159 times, and every
+change of rules meant editing the cron. `tick.md` holds only the steps, at most about 60 lines:
+the loop above with this repo's commands, plus pointers to `owner-settings.md`, `queue.md` and
+`device-queue.md`. When the owner changes a standing setting (lane count, engines in use, merge
+authority, focus milestone), **replace** its line in `owner-settings.md`, quoting the owner with a
+date. Never append an override below the old rule. One campaign's `tick.md` grew to 295 lines of
+stacked overrides (4 lanes, then 6, then 4, then 5) and dated tick logs, and later ticks misread
+which rule was current. Tick history goes to `tick.log` and is never read back into the prompt.
 
 ### Lane cap
 
@@ -376,11 +486,14 @@ change the numbers (`ORCHESTRATE_LANES=16,12,4`, `ORCHESTRATE_VERIFY_EVERY=16`),
 on concurrent subagents caps them further (a lane plus its validator and reviewer occupies several
 slots).
 
-**The cap is the user's.** An explicit number from the user beats these defaults and the policy
-table. When the cap is lowered, never kill running lanes: stop refilling until the count is under
-it. Host load (saturated CPU, timing-out checks, sleeping laptop) is a valid reason to hold below
-the cap; say so in the status. Refill only while `"$SCRIPTS/host-load.sh"` says ADMIT, and report
-its cause row when it does not (`skills/orchestrate/host-load.md`).
+**The cap is the user's.** An explicit number from the user beats these defaults, the policy
+table and host admission. Keep it as one number in `owner-settings.md`, replaced when it changes.
+When the cap is lowered, never kill running lanes: stop refilling until the count is under it.
+Host load (saturated CPU, timing-out checks, sleeping laptop) is a valid reason to hold below the
+cap only when the user gave no number; say so in the status. Refill only while
+`"$SCRIPTS/host-load.sh"` says ADMIT, and report its cause row when it does not (`skills/orchestrate/host-load.md`).
+"Stop local lanes" stops local lanes only: let Hive and cloud work continue unless the owner names
+them too.
 
 ### Standing roles
 
@@ -393,10 +506,13 @@ its cause row when it does not (`skills/orchestrate/host-load.md`).
 | Local sweep | before the first local lane, then about every 16 merged PRs or when a device lane finds its issue already fixed | `issue-candidates.sh sweep`, `issue-close.sh` (`roles/local-sweep.md`) |
 | Verify batch | the sweep left bucket-B issues on a platform with a free device | `device-lock.sh`, `issue-close.sh` (`roles/verify-batch.md`) |
 | Verification | about every 16 merged PRs | the repo's verification skill, `device-lock.sh`, `campaign.sh verified` |
+| Smoke lane (when the owner asks) | main moved since its last run, and none in flight | a fresh build of main exercised end to end; files regressions, never dispatches |
 
 One instance of each at a time. The hygiene bot may label, link, and close an issue as a duplicate
 or as already fixed — only through `issue-close.sh`, which demands evidence and logs the action.
-Every other kind of close is a proposal for the user.
+Every other kind of close is a proposal for the user. A smoke lane must point every state
+directory the app writes (settings, audit logs, recordings) at a private temp dir. One smoke
+run wrote test entries into the owner's real MCP audit log.
 
 ### Merge and feedback policy
 
@@ -408,7 +524,10 @@ fewer.
 |---|---|---|
 | Merge | only when the user or the repository's workflow has authorized merging, and only `READY` PRs: current-head checks all green (not just required), no conflict, no unresolved thread | the merge bot merges `READY` PRs, and admin-merges a PR whose only failures are classified known flakes or infrastructure, with the evidence logged |
 | Review feedback | one consolidated fix pass per PR; a new substantive finding after it goes to the user or becomes a scoped follow-up | findings become follow-up issues that lanes pick up; fix before merge only a serious regression the PR itself introduces |
-| Holding a PR | allowed for review findings | never as a draft for review findings |
+| Holding a PR | the ledger hold (`review-ledger.sh fix`) | the ledger hold, plus a draft hold only while a repair runs on a PR whose author merges on green; mark it ready once the new head is `ship` |
+
+Don't hold a green PR waiting for a review that has not started: start the review, and let the
+ledger hold it if the verdict is `fix-first`.
 
 `pr-merge.sh` enforces the guard: `--admin` is refused outside the fast path unless the user
 authorized admin merges (`ORCHESTRATE_ADMIN_MERGE=1`, set only on their word, which memory may
@@ -418,6 +537,8 @@ unreadable threads or policy, pending checks, conflict, missing required checks)
 author you did not list, and any merge while `MAIN_RED` is set (except `--main-fix`).
 
 `pr-merge.sh` also refuses (exit 7) any non-admin merge whose fresh readiness row is not READY.
+A merge by hand is `gh pr merge N --repo O/R --squash --match-head-commit <sha>`, one PR at a time;
+after each merge `mergeStateStatus` reads `UNKNOWN` for a few seconds, so re-read before skipping a PR.
 
 **Bot-review requirement** is the owner's policy (`review-gate.sh policy`: off, review-at-head,
 reviewed-once, green-only); when set, `pr-merge.sh` refuses a merge it does not allow (exit 13).
@@ -431,6 +552,28 @@ main-repair lane and post-merge review batches over the merged range, and keep t
 structural gates (ratchets, typecheck) even when tests are skipped. A squash built from a stale
 tree can silently revert PRs that landed in between: the post-merge review diffs each squash
 against its PR's own changes.
+
+### Registry hotspots and size budgets
+
+Append-mostly registries conflict on nearly every pair of feature PRs, and green PRs merged one
+after the other can still break main. In one Rust campaign these were the method table, parameter schema, API
+and MCP docs tables, the `AGENTS.md` map, the `lib.rs` module lists, CLI flag tables and
+`Cargo.lock`. Each new feature adds one row to each of them.
+
+- List them in `merge-sensitive`. At most two active lanes (of any engine) may append to the same
+  registry. Each lane's brief says to put its rows next to related rows, never at the end of the
+  file, and to claim the file in `lane-claim.sh add --files`.
+- Merge those PRs one at a time, with main merged in. After any merge of main, mechanical or
+  clean, check for duplicated TOML keys (a clean git merge duplicated a key in `Cargo.toml` more
+  than once) and for enum or `match` arms that two PRs each extended (that is how green PRs broke
+  main together). Then lint before pushing.
+- **Size budgets are merge-sensitive too.** A test that caps an output's size (an MCP server's
+  `tools/list`, at most 10% over a checked-in baseline) passes on each PR and fails on main after
+  two of them merge. The PR that lands second trims its own text, or moves its tools out of the
+  core set. Never raise the baseline to make room. Tell every lane that adds tools or
+  descriptions about the budget.
+- Resolve a conflict in these files by keeping both sides, then regenerate what is generated
+  (lockfiles, snapshots). A conflict that needs a behavior decision stops the lane.
 
 ### Merge queue lessons
 
@@ -457,15 +600,14 @@ against its PR's own changes.
   every merge path and disarms every armed auto-merge, whoever armed it; `sweep` again before
   every check of the release run; `end` re-arms the logged PRs and lifts it. Exit 6 means GitHub
   refused the GraphQL-only mutation: do the listed PRs another way, then rerun.
-- **Merge-sensitive paths: green alone is not green together.** Two PRs that each grow a size
-  budget, or each add keys to a version catalog in different places, merge cleanly in git and
-  break main. List such shared, append-mostly paths (catalogs, budget tests, generated contracts)
-  in `<state dir>/merge-sensitive`, one glob or `dir/` per line. `pr-merge.sh` then serializes
-  merges per path (a lock in `locks/`; exit 12 `busy:`) and refuses a PR touching one whose head
-  lacks the current base (exit 11 `stale:`) unless a cheap merge-result check passes on base +
-  head (`--worktree DIR --merge-check CMD`, e.g. `gradle help` or the budget test). A stale PR goes
-  back for a fresh base merge and a green run; the merge queue does that on its next pass.
-  `"$SCRIPTS/merge-sensitive.sh" check --pr N --head SHA` answers the same question read-only.
+- **Merge-sensitive paths: green alone is not green together.** List shared, append-mostly paths
+  in `<state dir>/merge-sensitive`, one glob or `dir/` per line (see "Registry hotspots").
+  `pr-merge.sh` then serializes merges per path (a lock in `locks/`; exit 12 `busy:`) and refuses a
+  PR touching one whose head lacks the current base (exit 11 `stale:`) unless a cheap merge-result
+  check passes on base + head (`--worktree DIR --merge-check CMD`, e.g. `cargo check --locked` or
+  the budget test). A stale PR goes back for a fresh base merge and a green run; the merge queue
+  does that on its next pass. `"$SCRIPTS/merge-sensitive.sh" check --pr N --head SHA` answers the
+  same question read-only.
   **Re-validate the front only on protected drift** (#204): a PR behind main is stale, and a
   waiting queue item gets main merged in again (fresh CI), only when main's newer commits touch a
   merge-sensitive glob or a shared manifest (`<state dir>/merge-manifests`; default package.json,
@@ -511,8 +653,8 @@ against its PR's own changes.
   Retarget it first (`gh pr edit N --base <default>`); repositories with "Automatically delete head
   branches" on get that from GitHub. `"$SCRIPTS/stranded-merges.sh" --repo OWNER/REPO` lists
   stranded merges (exit 3), ones re-landed another way, and ones it cannot judge.
-- **A mechanical merge can leave duplicate imports** (or duplicated registrations). Lint the merged
-  tree before pushing it.
+- **Never `git commit -a` after a merge that conflicted**: it commits conflict markers or a
+  half-resolved file. Grep for markers, stage each resolved file by name, then commit.
 - **Host sleep corrupts timings.** Failures that straddle a sleep (lid closed) are noise, but
   re-run them; do not record them as flakes.
 
@@ -547,15 +689,19 @@ their wall caps, and lanes re-run them, which makes it worse.
 - **No shared build output.** Both wrappers give each lane a private build dir
   (`ORCHESTRATE_LANE_BUILD_DIR`) and point TMPDIR, XDG cache, Xcode derived data and Gradle's
   project cache into it, from a per-repo table. `wt-cleanup.sh` removes the dir once its worktree
-  is gone (`skills/orchestrate/host-load.md`).
+  is gone (`skills/orchestrate/host-load.md`). Unix socket paths under a deep lane scratchpad exceed `sun_path`
+  (104 bytes on macOS): put sockets under a short temp dir.
 - **One build per commit for verification lanes.** Device and verification lanes on the same
   commit build through `"$SCRIPTS/shared-build.sh" --class device` (or `verify`): the first builds,
   the rest reuse its artifacts. Stagger device boots (`skills/orchestrate/host-load.md`).
 - **No shared Gradle daemon.** The heavy slot runs Gradle with `org.gradle.daemon=false`: a daemon
   started in one lane's sandbox, or on a JDK since upgraded away, breaks every later build that
-  reconnects to it. Never `./gradlew --stop`; it stops other lanes' builds
-  (`skills/orchestrate/host-load.md`).
+  reconnects to it. Never `./gradlew --stop`; it stops other lanes' builds (`skills/orchestrate/host-load.md`).
 - Run the changed-files prepush check once per slice, not once per commit.
+- **Disk.** Cargo targets of finished lanes are the bulk (a clean took one host from 38 to 71 GB
+  free). Clean ended lanes' targets each tick when free space is low, through scripts in `bin/`.
+  In zsh, pass a lane list held in a variable as `${=L}`: a plain `$L` arrives as one argument, and
+  that bug stopped every clean for a day.
 - **Old campaign state** goes through `"$SCRIPTS/campaign-gc.sh" --repo OWNER/REPO` (dry run):
   rebuildable output and binaries left in evidence directories, and raw captures to gzip. Show the
   owner the summary and run `--apply` only after the owner agrees, as with worktrees.
@@ -574,7 +720,9 @@ their wall caps, and lanes re-run them, which makes it worse.
 
 A job that only passes on retry, or only from a build-cache hit, hides a red main. The red-main
 fix lane must check whether the greens were real: look for a failed first attempt, a cache restore
-that skipped the work, or a rerun, before declaring the branch healthy.
+that skipped the work, or a rerun, before declaring the branch healthy. After a burst of merges,
+read main's latest run: a red main becomes an issue and a fix lane (or a steer to the Hive worker
+whose PR caused it), and only that fix merges until it is green.
 
 **Known-flake red main reruns itself.** `main-health.sh --auto-rerun` (or
 `ORCHESTRATE_MAIN_AUTO_RERUN=1`, which also reaches the merge queue and the triage tick) classifies
@@ -591,7 +739,8 @@ status is still queued can already have jobs on runners. `"$SCRIPTS/ci-backlog.s
 created inside a window (`--window`, default 360 minutes) and counts their queued and in-progress
 jobs by runner label; `ghost=<n>` names the listed runs with nothing left to run. Anything that
 cancels superseded runs filters by created time the same way and treats "run is completed" (HTTP
-409) as done, never as a failure to retry (#315).
+409) as done, never as a failure to retry (#315). Jobs stranded on a self-hosted runner that went
+away are re-run, not debugged.
 
 **Per-test timing budgets.** A test that breaches its own time budget (for example a 100 ms cap)
 on the default branch, and still breaches it when re-run alone, is a real red, not a flake: the
@@ -616,17 +765,19 @@ Keep the loop running through ordinary trouble. Stop refilling and report when:
 
 - **Owner decisions.** Design questions from the hygiene bot and lanes go to `decisions.md`. Do
   not stop other lanes for them; surface the queue at the next natural checkpoint, and at once if
-  it blocks most of the ranked plan, as one batched question (`decision.sh batch`). Record each
-  answer on its issue and collect the owner-only steps; the campaign's close policy decides what
-  may then close (`owner-decisions.md`).
+  it blocks most of the ranked plan, as one batched question (`decision.sh batch`), or one by one
+  when the owner asks for that. Record each answer on its issue and collect the owner-only steps;
+  the campaign's close policy decides what may then close (`owner-decisions.md`).
 - **Never block on a question with a safe default.** A blocking question stops every
   session-driven tick until it is answered. When "carry on" is safe, state the default, take it and
   queue the question (`decision.sh default`); block only when no safe default exists, one question
-  at a time, after checking the background loops will last overnight (`owner-decisions.md`).
+  at a time, after checking the background loops will last overnight (`owner-decisions.md`). While
+  the owner is away, decisions queue in `decisions.md`, and you ask them one by one when the owner
+  returns.
 - **Device verification** needs the user's go-ahead for each batch.
 - **Owner-only blockers** (signing, notarization, a device approval, a console registration, a
-  secret): surface each as it appears, as "action — where — exact names" (`reporting.md`), not
-  batched until the end; keep the lanes that do not need it running.
+  secret, a token paste, `sudo`): surface each as it appears, as "action — where — exact names"
+  (`reporting.md`), not batched until the end; keep the lanes that do not need it running.
 - **Backlog drained.** No ranked, actionable, unblocked work is left. Report and stop; do not
   invent work or launch bug hunters unasked.
 
@@ -656,6 +807,13 @@ Keep the loop running through ordinary trouble. Stop refilling and report when:
   `ORCHESTRATE_GH_BUDGET=1` so all `gh` calls go through `gh-budget.sh` by priority; a `budget`
   result (exit 9, or 75 from the pacer) means skip the pass until `retry-at`. Take one
   `gh-snapshot.sh` per pass instead of per-PR reads, and keep `gh run list` out of loops.
+- **gh and shell flags.** Pass each flag value as its own quoted word: `--milestone "$M"`,
+  `--label a --label b`. Never put several flags in one string variable. zsh does not split a
+  variable into words, so `F="--milestone $M"; gh ... $F` reaches gh as the single unknown flag
+  `--milestone AutoMobile parity`. In zsh, split a list deliberately with `${=L}`. To list a
+  milestone's issues, use its title (`gh issue list --milestone "Debugging tools"`); look the title
+  up by number with `gh api repos/O/R/milestones/N --jq .title`. Wrap every gh call in a loop with
+  `timeout`.
 - A classifier that reads only PR workflows misses push and default-branch runs; feed it both.
 - On slow platforms, setup and hook timeouts often surface as unnamed or anonymous failures:
   triage them as timeout headroom, not regression.
@@ -671,8 +829,15 @@ Keep the loop running through ordinary trouble. Stop refilling and report when:
   2. `set_monitor` with the same `url` plus at least one of `auto_fix: true` (CI failures and
      review comments wake you) and `auto_archive_on_close: true`; with neither it is refused.
 
+  `auto_fix: true` lets the app push and comment on your behalf, and the auto-mode classifier
+  refused it four times in one campaign as unsanctioned communication. Use `auto_fix` only when
+  the owner asked for auto-fix on that PR; otherwise pass `auto_archive_on_close: true` alone, and
+  do not retry a refused call.
+
   Elsewhere, poll unchanged pending status with bounded snapshots at increasing intervals (30s,
-  60s, then 120s) and advance other lanes between polls.
+  60s, then 120s) and advance other lanes between polls. A foreground Bash call ends at 10
+  minutes, so a longer wait is `run_in_background` or a `Monitor` until-loop. Never run a `sleep`
+  loop in the foreground.
 - **Monitor events that need nothing.** A bot's summary comment with no findings (a clean review
   summary, a "no issues found", a coverage or size report within budget) needs no fix pass and no
   reply; note it and move on. Only actionable findings start work.
@@ -692,19 +857,23 @@ Keep the loop running through ordinary trouble. Stop refilling and report when:
 2. **Feedback snapshot.** A complete, current snapshot across paginated conversation comments,
    reviews, inline comments and review threads (use `github-pr-feedback` if present). Triage the
    actionable items together.
-3. **One consolidated fix pass** (the PR doctor, an Opus lane) for every actionable item
-   at once, held from merging while it runs (`review-ledger.sh fix`; released by the next `ship`). An empty snapshot does not consume the pass. In the fast path, see the policy table.
+3. **One consolidated fix pass** (the PR doctor, an Opus lane; for a Hive PR its worker; for a
+   cloud PR one repair routine) for every actionable item at once, held from merging while it runs
+   (`review-ledger.sh fix`; released by the next `ship`). An empty snapshot does not consume the
+   pass. Findings that arrive while a repair runs wait for it to end and go to one second repair,
+   so that two sessions never write to the branch at once. In the fast path, see the policy table.
 4. **Checkpoint** each PR in `$("$SCRIPTS/pr-claim.sh" path --repo <o/r> --pr <n>)/state.json`:
    ```json
    {"pr": 123, "head_sha": "…", "fingerprint": "…",
     "feedback_snapshot": {"taken_at": "…", "ids": ["…"]},
     "fix_pass_consumed": true, "next_check_at": "…", "status": "awaiting-ci"}
    ```
-5. **After the pass**, concentrate on green CI and exact-head verification. Fix a demonstrated CI
-   regression; never silently start a second feedback fix pass. Review threads that arrive after
-   the first review round become follow-up issues, are answered `follow-up #N` and resolved, so
-   they never block the merge line (`scripts/review-followup.sh`; the PR doctor's later-round
-   step). `scripts/thread-resolve.sh` replies on and resolves any one thread.
+5. **After the pass**, concentrate on green CI and exact-head verification. **Re-review the new
+   head's delta** before merge (a `ship` at the old head does not cover a hand-made fix commit).
+   Fix a demonstrated CI regression; never silently start a second feedback fix pass. Review
+   threads that arrive after the first review round become follow-up issues, are answered
+   `follow-up #N` and resolved, so they never block the merge line (`scripts/review-followup.sh`;
+   the PR doctor's later-round step). `scripts/thread-resolve.sh` replies on and resolves any one thread.
    **Only the local orchestrator resolves threads** (`thread-resolution.md`): cloud sessions
    cannot, so cloud briefs say reply on each thread and do not resolve; after each repair,
    `scripts/thread-sweep.sh resolve` settles threads whose last reply links an issue or names a
@@ -712,7 +881,9 @@ Keep the loop running through ordinary trouble. Stop refilling and report when:
    **Review rounds** (`review-rounds.md`, #257): a bot reviewer re-reviews every push, so a fix
    round is one batched push with the base merge in it; after it, optional findings are declined
    with a reason and resolved (`review-followup.sh decline`), the new head's delta is reviewed at
-   once, and the tick's `review-loop` line names a PR past the round cap.
+   once, and the tick's `review-loop` line names a PR past the round cap. In one campaign, 15% of PRs
+   needed a second review and 2% a third; a fourth round means the spec was wrong, so take it to a
+   concept review rather than another repair.
    **Regression gates** (`regression-gates.md`): before resolving or filing any review finding,
    check whether it is a regression of existing behaviour; if so, hold the PR and fix it first.
    A PR fixing a device-found regression carries `needs-device-recheck` until a device run on its
@@ -775,7 +946,10 @@ verification batch, check the device lock those routines use; never start a batc
 
 **Cloud dispatch.** When the owner wants one cloud session per `cloud-ready` issue with no click,
 the main session (subagents lack `RemoteTrigger`) creates one run-once routine per issue, paced and
-recorded through `"$SCRIPTS/cloud-dispatch.sh"`: `roles/cloud-dispatch.md`. Results come back only
+recorded through `"$SCRIPTS/cloud-dispatch.sh"`: `roles/cloud-dispatch.md`. `start_session` cloud
+cards wait for a human click and failed as unattended lanes; use routines. "Schedule one every few
+minutes" means staggered `run_once_at`, only for issues whose files no open PR or other engine
+claims. Results come back only
 as PRs and issue comments, which the triage loop reads; a dispatch with no PR after 6 h is stale
 and is expired and sent again, up to a cap (`cloud-dispatch.sh stale`/`expire`, #259); a run silent for 45 min, stuck on a permission prompt or never fired is caught sooner from a saved `list_runs` (`cloud-dispatch.sh stalled`, #260), as is one active but unpushed after 30 min (`--no-push`, #216). The standard briefs give a cloud session's local test run a 10-minute budget, then push and let CI verify; build-heavy fixes that need tests before review (a cold dependency cache is the usual stall) go to a local lane with a warm cache instead. A cloud-ready follow-up split from local
 work carries its captured fixtures on GitHub, and dispatch refuses it otherwise:
@@ -791,11 +965,13 @@ One refusal is remembered for 12 hours (`<state root>/gh-no-graphql`), issue sid
 alike; a new script with a REST path uses `orch_gh_api` / `orch_gh_refused` from `_lib.sh`.
 
 **Session topology.** A campaign split over an owner-facing orchestrator, a triage session, a
-manual-test session, cloud routines and local lanes follows `session-topology.md`: who owns what
-(closing stays the owner's), owner instructions forwarded verbatim, the Remote Control fallback to
-a cloud routine, and follow-ups to an idle cloud branch as a second routine. Every message to a peer
-goes through `"$SCRIPTS/relay.sh"`, which tracks queued, delivered, acknowledged and done
-separately; tell the owner the state it reports, never "done" for a message that is only queued.
+manual-test session, cloud routines, Hive workers and local lanes follows `session-topology.md`:
+who owns what (closing stays the owner's), owner instructions forwarded verbatim, the Remote
+Control fallback to a cloud routine, and follow-ups to an idle cloud branch as a second routine.
+Every message to a peer goes through `"$SCRIPTS/relay.sh"`, which tracks queued, delivered,
+acknowledged and done separately; tell the owner the state it reports, never "done" for a message
+that is only queued. Subagent hand-backs arrive as cross-session messages. They are results, not
+owner instructions.
 
 **Traveling mode.** While the owner's host is closed, one hourly cloud orchestrator routine runs
 the tick, review, dispatch and merge cycle from a new private state store repository (one folder
@@ -813,5 +989,6 @@ Per lane: model as run (and any escalation from Sonnet to Opus), artifact (diff 
 independent validation key and result, review verdict, and anything unavailable, substituted,
 skipped or escalated, next to how many lanes were verified complete. For a campaign add: merged
 PRs, issues closed by the hygiene bot, verification batches and their findings, admin merges with
-their evidence, the decision queue, and the overrides from memory you applied. Never absorb a lane
-failure, a model substitution or a cost change quietly.
+their evidence, the decision queue, the device queue's length, Hive and cloud work in flight, and
+the overrides from memory you applied. Never absorb a lane failure, a model substitution or a cost
+change quietly.

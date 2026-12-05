@@ -16,6 +16,7 @@ f=""
 case "$*" in
   "api repos/o/r/contents/.claude/briefs/implement.md?ref=main"*) f=c-implement ;;
   "api repos/o/r/contents/.claude/briefs/repair.md?ref=main"*) f=c-repair ;;
+  "api repos/o/r/contents/.claude/briefs/review.md?ref=main"*) f=c-review ;;
   "api repos/o/r/issues/"*"/comments?per_page=100"*) f=comments ;;
   "api --paginate repos/o/r/issues/"*"/comments?per_page=100") f=comments ;;   # REPAIR-START marker (#214)
   "api -X POST repos/o/r/issues/"*) echo '{}'; exit 0 ;;
@@ -47,8 +48,10 @@ ver() { # ver K: the version on the first line of waaagh's K brief, so a bump ne
 @test "briefs install fills repo, base and gates, keeps per-issue values for the prompt" {
   run cd_ briefs install --dir "$CO" --base trunk --gates "make test"
   [ "$status" -eq 0 ]
-  [ "$output" = "$(printf 'installed %s\ninstalled %s' "$CO/.claude/briefs/implement.md" "$CO/.claude/briefs/repair.md")" ]
+  [ "$output" = "$(printf 'installed %s\ninstalled %s\ninstalled %s' "$CO/.claude/briefs/implement.md" "$CO/.claude/briefs/repair.md" "$CO/.claude/briefs/review.md")" ]
   I="$CO/.claude/briefs/implement.md"
+  has "$CO/.claude/briefs/review.md" "review one pull request in o/r"
+  has "$CO/.claude/briefs/review.md" "benchmark and public-docs rules"
   [[ "$(sed -n 1p "$I")" == "<!-- waaagh-brief implement v$(ver implement)."* ]]
   has "$I" "implement one issue in o/r"
   has "$I" 'Create BRANCH from `origin/trunk`'
@@ -56,7 +59,7 @@ ver() { # ver K: the version on the first line of waaagh's K brief, so a bump ne
   has "$I" "If the prompt names fixtures, commit the captured fixtures from those URLs verbatim"
   has "$I" "never pkill, killall or kill a process you did not start"
   has "$CO/.claude/briefs/repair.md" "Check out BRANCH"
-  run ! grep -q '{{' "$I" "$CO/.claude/briefs/repair.md"
+  run ! grep -q '{{' "$I" "$CO/.claude/briefs/repair.md" "$CO/.claude/briefs/review.md"
   [ ! -s "$FX/calls" ]
   # Re-running is a no-op; a hand-edited copy is never overwritten without --force.
   run cd_ briefs install --dir "$CO" --base trunk --gates "make test" --kind implement
@@ -80,17 +83,17 @@ ver() { # ver K: the version on the first line of waaagh's K brief, so a bump ne
 @test "briefs check: ok, custom, edited-but-current, outdated and missing (exit 6)" {
   run cd_ briefs check --dir "$CO" --base main
   [ "$status" -eq 6 ]
-  [ "$output" = "$(printf 'brief implement missing %s\nbrief repair missing %s' "$CO/.claude/briefs/implement.md" "$CO/.claude/briefs/repair.md")" ]
+  [ "$output" = "$(printf 'brief implement missing %s\nbrief repair missing %s\nbrief review missing %s' "$CO/.claude/briefs/implement.md" "$CO/.claude/briefs/repair.md" "$CO/.claude/briefs/review.md")" ]
   cd_ briefs install --dir "$CO" --base main
   run cd_ briefs check --dir "$CO" --base main
   [ "$status" -eq 0 ]
-  [ "$output" = "$(printf 'brief implement ok v%s\nbrief repair ok v%s' "$(ver implement)" "$(ver repair)")" ]
+  [ "$output" = "$(printf 'brief implement ok v%s\nbrief repair ok v%s\nbrief review ok v%s' "$(ver implement)" "$(ver repair)" "$(ver review)")" ]
   # A repository's own edits at the current version are fine; a version line it dropped is "custom".
   echo "Extra repo rule." >>"$CO/.claude/briefs/implement.md"
   printf 'Our own repair brief.\n' >"$CO/.claude/briefs/repair.md"
   run cd_ briefs check --dir "$CO" --base main
   [ "$status" -eq 0 ]
-  [ "$output" = "$(printf 'brief implement ok v%s\nbrief repair custom' "$(ver implement)")" ]
+  [ "$output" = "$(printf 'brief implement ok v%s\nbrief repair custom\nbrief review ok v%s' "$(ver implement)" "$(ver review)")" ]
   sed "s/implement v$(ver implement)/implement v0/" "$CO/.claude/briefs/implement.md" >"$CO/x"
   mv "$CO/x" "$CO/.claude/briefs/implement.md"
   run cd_ briefs check --dir "$CO" --base main --kind implement
@@ -103,8 +106,9 @@ ver() { # ver K: the version on the first line of waaagh's K brief, so a bump ne
   remote_file implement "$CO/.claude/briefs/implement.md"
   run cd_ briefs check --remote --base main
   [ "$status" -eq 6 ]
-  [ "$output" = "$(printf 'brief implement ok v%s\nbrief repair missing .claude/briefs/repair.md on main' "$(ver implement)")" ]
+  [ "$output" = "$(printf 'brief implement ok v%s\nbrief repair missing .claude/briefs/repair.md on main\nbrief review missing .claude/briefs/review.md on main' "$(ver implement)")" ]
   remote_file repair "$CO/.claude/briefs/repair.md"
+  remote_file review "$CO/.claude/briefs/review.md"
   run cd_ briefs check --remote --base main
   [ "$status" -eq 0 ]
   echo 'not json' >"$FX/c-repair.json"
@@ -155,6 +159,22 @@ ver() { # ver K: the version on the first line of waaagh's K brief, so a bump ne
   [[ "$output" == *"trig_a at"* && "$output" != *trig_r* ]]
 }
 
+@test "review: needs --pr, skips the ledger refusal, one-line prompt, refused while a repair is in flight" {
+  cd_ record --issue 5 --trigger trig_a --run-at 2026-09-27T12:01:00Z
+  run cd_ payload --issue 5 --env env_1 --source u --base main --brief-ref review
+  [ "$status" -eq 2 ]
+  run cd_ payload --issue 5 --pr 31 --env env_1 --source u --base main --brief-ref review
+  [ "$status" -eq 0 ]
+  jq -e '.name == "r #5 cloud review of PR #31"
+    and .job_config.ccr.events[0].data.message == "Follow .claude/briefs/review.md for PR #31 (issue #5)."' <<<"$output"
+  run cd_ brief --issue 5 --pr 31 --brief-ref review
+  [ "$output" = "Follow .claude/briefs/review.md for PR #31 (issue #5)." ]
+  cd_ record --issue 5 --kind repair --pr 31 --trigger trig_r --run-at 2026-09-27T12:01:20Z
+  run cd_ payload --issue 5 --pr 31 --env env_1 --source u --base main --brief-ref review
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"repair is already in flight on PR #31"* ]]
+}
+
 @test "created keeps only the trigger id and run time from an echo-heavy create response" {
   brief=$(printf 'x%.0s' $(seq 1 900))
   jq -n --arg b "$brief" '{trigger: {id: "trig_01AB", name: "r #5 cloud lane", run_once_at: "2026-09-27T12:01:00Z",
@@ -198,7 +218,7 @@ ver() { # ver K: the version on the first line of waaagh's K brief, so a bump ne
   has "$ROOT/skills/orchestrate/SKILL.md" ".claude/briefs/"
   has "$ROOT/skills/orchestrate/roles/README.md" "../briefs/implement.md"
   has "$ROOT/README.md" "briefs install"
-  for k in implement repair; do   # size caps: brief-size.bats (#239)
+  for k in implement repair review; do   # size caps: brief-size.bats (#239)
     [[ "$(sed -n 1p "$ROOT/skills/orchestrate/briefs/$k.md")" == "<!-- waaagh-brief $k v"* ]]
   done
 }
