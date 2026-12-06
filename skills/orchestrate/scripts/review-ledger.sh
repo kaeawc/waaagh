@@ -115,16 +115,27 @@ post=${ORCHESTRATE_REVIEW_POST:-off}
 
 # incomplete_ship FILE -> why a ship verdict's findings file is incomplete, or nothing (#211): it
 # must declare `input-meaning: changed|unchanged`; `changed` needs a callers section with an entry.
+# The section starts at a `## Callers of changed functions` heading or (#443) a line that is only that
+# label, optionally bold and with a trailing colon (`Callers of changed functions:`,
+# `**Callers of changed functions:**`, `**Callers of changed functions**:`; indent and `- ` allowed;
+# case-insensitive). It ends at the next Markdown heading or the next whole-line label (`**X:**`,
+# `**X**:`, `X:`); a caller line with text after a colon (`- foo.sh:12: passes ms`) does not end it.
 incomplete_ship() {
   awk '
     decl == "" && tolower($0) ~ /^[[:space:]*-]*input-meaning:/ {
       decl = tolower($0); sub(/.*input-meaning:[[:space:]]*/, "", decl); sub(/[^a-z].*/, "", decl)
     }
     /^#+[[:space:]]/ { insec = (tolower($0) ~ /^#+[[:space:]]+callers of changed functions/); if (insec) sec = 1; next }
+    {
+      line = tolower($0); sub(/^[[:space:]]+/, "", line); sub(/[[:space:]]+$/, "", line)
+      bare = line; sub(/^-[[:space:]]+/, "", bare)
+      if (bare ~ /^(\*\*)?callers of changed functions(:\*\*|\*\*:|:)?$/) { insec = 1; sec = 1; next }
+      if (line ~ /^\*\*[^*]+:\*\*$/ || line ~ /^\*\*[^*]+\*\*:$/ || line ~ /^[^*:[:space:]-][^*:]*:$/) { insec = 0; next }
+    }
     insec && $0 ~ /[^[:space:]]/ { callers++ }
     END {
       if (decl != "changed" && decl != "unchanged") print "no input-meaning: changed|unchanged line"
-      else if (decl == "changed" && !sec) print "input meaning changed but no Callers of changed functions section"
+      else if (decl == "changed" && !sec) print "input meaning changed but no Callers of changed functions section; expected a \"## Callers of changed functions\" heading followed by at least one caller"
       else if (decl == "changed" && !callers) print "the Callers of changed functions section lists no caller"
     }' "$1"
 }

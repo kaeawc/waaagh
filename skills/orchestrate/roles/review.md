@@ -63,6 +63,8 @@ When it is `changed`, the findings file must have this section, written out:
     ## Callers of changed functions
     - `file:line` caller -> changed `function`: passes <meaning> — correct | WRONG (evidence)
 
+The inline label form (`Callers of changed functions:` or `**Callers of changed functions:**` on its own line) is also accepted.
+
 Grep the whole repository for every caller of each changed function, internal ones included
 (tests, scripts, other platforms, call sites through a wrapper or a re-export), and list each one
 with whether it still passes the meaning the new code expects. A caller that passes the old meaning
