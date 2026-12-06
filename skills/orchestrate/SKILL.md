@@ -33,8 +33,8 @@ cannot prove stays inside its own worktree, and a coordinator touches many lanes
 one campaign's coordinating session). Every shell command uses literal absolute paths: `git -C /abs/lane ...`, no
 `cd $VAR`, no path built from a variable, no `cd` inside a compound command before git. The
 lane-safety hook refuses those as unknowable, and each refusal costs a turn. The hook also refuses
-shell writes outside the lane, including `~/.claude/skills` (#453), so write there with the Write and
-Edit tools.
+shell writes outside the lane; the owner's session may install into `~/.claude/skills`, `commands` and
+`agents` by shell (#453), lanes may not.
 
 ## Roles and routing
 

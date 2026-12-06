@@ -254,6 +254,31 @@ decide_as() {
   decide "echo x > $HOME/.claude/notes.md" "$OWN"; denied "writes outside"
 }
 
+@test "user-level skills, commands and agents are writable from the owner's session only (#453)" {
+  git -C "$MAIN" worktree add -q "$T/owner" -b owner
+  OWN="$T/owner"
+  mkdir -p "$T/cache/skills/x"
+  local c
+  # mkdir is no judged write (allowed in a lane too), so it is only checked for the owner.
+  decide "mkdir -p $HOME/.claude/skills/x" "$OWN"; allowed
+  for c in "cp -R $T/cache/skills/x $HOME/.claude/skills/x" \
+    "echo x > $HOME/.claude/commands/c.md" "cp a.md $HOME/.claude/agents/a.md"; do
+    decide "$c" "$OWN"; allowed
+    decide_as agent-1 "$c" "$OWN"; denied "outside the lane worktree"
+    WAAAGH_LANE_ROOT="$OWN" decide "$c" "$OWN"; denied "outside the lane worktree"
+  done
+  # Through a symlink in the worktree, with $HOME itself spelled through a link (real_ok).
+  mkdir -p "$HOME/.claude/skills"
+  ln -s "$HOME" "$T/homelink"
+  ln -s "$T/home/.claude/skills" "$OWN/sk"
+  HOME="$T/homelink" decide "echo x > sk/y" "$OWN"; allowed
+  HOME="$T/homelink" decide_as agent-1 "echo x > sk/y" "$OWN"; denied "through a symlink"
+  # Pins: deletion, lookalike names and other .claude files are judged as before.
+  decide "rm -rf $HOME/.claude/skills" "$OWN"; asked "no registered lane"
+  decide "echo x > $HOME/.claude/skillsfoo/x" "$OWN"; asked "writes outside the lane worktree"
+  decide "echo x > $HOME/.claude/settings.json" "$OWN"; asked "writes outside the lane worktree"
+}
+
 @test "lanes.tsv rows: lane-claim's own rows, live statuses, CRLF, relative, ~, nested and top-level files" {
   git -C "$MAIN" worktree add -q "$T/owner" -b owner
   OWN="$T/owner" W="echo x > $HOME/.claude/notes.md" L="$ORCHESTRATE_STATE_DIR/o__r/lanes.tsv"
