@@ -277,6 +277,71 @@ decide_as() {
   decide "rm -rf $HOME/.claude/skills" "$OWN"; asked "no registered lane"
   decide "echo x > $HOME/.claude/skillsfoo/x" "$OWN"; asked "writes outside the lane worktree"
   decide "echo x > $HOME/.claude/settings.json" "$OWN"; asked "writes outside the lane worktree"
+  # Pins (#464): a `..` out of skills/ is the settings.json decision, a symlink inside skills/ that
+  # leaves bounds is no skills write, and a registered lane gets no user-level carve-out.
+  decide "echo x > $HOME/.claude/skills/../settings.json" "$OWN"; asked "writes outside the lane worktree"
+  mkdir -p "$T/elsewhere"
+  ln -s "$T/elsewhere" "$HOME/.claude/skills/out"
+  decide "echo x > $HOME/.claude/skills/out/f" "$OWN"; asked "writes outside the lane worktree"
+  register_lane "$OWN"
+  decide "echo x > $HOME/.claude/skills/x/f" "$OWN"; denied "outside the lane worktree"
+}
+
+@test "mv sources are judged as deletions: rm -r for a directory, rm for a file (#465)" {
+  local src ctx cwd rmf want
+  git -C "$MAIN" worktree add -q "$T/owner" -b owner
+  OWN="$T/owner"
+  mkdir -p "$HOME/.ssh" "$HOME/.gradle" "$T/forb/src" "$T/plain" "$LANE/d" "$LANE/real" "$HOME/.claude/projects/p/memory"
+  : >"$HOME/.gradle/gradle.properties.new"; : >"$HOME/.ssh/known_hosts.new"; : >"$T/forb/src/f"
+  : >"$HOME/.claude/projects/p/memory/x.tmp"
+  printf '%s\n' "$T/forb" >"$ORCHESTRATE_STATE_DIR/lane-forbidden"
+  # Parity: the mv decision equals the rm decision on the same source (rm -r for a directory, rm for a
+  # file), in the main checkout (no lane), the owner's worktree (no known lane) and a known lane.
+  for ctx in main owner lane agent; do
+    case $ctx in
+      main) cwd=$MAIN ;;
+      owner) cwd=$OWN ;;
+      *) cwd=$LANE ;;
+    esac
+    for src in "$HOME/.gradle/gradle.properties.new" "$HOME/.ssh/known_hosts.new" "$HOME/.ssh" \
+      "$HOME/.gradle" "$T/forb/src" "$T/forb/src/f" "$T/plain/missing" "$T/plain"; do
+      if [ -d "$src" ] && [ ! -L "$src" ]; then rmf="rm -r"; else rmf="rm"; fi
+      if [ "$ctx" = agent ]; then decide_as agent-1 "$rmf $src" "$cwd"; else decide "$rmf $src" "$cwd"; fi
+      want=$(verdict)
+      if [ "$ctx" = agent ]; then decide_as agent-1 "mv $src $T/scratch/x" "$cwd"; else decide "mv $src $T/scratch/x" "$cwd"; fi
+      [ "$(verdict)" = "$want" ] || { echo "$ctx: mv $src is '$(verdict)', $rmf is '$want'"; return 1; }
+    done
+  done
+  # Regression: a file renamed under a protected tree is no hard deny outside a lane.
+  decide "mv $HOME/.gradle/gradle.properties.new $HOME/.gradle/gradle.properties" "$MAIN"; allowed
+  decide "mv $HOME/.gradle/gradle.properties.new $HOME/.gradle/gradle.properties" "$OWN"; asked
+  decide "mv $HOME/.ssh/known_hosts.new $HOME/.ssh/known_hosts" "$MAIN"; allowed
+  decide "mv $HOME/.ssh/known_hosts.new $HOME/.ssh/known_hosts" "$OWN"; asked
+  # A protected directory is still a deny; a forbidden root is denied in a known lane.
+  decide "mv $HOME/.ssh $T/scratch/x" "$MAIN"; denied "protected path"
+  decide "mv $HOME/.gradle $T/scratch/x" "$OWN"; denied "protected path"
+  decide "mv $T/forb/src $T/scratch/x"; denied "mv source $T/forb/src"
+  # A source that does not exist yet is judged as rm (write-then-rename): no hard deny outside a lane.
+  decide "echo x > $HOME/.gradle/new.tmp && mv $HOME/.gradle/new.tmp $HOME/.gradle/new" "$MAIN"; allowed
+  decide "mv $HOME/.ssh/gone $T/scratch/x" "$OWN"; asked
+  decide "mv $HOME/.gradle/* $T/scratch/x" "$MAIN"; denied
+  # A known lane: a source outside the lane is denied, inside the lane or temp is allowed.
+  decide_as agent-1 "mv $T/plain/a $LANE/x"; denied "mv source"
+  decide "mv a b"; allowed
+  decide "mv $T/scratch/a $T/scratch/b"; allowed
+  decide "mv $LANE/a $LANE/b"; allowed
+  # -t and -- forms judge the sources too.
+  decide "mv -t $LANE/d $T/plain/a $LANE/b"; denied "mv source"
+  decide "mv --target-directory=$LANE/d $T/plain/a"; denied "mv source"
+  decide "mv -- $T/plain/a $LANE/x"; denied "mv source"
+  # A symlink source moves the link only, even when it points at a protected directory.
+  ln -s "$HOME/.ssh" "$LANE/link"
+  decide "mv $LANE/link $LANE/x"; allowed
+  # Claude auto-memory atomic rename stays allowed in a known lane.
+  decide "mv $HOME/.claude/projects/p/memory/x.tmp $HOME/.claude/projects/p/memory/x"; allowed
+  decide_as agent-1 "mv $HOME/.claude/projects/p/memory/x.tmp $HOME/.claude/projects/p/memory/x"; allowed
+  # Pin: cp sources are not deletions.
+  decide "cp $T/plain/a $LANE/x"; allowed
 }
 
 @test "lanes.tsv rows: lane-claim's own rows, live statuses, CRLF, relative, ~, nested and top-level files" {

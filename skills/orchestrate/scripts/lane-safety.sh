@@ -11,7 +11,8 @@
 # Also denied in a lane (cwd in a linked git worktree, or $WAAAGH_LANE_ROOT set): gradle --stop
 #   (it stops every lane's daemons), rm -r targets
 #   outside the lane root and temp dirs (or the lane root itself), rm -r targets built from a
-#   variable the hook cannot expand, and shell writes (>, >>, tee, cp, mv, sed -i, dd of=, ...)
+#   variable the hook cannot expand, and shell writes (>, >>, tee, cp, mv, sed -i, dd of=, ...; mv
+#   sources are judged as deletions: like rm -r for a directory, like rm for a file, a symlink or a path not yet there, #465)
 #   that resolve outside the lane root, temp dirs, the state dir and $WAAAGH_LANE_ALLOW (temp dirs:
 #   $WAAAGH_LANE_TEMP, default /tmp:/private/tmp:/var/folders:$TMPDIR; lists are colon-separated),
 #   or whose real target through a symlink does (anything under /dev aside); rm without -r and
@@ -1449,7 +1450,7 @@ record_vars() {
 
 analyze_simple() {
   local term=$1 base=$2 depth=$3; shift 3
-  local args=() t i via_xargs=no silenced=no nredir=0 only_err=no kill_quiet=no kill_literal=no filered=no stop_named=no
+  local args=() t i mvrec mvp via_xargs=no silenced=no nredir=0 only_err=no kill_quiet=no kill_literal=no filered=no stop_named=no
   # split redirections from words
   while (($#)); do
     t=$1; shift
@@ -1903,6 +1904,25 @@ analyze_simple() {
         check_ln "$base" ${lna[@]+"${lna[@]}"} -- ${srcs[@]+"${srcs[@]}"} "$last"
       else
         if [[ -n "$tdir" ]]; then [[ -z "$last" ]] || srcs+=("$last"); last=$tdir; fi
+        # mv takes its sources away (#465): each is judged as a deletion, like rm -r for a directory,
+        # like rm for anything else: a file, a symlink (mv moves the link) or a path that does not
+        # exist yet (it can hold only what the same command creates); a glob, brace or variable word
+        # cannot be told, so it is judged as rm -r.
+        if [[ $c == mv ]]; then
+          for t in ${srcs[@]+"${srcs[@]}"}; do
+            mvrec=yes
+            if subst_word "$t" "$base"; then
+              mvp=$sw
+              case "$mvp" in
+                *[\*?\[\{\}\$\`]* | */) ;;
+                *)
+                  [[ "$mvp" == /* ]] || mvp="$base/$mvp"
+                  if [[ -L "$mvp" || ! -d "$mvp" ]]; then mvrec=no; fi ;;
+              esac
+            fi
+            check_delete "$t" "$base" "mv source" "$mvrec"
+          done
+        fi
         if [[ -n "$last" ]] && ! { [[ $c == cp ]] && local_props "$last" "$base" "${srcs[@]:-}"; }; then
           check_write "$last" "$base" "$c"
         fi
