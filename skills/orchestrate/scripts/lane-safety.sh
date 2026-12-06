@@ -53,6 +53,8 @@
 #   own worktree by cd.
 # Quieter writes: ~/.claude/projects/<project>/memory is writable from every session; in the
 #   owner's session `cp .../android/local.properties <linked worktree>/android/` is allowed, and
+#   ~/.claude/skills, commands and agents (user-level skills, commands, agents; the dir or anything
+#   under it) are writable in the owner's session only, denied in a known lane (#453);
 #   WAAAGH_OWNER_SIBLING_WORKTREES=allow (default ask) allows writes and rm -r below another linked
 #   worktree of the same repository without a cd into it. `rm -r "$VAR"` is judged by VAR's value
 #   when a straight-line top-level literal assignment (VAR=..., export VAR=...) set it and VAR
@@ -694,6 +696,15 @@ claude_memory() {
 }
 # claude_memory_p PATH: claude_memory, PATH being physical ($HOME spelled either way).
 claude_memory_p() { claude_memory "$1" || claude_memory "$1" "$(phys "$home")"; }
+# claude_user_dir PATH [HOME]: PATH is ~/.claude/skills, commands or agents (below HOME, default
+# $HOME) or anything under one: user-level skills, commands and agents (#453). Only the owner's
+# session may write there (judge_write and real_ok check known_lane).
+claude_user_dir() {
+  local rest=${1#"${2:-$home}/.claude/"}
+  [[ "$rest" != "$1" && "$rest" =~ ^(skills|commands|agents)(/|$) ]]
+}
+# claude_user_dir_p PATH: claude_user_dir, PATH being physical ($HOME spelled either way).
+claude_user_dir_p() { claude_user_dir "$1" || claude_user_dir "$1" "$(phys "$home")"; }
 # sibling_worktree PATH: prints the linked worktree (not the main checkout, not this session's own
 # worktree) of this repository that holds PATH, spelled as PATH spells it when PATH reaches it
 # through a symlink git resolved. Listed once, lazily, from git worktree list.
@@ -948,7 +959,7 @@ judge_write() {
   t=$(expand "$1" "$2") || return 0
   if f=$(forbidden "$t"); then deny "$3: $(forbid_why "$t" "$f")"; return 0; fi
   [[ -n "$lane" ]] || return 0
-  if ! { in_allowed "$t" || claude_memory "$t" || owner_sibling "$t"; }; then lane_deny "$3: $why"; return 0; fi
+  if ! { in_allowed "$t" || claude_memory "$t" || owner_sibling "$t" || { [[ $known_lane != yes ]] && claude_user_dir "$t"; }; }; then lane_deny "$3: $why"; return 0; fi
   rt=$(real "$t")
   [[ "$rt" != "$t" ]] || return 0
   case "$rt" in /dev | /dev/*) return 0 ;; esac
@@ -959,7 +970,7 @@ real_ok() {
   local a
   ! in_allowed "$1" || return 0
   for a in ${allowed_p[@]+"${allowed_p[@]}"}; do ! inside "$1" "$a" || return 0; done
-  claude_memory_p "$1" || owner_sibling "$1"
+  claude_memory_p "$1" || owner_sibling "$1" || { [[ $known_lane != yes ]] && claude_user_dir_p "$1"; }
 }
 # check_ln BASE ARG...: ln (#384). Each link is a write at the link path; its target (a relative
 # symlink target resolves against the link's directory, a hard link's or ln -r's against BASE) is

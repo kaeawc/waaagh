@@ -79,7 +79,10 @@ call (the payload carries `agent_id`), a session with `WAAAGH_LANE_ROOT` set, or
 is the owner's own session (the Claude desktop app runs every session in one), so the same rules
 **ask** there instead: the owner approves or declines in the permission prompt. Register every lane
 with `lane-claim.sh add` before it starts, or its out-of-worktree writes reach the owner as prompts
-rather than denials. Temp dirs are `/tmp`, `/private/tmp`, `/var/folders` and
+rather than denials. A write to `~/.claude/skills/`, `~/.claude/commands/` or `~/.claude/agents/`
+(user-level skills, commands, agents; #453) is **allowed** in the owner's own session and
+**denied** in a known lane; `rm` there is judged as before. Temp dirs are `/tmp`, `/private/tmp`,
+`/var/folders` and
 `$TMPDIR` (`WAAAGH_LANE_TEMP` overrides); `WAAAGH_LANE_ALLOW` adds roots (colon-separated).
 The hook follows `cd` the way the shell does: `..` in a `cd` argument is applied by text against
 the logical working directory, and only `cd -P` resolves symlinks. Paths given to writes and
