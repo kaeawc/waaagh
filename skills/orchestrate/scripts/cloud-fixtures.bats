@@ -116,7 +116,7 @@ has() { grep -qF -- "$2" "$1" || { echo "missing in ${1#"$ROOT"/}: $2"; return 1
   comment 40 $'<details><summary>fixtures/d.txt</summary>\n\nraw\n</details>'
   run cd_ payload --issue 7 --env env_1 --source u --base main
   [ "$status" -eq 0 ]
-  msg=$(jq -r '.job_config.ccr.events[0].data.message' <<<"$output")
+  msg=$(jq -r '.job_config.ccr.events[0].data.message.content' <<<"$output")
   [[ "$msg" == *"Implement the issue, with tests. Commit the captured fixtures from https://github.com/o/r/issues/7#issuecomment-40 verbatim; never hand-write, trim or regenerate them."* ]]
   [[ "$msg" != *'{{'* ]]
   # Real limit: 65,536 characters on a routine run's text (brief-size.bats, #239); held to half.

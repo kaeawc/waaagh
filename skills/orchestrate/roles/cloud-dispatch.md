@@ -44,7 +44,7 @@ An issue a Hive worker or local lane holds is not dispatched: check `lane-claim.
    2. `cloud-dispatch.sh payload --issue N --env ENV --source SOURCE [--model MODEL] --gates
       "GATES"` prints the create object: `run_once_at` staggered 20 s after the last dispatched
       run (and at least 60 s out), `job_config.ccr.environment_id`, `session_context.sources` and
-      `model`, and the brief as `events[0].data.message`. Exit 3: already dispatched, skip it.
+      `model`, and the brief as `events[0].data.message.content`. Exit 3: already dispatched, skip it.
       It first runs the **fixtures check** (`../device-cloud-handoff.md`): an issue that mentions
       captured fixtures must carry them (a `<details>` comment or a linked fixtures PR), and the
       brief then says "commit the fixtures from <url> verbatim". Exit 5: they are missing — `queue
@@ -90,10 +90,10 @@ An issue a Hive worker or local lane holds is not dispatched: check `lane-claim.
 ## Learned in campaigns
 
 - **Seed message shape.** `events[0].data.message` must be a message object,
-  `{"role": "user", "content": "<prompt>"}`, with the event's `type: "user"` and a fresh `uuid`.
-  A bare string reaches the session unreadable: one campaign's first four routines sat idle and
-  were expired (#440). Until #440 lands, `cloud-dispatch.sh payload` still emits the bare string,
-  so wrap it before `create`.
+  `{"role": "user", "content": "<prompt>"}`, with the event's `type: "user"`, `session_id: ""`,
+  `parent_tool_use_id: null` and a fresh lowercase `uuid`. A bare string reaches the session
+  unreadable (#440). `payload` emits all of these and a top-level `clear_mcp_connections: true`,
+  so cloud lanes get no connectors; send its output to `create` as is.
 - **Only the script writes the ledger.** Hand-appended `printf` rows in `cloud-sessions.tsv`
   mixed 4- and 5-column shapes and notes in the wrong column (106 rows in two shapes in one
   campaign), and `status`, `stale` and `next` then misread them. Use `record`, `record --kind
