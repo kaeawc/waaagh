@@ -72,6 +72,41 @@ EOF
   [[ "$output" == *"the Callers of changed functions section lists no caller"* ]]
 }
 
+@test "the callers section is accepted as a heading or as an inline label (#443)" {
+  local start n=0
+  for start in '## Callers of changed functions' 'Callers of changed functions:' '**Callers of changed functions:**' \
+    '**Callers of changed functions**:' '- callers of changed functions:'; do
+    n=$((n + 1))
+    printf 'input-meaning: changed\n\n%s\n- `a.sh:12`: passes ms\n- foo.sh:12: passes ms\n\n## Findings\nNone.\n' "$start" >"$F"
+    run rl record --pr "$n" --verdict ship --findings "$F"
+    [ "$status" -eq 0 ]
+    [ "$(verdict_of "$n")" = ship ]
+  done
+}
+
+@test "an inline callers label followed directly by another label or heading lists no caller (#443)" {
+  printf 'input-meaning: changed\n\nCallers of changed functions:\n**Findings:**\nNone.\n' >"$F"
+  run rl record --pr 5 --verdict ship --findings "$F"
+  [ "$status" -eq 6 ]
+  [[ "$output" == *"the Callers of changed functions section lists no caller"* ]]
+  printf 'input-meaning: changed\n\n**Callers of changed functions:**\n\n## Findings\nNone.\n' >"$F"
+  run rl record --pr 6 --verdict ship --findings "$F"
+  [ "$status" -eq 6 ]
+  [[ "$output" == *"the Callers of changed functions section lists no caller"* ]]
+  printf 'input-meaning: changed\n\nCallers of changed functions:\nFindings:\n- a.sh:1: x\n' >"$F"
+  run rl record --pr 7 --verdict ship --findings "$F"
+  [ "$status" -eq 6 ]
+  [ "$(verdict_of 7)" = incomplete ]
+}
+
+@test "with no callers section the note names the expected heading (#443)" {
+  printf 'input-meaning: changed\n\n## Findings\nNone.\n' >"$F"
+  run rl record --pr 5 --verdict ship --findings "$F"
+  [ "$status" -eq 6 ]
+  [[ "$output" == *'expected a "## Callers of changed functions" heading followed by at least one caller'* ]]
+  [[ "$(rl latest --pr 5)" == *'expected a "## Callers of changed functions" heading followed by at least one caller'* ]]
+}
+
 @test "an incomplete ship on a PR held already keeps the hold and still exits 6" {
   rl record --pr 5 --verdict fix-first >/dev/null
   printf 'input-meaning: maybe\n' >"$F"
