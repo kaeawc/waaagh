@@ -157,6 +157,37 @@ asked() {
   decide "xcrun simctl boot 0F1E2D3C-AAAA-BBBB-CCCC-123456789ABC"; allowed
 }
 
+@test "Simulator.app is matched as an application, not as a substring (#452)" {
+  decide "open /x/auto-mobile-simulator/build/simee.app"; allowed
+  decide "open -a Safari /x/simulator/index.html"; allowed
+  decide "open -b com.apple.Safari"; allowed
+  decide "open /Applications/Xcode.app/Contents/Developer/Applications/Simulator.app"; denied "never open Simulator.app"
+  decide "open /x/Simulator.app/"; denied "never open Simulator.app"
+  decide "open -a Simulator.app"; denied "never open Simulator.app"
+  decide "open -a /Applications/Xcode.app/Contents/Developer/Applications/simulator.app"; denied "never open Simulator.app"
+  decide "open -b com.apple.iphonesimulator"; denied "never open Simulator.app"
+  decide "open /x/Simulator.app/."; denied "never open Simulator.app"
+  decide "open /x/Simulator.app/Contents/.."; denied "never open Simulator.app"
+  decide "open /x/Simulator.app/Contents/MacOS/Simulator"; denied "never open Simulator.app"
+  mkdir -p "$BATS_TEST_TMPDIR/xc/Simulator.app" "$BATS_TEST_TMPDIR/build/simee.app"
+  decide "open $BATS_TEST_TMPDIR/xc/Simulator.ap?"; denied "never open Simulator.app"
+  decide "open $BATS_TEST_TMPDIR/xc/Simulat*"; denied "never open Simulator.app"
+  decide "open -a $BATS_TEST_TMPDIR/xc/Simulat*"; denied "never open Simulator.app"
+  decide "open $BATS_TEST_TMPDIR/build/*.app"; allowed
+  decide "open $BATS_TEST_TMPDIR/build/*"; allowed
+  decide "open /x/(S|s)imulator.app"; [[ "$(reason)" == *"zsh glob syntax"* ]]
+  decide "open -a /x/Simulator.app/."; denied "never open Simulator.app"
+  decide "osascript -e 'tell application id \"com.apple.iphonesimulator\" to quit'"; denied "never quit Simulator.app"
+  decide "osascript -e 'tell application \"Finder\" to close window of folder \"/x/simulator\"'"; allowed
+  decide "osascript -e 'tell application \"Simulator\" to activate'"; allowed
+  decide "osascript -e 'do shell script \"killall Simulator\"'"; denied "never quit Simulator.app"
+  decide "osascript -e 'tell application \"System Events\" to tell process \"Simulator\" to quit'"; denied "never quit Simulator.app"
+  decide "osascript -e 'tell application \"Finder\" to close window \"my-simulator-notes\"'"; allowed
+  decide "killall simulator"; denied "never quit Simulator.app"
+  decide "killall my-simulator-helper"; denied "killall kills by name"
+  [[ "$(reason)" != *Simulator.app* ]]
+}
+
 @test "adb: kill-server and an emulator kill without a serial are denied" {
   decide "adb kill-server"; denied "adb kill-server"
   decide "adb emu kill"; denied "without -s"

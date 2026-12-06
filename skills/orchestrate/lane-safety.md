@@ -18,7 +18,7 @@ ownership (`scripts/device-lock.sh`, SKILL.md "Isolation and ownership").
 3. **Kill only PIDs you recorded when starting the process.** No `pkill`, `killall`, `xargs kill`
    or `kill $(pgrep …)`; no `adb kill-server`, and `adb emu kill` only with `-s <your serial>`.
    No `./gradlew --stop`: it stops every lane's Gradle daemons, running builds included.
-4. **Never open or quit Simulator.app.** Use `xcrun simctl` on your own device only, never on
+4. **Never open or quit Simulator.app.** The rule matches the application, not the word: `open` of an operand whose last path component is `Simulator.app`, `open -a Simulator`, `open -b com.apple.iphonesimulator`, an `osascript` that quits, kills or closes `application "Simulator"`, and `killall Simulator` are denied; any other `.app` or path is judged on its own, whatever its directories are called. Use `xcrun simctl` on your own device only, never on
    `all`.
 5. **Enter the worktree (`EnterWorktree`) before editing.** Never write files with shell
    redirection, `tee`, `sed -i`, `cp` or an interpreter to get past the edit hook. If the hook
@@ -57,7 +57,7 @@ command (quotes, comments and heredoc bodies are data; `bash -c`, `eval`, `$(…
 | a brace expansion (`rm -rf {~,zz}`, `touch {../../..,zz}/README`): every word is judged; more than 100 words, braces around a variable the hook cannot spell out, a quoted or escaped brace or comma beside one (`rm -rf {hm/.ssh,'{'}`), or a word over 4096 characters or 64 braces | as each word; ask | as each word; deny |
 | a glob with more than 2 globbed path parts (`echo x > /System/*/*/*/*/x`), or unquoted zsh glob syntax in a write, delete, `ln` or `cd` operand (`h(m\|x)`, `(hm)`, `^`, `**/`, a `#` after a glob character, a numeric range `<1-10>` or `<->` (#389), a `~` past the start, a `~NAME` the hook cannot spell out (below); a quoted `'out/a (1).txt'`, a lone `#` as in `out/b#1` and `out/**`, which both shells read as `out/*`, are plain words): refused unexpanded, as is what is left once the hook has spent 3 seconds expanding | ask | deny |
 | `pkill`, `killall`, `xargs kill`, `kill` fed by `pgrep`/`pidof`/`lsof`/`ps`, `kill -1` | deny | deny |
-| quitting, killing or opening Simulator.app; `simctl shutdown/erase/delete all` | deny | deny |
+| opening Simulator.app (`open -a Simulator`, `open -b com.apple.iphonesimulator`, an operand ending in `Simulator.app`), an `osascript` quit, kill or close of application "Simulator", `killall Simulator` (a path or name that merely contains "simulator" is not matched); `simctl shutdown/erase/delete all` | deny | deny |
 | `adb kill-server`; `adb emu kill` without `-s` | deny | deny |
 | `gradle --stop`, `./gradlew --stop` (every compatible daemon on the host) | allow | deny |
 | `>`, `>>`, `tee`, `cp`, `mv`, `sed -i`, `perl -i`, `dd of=` writing outside the worktree, temp dirs and the state dir (the `-t` directory of `cp`/`mv`/`install` also as `-tDIR` or in a cluster, `-ft DIR`; options with a value, `-S` and `install -m/-o/-g`, skipped wherever they stand; `rsync -t` keeps times, #389) | allow | deny |
