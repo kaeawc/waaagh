@@ -1622,7 +1622,14 @@ analyze_simple() {
       fi ;;
     pkill | killall)
       deny "$c kills by name or pattern: kill only PIDs you recorded at start"
-      [[ "$c" != killall ]] || { low=$(tr '[:upper:]' '[:lower:]' <<<"${a[*]:-}"); [[ "$low" != *simulator* ]] || deny "never quit Simulator.app: it shuts down every booted simulator"; } ;;
+      # The Simulator reason is added for the application's own name only (#452), not for any
+      # argument that merely contains "simulator"; killall stays denied either way.
+      if [[ "$c" == killall ]]; then
+        for t in "${a[@]:-}"; do
+          low=$(tr '[:upper:]' '[:lower:]' <<<"$t")
+          [[ "$low" != simulator ]] || deny "never quit Simulator.app: it shuts down every booted simulator"
+        done
+      fi ;;
     kill)
       [[ $via_xargs == no ]] || deny "xargs kill kills whatever a search matched: kill only PIDs you recorded at start"
       for t in "${a[@]:-}"; do [[ "$t" != -1 ]] || deny "kill -1 signals every process you own"; done
@@ -1732,13 +1739,73 @@ analyze_simple() {
         for t in "${starts[@]}"; do check_delete "$t" "$base" "find -delete"; done
       fi ;;
     osascript)
+      # Match the application a script targets (#452), not the word: a path or a name that merely
+      # contains "simulator" stays allowed.
       low=$(tr '[:upper:]' '[:lower:]' <<<"${a[*]:-}")
-      if [[ "$low" == *simulator* && ( "$low" == *quit* || "$low" == *kill* || "$low" == *close* ) ]]; then
+      # "simulator" counts as a word of its own (an app or process name, a killall argument), never
+      # as a path component or part of a hyphenated name; the bundle id and a Simulator.app path
+      # count anywhere.
+      if [[ "$low" == *quit* || "$low" == *kill* || "$low" == *close* ]] &&
+        [[ "$low" =~ (^|[^[:alnum:]/_.-])simulator($|[^[:alnum:]/_-]) || "$low" == *com.apple.iphonesimulator* ||
+          "$low" == */simulator.app* ]]; then
         deny "never quit Simulator.app: it shuts down every booted simulator; use xcrun simctl on your own device"
       fi ;;
     open)
-      low=$(tr '[:upper:]' '[:lower:]' <<<"${a[*]:-}")
-      [[ "$low" != *simulator* ]] || deny "never open Simulator.app; boot your own device with xcrun simctl boot <udid>" ;;
+      # Match the application (#452), not the word: any path component of an operand (or of the -a
+      # value) that is Simulator.app (so Simulator.app/., Simulator.app/Contents/MacOS/... count), -a
+      # naming Simulator, or -b com.apple.iphonesimulator. Each operand is judged as the shell makes
+      # it: braces split, globs expanded on disk (Simulator.ap? counts, build/*.app is its matches),
+      # and zsh-only glob syntax ((S|s)imulator.app) refused. Other paths are fine whatever their
+      # directories are called.
+      local ot ow ol oc oname want="" orc
+      local -a ocs ows oex
+      for ot in "${a[@]:-}"; do
+        orc=0; pre_words "$ot" "$base" "open $ot" || orc=$?
+        ((orc != 2)) || continue
+        if ((orc == 0)); then ows=("${bw[@]}"); else ows=("$ot"); fi
+        oex=()
+        for ow in "${ows[@]}"; do
+          if subst_word "$ow" "$base"; then ow=$sw; else unmark "$ow"; ow=$um; fi
+          if globbed "$ow"; then
+            glob_expand "$ow" "$base" "open $ot" || continue
+            oex+=("${gw[@]:-}")
+          else
+            oex+=("$ow")
+          fi
+        done
+        oname=""
+        for ow in "${oex[@]:-}"; do
+          [[ -n "$ow" ]] || continue
+          ol=$(tr '[:upper:]' '[:lower:]' <<<"$ow")
+          IFS=/ read -ra ocs <<<"$ol"
+          for oc in "${ocs[@]:-}"; do
+            [[ "$oc" != simulator.app ]] || deny "never open Simulator.app; boot your own device with xcrun simctl boot <udid>"
+          done
+          if [[ -n "$want" ]]; then
+            if [[ "$want" == b ]]; then
+              [[ "$ol" != com.apple.iphonesimulator ]] || deny "never open Simulator.app; boot your own device with xcrun simctl boot <udid>"
+            else
+              while [[ "$ol" == */ ]]; do ol=${ol%/}; done
+              oname=${ol##*/}; oname=${oname%.app}
+              [[ "$oname" != simulator ]] || deny "never open Simulator.app; boot your own device with xcrun simctl boot <udid>"
+            fi
+          fi
+        done
+        if [[ -n "$want" ]]; then want=""; continue; fi
+        # A short-option cluster holding -a or -b: the value is what follows, else the next word.
+        unmark "$ot"; ol=$(tr '[:upper:]' '[:lower:]' <<<"$um")
+        if [[ "$ol" =~ ^-[^ab-]*([ab])(.*)$ ]]; then
+          if [[ -z "${BASH_REMATCH[2]}" ]]; then want=${BASH_REMATCH[1]}; continue; fi
+          oname=${BASH_REMATCH[2]}
+          if [[ "${BASH_REMATCH[1]}" == b ]]; then
+            [[ "$oname" != com.apple.iphonesimulator ]] || deny "never open Simulator.app; boot your own device with xcrun simctl boot <udid>"
+          else
+            while [[ "$oname" == */ ]]; do oname=${oname%/}; done
+            oname=${oname##*/}; oname=${oname%.app}
+            [[ "$oname" != simulator ]] || deny "never open Simulator.app; boot your own device with xcrun simctl boot <udid>"
+          fi
+        fi
+      done ;;
     xcrun | simctl)
       local s=("${a[@]:-}")
       [[ "$c" != xcrun ]] || { [[ "${s[0]:-}" == simctl ]] && s=("${s[@]:1}") || s=(); }
