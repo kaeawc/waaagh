@@ -531,12 +531,14 @@ case "$cmd" in
     if [[ -n "$brief_ref" ]]; then msg=$(prompt_line); else msg=$(render_brief); fi
     if [[ "$brief_ref" == repair ]]; then name="${repo##*/} #$issue cloud repair of PR #$pr"; fi
     if [[ "$brief_ref" == review ]]; then name="${repo##*/} #$issue cloud review of PR #$pr"; fi
+    uuid=$( (uuidgen 2>/dev/null || cat /proc/sys/kernel/random/uuid) | tr 'A-F' 'a-f')
     jq -n --arg name "$name" --arg at "$(orch_iso "$at")" --arg env "$env_id" \
-      --argjson src "$src" --arg model "$model" --arg msg "$msg" '
-      {name: $name, run_once_at: $at,
+      --argjson src "$src" --arg model "$model" --arg msg "$msg" --arg uuid "$uuid" '
+      {name: $name, run_once_at: $at, clear_mcp_connections: true,
        job_config: {ccr: {environment_id: $env,
          session_context: ({sources: [$src]} + (if $model == "" then {} else {model: $model} end)),
-         events: [{data: {message: $msg}}]}}}'
+         events: [{data: {message: {content: $msg, role: "user"}, parent_tool_use_id: null,
+                          session_id: "", type: "user", uuid: $uuid}}]}}}'
     ;;
   pace)
     until_t=0

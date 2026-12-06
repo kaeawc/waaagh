@@ -119,7 +119,7 @@ ver() { # ver K: the version on the first line of waaagh's K brief, so a bump ne
 @test "payload --brief-ref sends a one-line prompt" {
   run cd_ payload --issue 5 --env env_1 --source u --base main --fixtures none --brief-ref implement
   [ "$status" -eq 0 ]
-  msg=$(jq -r '.job_config.ccr.events[0].data.message' <<<"$output")
+  msg=$(jq -r '.job_config.ccr.events[0].data.message.content' <<<"$output")
   [ "$msg" = "Follow .claude/briefs/implement.md for issue #5 (branch work/5-auto)." ]
   run cd_ brief --issue 5 --brief-ref implement
   [ "$output" = "Follow .claude/briefs/implement.md for issue #5 (branch work/5-auto)." ]
@@ -133,7 +133,7 @@ ver() { # ver K: the version on the first line of waaagh's K brief, so a bump ne
     html_url: "https://github.com/o/r/issues/7#issuecomment-40"}]' >"$FX/comments.json"
   run cd_ payload --issue 7 --env env_1 --source u --base main --brief-ref implement
   [ "$status" -eq 0 ]
-  msg=$(jq -r '.job_config.ccr.events[0].data.message' <<<"$output")
+  msg=$(jq -r '.job_config.ccr.events[0].data.message.content' <<<"$output")
   [ "$msg" = "Follow .claude/briefs/implement.md for issue #7 (branch work/7-auto). Fixtures: https://github.com/o/r/issues/7#issuecomment-40 (commit verbatim)." ]
 }
 
@@ -145,7 +145,7 @@ ver() { # ver K: the version on the first line of waaagh's K brief, so a bump ne
   run cd_ payload --issue 5 --pr '#31' --env env_1 --source u --base main --brief-ref repair
   [ "$status" -eq 0 ]
   jq -e '.name == "r #5 cloud repair of PR #31" and .run_once_at == "2026-09-27T12:01:20Z"
-    and .job_config.ccr.events[0].data.message == "Follow .claude/briefs/repair.md for PR #31 (issue #5, branch work/5-auto)."' <<<"$output"
+    and .job_config.ccr.events[0].data.message.content == "Follow .claude/briefs/repair.md for PR #31 (issue #5, branch work/5-auto)."' <<<"$output"
   [ ! -s "$FX/calls" ]
   run cd_ record --issue 5 --kind repair --pr 31 --trigger trig_r --run-at 2026-09-27T12:01:20Z
   [ "${lines[0]}" = "recorded 5 trig_r 2026-09-27T12:01:20Z repair" ]
@@ -166,7 +166,7 @@ ver() { # ver K: the version on the first line of waaagh's K brief, so a bump ne
   run cd_ payload --issue 5 --pr 31 --env env_1 --source u --base main --brief-ref review
   [ "$status" -eq 0 ]
   jq -e '.name == "r #5 cloud review of PR #31"
-    and .job_config.ccr.events[0].data.message == "Follow .claude/briefs/review.md for PR #31 (issue #5)."' <<<"$output"
+    and .job_config.ccr.events[0].data.message.content == "Follow .claude/briefs/review.md for PR #31 (issue #5)."' <<<"$output"
   run cd_ brief --issue 5 --pr 31 --brief-ref review
   [ "$output" = "Follow .claude/briefs/review.md for PR #31 (issue #5)." ]
   cd_ record --issue 5 --kind repair --pr 31 --trigger trig_r --run-at 2026-09-27T12:01:20Z

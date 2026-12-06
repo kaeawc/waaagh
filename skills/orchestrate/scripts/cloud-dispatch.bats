@@ -77,7 +77,10 @@ has() { grep -qF -- "$2" "$1" || { echo "missing in ${1#"$ROOT"/}: $2"; return 1
     and .job_config.ccr.environment_id == "env_1"
     and .job_config.ccr.session_context.sources == [{git_repository: {url: "https://github.com/o/r"}}]
     and .job_config.ccr.session_context.model == "claude-x"
-    and (.job_config.ccr.events[0].data.message | contains("issue #5"))' <<<"$output"
+    and (.job_config.ccr.events[0].data.message.content | contains("issue #5"))' <<<"$output"
+}
+
+@test "payload staggers the next run after the latest recorded one" {
   cd_ record --issue 5 --trigger trig_a --run-at 2026-09-27T12:01:00Z
   # The next run is staggered 20 s after the latest recorded run, not at now+60 again.
   run cd_ payload --issue 6 --env env_1 --source '{"repo":"o/r"}' --base main --fixtures none
@@ -85,6 +88,17 @@ has() { grep -qF -- "$2" "$1" || { echo "missing in ${1#"$ROOT"/}: $2"; return 1
     and .job_config.ccr.session_context == {sources: [{repo: "o/r"}]}' <<<"$output"
   run cd_ payload --issue 6 --env env_1 --source u --base main --at 1790510700 --fixtures none
   jq -e '.run_once_at == "2026-09-27T12:05:00Z"' <<<"$output"
+}
+
+@test "payload emits the user event fields and clears MCP connections" {
+  run cd_ payload --issue 5 --env env_1 --source u --base main --fixtures none
+  [ "$status" -eq 0 ]
+  jq -e '.clear_mcp_connections == true
+    and .job_config.ccr.events[0].data.type == "user"
+    and .job_config.ccr.events[0].data.session_id == ""
+    and .job_config.ccr.events[0].data.parent_tool_use_id == null
+    and .job_config.ccr.events[0].data.message.role == "user"
+    and (.job_config.ccr.events[0].data.uuid | test("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"))' <<<"$output"
 }
 
 @test "payload refuses an issue already dispatched and requires env and source" {

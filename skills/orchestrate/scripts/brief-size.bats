@@ -1,6 +1,6 @@
 #!/usr/bin/env bats
 # What the cloud brief size caps protect (#239). The only size limit that applies to dispatch is on
-# the cloud session's first message, the create payload's events[0].data.message: Anthropic
+# the cloud session's first message, the create payload's events[0].data.message.content: Anthropic
 # documents 65,536 characters for a routine run's text (POST /v1/claude_code/routines/{id}/fire,
 # "Maximum 65,536 characters"); the create call documents no lower one. So the message is measured
 # as cloud-dispatch.sh payload renders it, held to half that limit. A repository brief
@@ -32,7 +32,7 @@ STUB
   FIXTURES="https://github.com/o/r/issues/5#issuecomment-1234567890 https://github.com/o/r/pull/123456"
 }
 cd_() { "$SCRIPTS/cloud-dispatch.sh" "$@" --repo o/r --no-blocker-check; }
-message() { jq -r '.job_config.ccr.events[0].data.message' <<<"$1"; }
+message() { jq -r '.job_config.ccr.events[0].data.message.content' <<<"$1"; }
 
 @test "the rendered inline brief, the payload's first message, stays under half the documented limit" {
   run cd_ payload --issue 123456 --env env_1 --source u --base main --gates "$GATES" --fixtures "$FIXTURES"
