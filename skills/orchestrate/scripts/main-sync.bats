@@ -24,7 +24,12 @@ land() {
 mklock() {
   mkdir "$M/.git/main-sync.lock"
   echo "$1" >"$M/.git/main-sync.lock/pid"
-  echo "${2:-$(LC_ALL=C TZ=UTC0 ps -o lstart= -p "$1" | awk '{ $1 = $1; print }')}" >"$M/.git/main-sync.lock/start"
+  local st=""
+  if [ -z "${2:-}" ]; then
+    if [ -r "/proc/$1/stat" ]; then st=$(cat "/proc/$1/stat"); st=${st##*) }; st=$(awk '{ print $20 }' <<<"$st")
+    else st=$(LC_ALL=C TZ=UTC0 ps -o lstart= -p "$1" | awk '{ $1 = $1; print }'); fi
+  fi
+  echo "${2:-$st}" >"$M/.git/main-sync.lock/start"
 }
 ms() { run "$SCRIPTS/main-sync.sh" --repo-dir "$M" "$@"; }
 

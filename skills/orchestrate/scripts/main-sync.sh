@@ -63,7 +63,7 @@ fi
 gitdir=$(g rev-parse --path-format=absolute --git-common-dir 2>/dev/null || g rev-parse --git-common-dir)
 [[ "$gitdir" == /* ]] || gitdir=$dir/$gitdir
 lock="$gitdir/main-sync.lock"
-# The lock is a directory with the holder's `pid` and `start` (ps lstart) files. A lock is stale when
+# The lock is a directory with the holder's `pid` and `start` (lstart_of) files. A lock is stale when
 # its PID is dead or alive with another start time (PID reused); one with no pid file yet is its
 # creator's first moments, stale only when over a minute old (the creator died between mkdir and
 # write). Reclaiming: only the waiter that creates the mutex <lock>.reclaim may; under it the lock
@@ -71,7 +71,18 @@ lock="$gitdir/main-sync.lock"
 # goes (rmdir; one over 30 s old is abandoned and removed with rmdir alone). Every waiter, the
 # reclaimer included, then races on a plain mkdir of the lock, so a lock made after the check is
 # never touched.
-lstart_of() { LC_ALL=C TZ=UTC0 ps -o lstart= -p "$1" 2>/dev/null | awk 'NF { $1 = $1; print; exit }' || true; }
+# A process's start time, stable across calls: on Linux the starttime field of /proc/PID/stat (ps
+# derives lstart from uptime there, and it can move by a second between calls); elsewhere ps lstart.
+lstart_of() {
+  local st
+  if [[ -r "/proc/$1/stat" ]]; then
+    st=$(cat "/proc/$1/stat" 2>/dev/null) || return 0
+    st=${st##*) }
+    awk '{ print $20; exit }' <<<"$st"
+    return 0
+  fi
+  LC_ALL=C TZ=UTC0 ps -o lstart= -p "$1" 2>/dev/null | awk 'NF { $1 = $1; print; exit }' || true
+}
 lock_stale() {
   local h s cur
   [[ -d "$lock" ]] || return 1
