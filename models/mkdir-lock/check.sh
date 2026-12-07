@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Run TLC on one config (MkdirLock*.cfg or FlockLock*.cfg) and print the result; a counterexample comes out one line per step.
+# Run TLC on one config and print the result; a counterexample comes out one line per step.
 # Usage: check.sh [CONFIG.cfg]   (default MkdirLock.cfg; a bare name is looked up next to this
-#   script, a path is taken as given)
+#   script, a path is taken as given, so ../device-lock/DeviceLock.cfg works too). The spec is the
+#   .tla next to the config, named by the config's name up to its first _.
 # Needs java 11+ and tla2tools.jar v1.8.0 or later (for ALIAS): $TLA2TOOLS (absolute or relative to
 # the current dir), else <repo>/.tools/tla-1.8.0/tla2tools.jar.
 # TLC_WORKERS: TLC worker threads (default auto). With more than one, two runs may print different
@@ -20,7 +21,7 @@ jar=${TLA2TOOLS:-$here/../../.tools/tla-1.8.0/tla2tools.jar}
 meta=$(mktemp -d)
 trap 'rm -rf "$meta"' EXIT
 rc=0
-out=$(cd "$here" && java -XX:+UseParallelGC -cp "$jar" tlc2.TLC -deadlock -workers "${TLC_WORKERS:-auto}" -nowarning -noGenerateSpecTE \
+out=$(cd "${cfg%/*}" && java -XX:+UseParallelGC -cp "$jar" tlc2.TLC -deadlock -workers "${TLC_WORKERS:-auto}" -nowarning -noGenerateSpecTE \
   -metadir "$meta" -config "$cfg" "$spec" 2>&1) || rc=$?
 grep -E 'states generated|Finished in|No error has been found' <<<"$out" || true
 if grep -q 'is violated' <<<"$out"; then

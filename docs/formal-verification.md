@@ -251,3 +251,186 @@ inherit fd 9: the fetch and the merge run as `$(exec 9>&-; ...)`. Any new long-l
   on each configuration that should pass. A protocol simple enough to verify in a page, like flock,
   is better than a clever one that needs a 30-million-state search to find its holes.
 
+## approval-refresh.sh's lock (#486)
+
+`models/approval-refresh-lock/ApprovalRefreshLock.tla` (about 200 lines) models `take_lock` and
+the lock part of `cleanup` in `skills/orchestrate/scripts/approval-refresh.sh` step by step. The
+lock is `<git-dir>/approval-refresh.lock`, a directory with a `pid` file. A run tries three
+rounds. In each, it mkdirs the lock and writes its pid; with `set -e`, a write into a missing dir
+ends the run. If the mkdir fails, it reads `lock/pid` up to five times, 0.2 s apart, until it is
+non-empty, and fails if `kill -0` says that PID is alive. Otherwise it renames the lock to a
+unique tombstone. If the tombstone's pid is the one it read, it removes the tombstone; if not, it
+moves it back (onto a lock dir made in the meantime, `mv` puts it inside that dir). The EXIT trap
+removes `lock/pid` and the dir when `lock/pid` is its own PID. Paths are read as the script names
+them: `lock/pid` is whatever dir is at the lock path at that moment. The model has three runs on
+one worktree, any of them killed at any step, and the lock may start out left by a dead run. The
+five reads are the only timing: with `PidStall = FALSE` they come back empty only when the first
+and the last read saw the same thing with no stall needed, either a pid-less dir left by a dead run
+or no lock dir at all while no other run is about to mkdir (the holder released and nobody took
+the path for 0.8 s, an ordinary case).
+`PidStall = TRUE` adds a live run stalled 0.8 s between its mkdir and its pid write. Every
+configuration runs in under a second.
+
+**MutualExclusion fails: 15 states, with no stall and no death during the run**
+(`ApprovalRefreshLock.cfg`). The lock was left by a dead run X.
+1. A's mkdir fails and A reads X's PID from `lock/pid`. B's mkdir fails and B reads X's PID too.
+2. A's `kill -0` fails. A moves the lock to its tombstone, the pid matches, and A removes it. A
+   makes the lock and writes its pid. A holds the lock.
+3. B's `kill -0` on the PID it read (X) fails, so B moves the lock, which is now A's, to its own
+   tombstone.
+4. The lock path is free. C's mkdir succeeds and C writes its pid. A and C both hold the lock.
+   (B then finds A's pid in its tombstone, not X's, and moves it back, into C's lock dir.)
+
+This is the same class of bug as main-sync's: the stale verdict and the act on the path are
+separate steps, so the act hits a lock the verdict never saw. The tombstone check catches the
+wrong dir, but only after the rename has already freed the path. The script's comment says only
+one contender's rename wins, and that is true. The trouble is that B's rename wins on a
+different lock.
+
+**Other questions.**
+- *The lock starts out without a pid* (its run was killed between mkdir and the pid write;
+  `ApprovalRefreshLock_empty.cfg`): the same trace, 15 states, with both readers going on after
+  five empty reads.
+- *Nobody killed, lock free at the start, 3 runs* (`_nodeath.cfg`): fails in 17 states, with no
+  crash and no stall.
+  1. A holds the lock and releases it. B's mkdir failed just before A's rmdir.
+  2. B reads `lock/pid` five times and finds no lock dir each time, so it goes on with an empty
+     pid, which skips `kill -0`.
+  3. C's mkdir succeeds. Before C writes its pid, B moves C's dir to its tombstone. The empty pid
+     "matches" the empty tombstone, so B removes it.
+  4. B makes the lock and writes its pid. C's pid write lands in B's dir. B and C both hold the
+     lock.
+
+  C only has to sit between its mkdir and its printf while B runs about five commands. (An
+  earlier version of the model did not let the reads end on an absent path, and this
+  configuration passed; that pass was an artefact.)
+- *The same with 4 runs* (`_nodeath4.cfg`): fails in 15 states, also with no crash and no stall.
+  As above, B finds the path free and moves C's pid-less dir aside, but D makes the lock before B
+  removes it. C's pid write lands in D's dir, and then D writes its own pid. C and D both hold the
+  lock.
+- *A run stalls 1 s between mkdir and its pid write; nobody killed* (`_nodeath_empty.cfg`):
+  fails, 9 states. B reads five empty pids and goes on with an empty pid, which skips the
+  `kill -0` test. A writes its pid. B moves A's lock aside and C takes the free path. (Had B moved
+  it before A's write, the empty pid would have "matched" the empty tombstone, and B would have
+  deleted A's lock outright.)
+- *PID reuse* (`_pidreuse.cfg`): DeadHolderReclaimable fails, 2 states. An unrelated process
+  takes the dead holder's PID, so `kill -0` succeeds, and every run fails with "another
+  approval-refresh run is working" until that process exits. main-sync's old lock and
+  device-lock compare start times; this lock does not. The invariant here only restates that
+  `kill -0` passes a reused PID; the finding is that consequence, read from the script.
+
+**What would fix it.** The flock that replaced main-sync's lock (#499, `FlockLock.tla`), done the
+way #499 did it. Open a new file, `<git-dir>/approval-refresh.flock`, on a spare fd and take
+`flock(LOCK_EX|LOCK_NB)` on it; the old path cannot be reused, because a leftover
+`approval-refresh.lock` directory makes opening it as a file fail. Keep the fd closed for
+long-lived children. While an `approval-refresh.lock` directory is there, judge it by its
+holder's liveness, as main-sync's `olddir_busy` does: wait while that PID is alive (an older copy
+of the script does not see the flock), and remove it once its holder is gone. The kernel drops
+the flock when its holder dies, so there is no stale verdict, no tombstone and no PID reuse
+problem.
+
+## device-lock.sh (#486)
+
+`models/device-lock/DeviceLock.tla` (about 300 lines) models
+`skills/orchestrate/scripts/device-lock.sh`. The lock is a file, `<path>`: pid, time, name, token
+and start. `claim` and `release` read and write it under the guard `<path>.guard`, a mkdir mutex
+with a pid file.
+- `take_guard` tries up to 100 times: mkdir the guard and write `$$` to its pid file (inside
+  `take_guard || exit 3`, `set -e` is off, so a failed write is ignored). If the mkdir fails, it
+  reads the guard's pid, and if that pid is non-empty and fails `kill -0`, it runs `rm -rf` on the
+  guard.
+- `drop_guard`, the EXIT trap, runs `rm -rf` on the guard.
+- `read_lock` reads the file. A lock is stale when it is older than `--stale-hours`, when its
+  pid fails `kill -0`, or when that PID's start time differs from the recorded one. An empty or
+  vanished file reads as time 0, so as stale.
+- `claim` refuses a live lock with another name. Otherwise it runs `rm -f` on the file, creates
+  it with noclobber (O_EXCL), writes it, and reads it back: name and pid its own means "claimed".
+- `release` removes the file when `--token` matches, or when the name matches without
+  `--token`.
+- `check` reads the lock without taking the guard.
+
+In the model, three agents each claim once, check, run a device command and release. Each
+device-lock.sh run has its own PID, which is what the guard records. Death kills an agent and
+its run at any step.
+
+**MutualExclusion fails: 28 states** (`DeviceLock.cfg`, 29 s with one worker). The guard was left
+by a run killed while holding it, so its pid file names a dead PID.
+1. A's and B's mkdirs of the guard both fail. Both read the dead PID, and `kill -0` fails for
+   both.
+2. A runs `rm -rf` on the guard, makes its own, and writes its pid. A finds no lock file, so it
+   creates one with noclobber. The file is still empty.
+3. B, acting on its earlier verdict, runs `rm -rf` on the guard, which is now A's, and makes its
+   own. A and B are both inside the guard.
+4. B reads the lock file before A's write lands. An empty file reads as time 0, so B judges it
+   stale.
+5. A writes the lock and reads it back: "claimed". A's EXIT trap runs `rm -rf` on the guard,
+   which is B's.
+6. B, still acting on its stale verdict, runs `rm -f` on A's lock, creates its own and reads it
+   back: "claimed". A and B both hold the device.
+
+Three faults combine here. The guard is broken on a verdict that may be out of date by the time
+of the `rm -rf`. `drop_guard` and the break both remove whatever guard is there. And `read_lock`
+judges a claim caught between its create and its write as stale. noclobber does not help,
+because the claim runs `rm -f` first.
+
+**No crash is needed** (`DeviceLock_nodeath.cfg`, 45 states, 6 s). A run that exits normally
+leaves a dead PID too. A claims, checks, runs its command and releases. B reads the guard's pid,
+which belongs to A's release run, just before that run drops the guard and exits. B's `kill -0`
+then fails. C makes a new guard, and B runs `rm -rf` on it and makes its own. C's pid write lands
+in B's guard. B and C are both inside the guard. Then steps 4 to 6 above repeat with B and C: C
+reads B's half-written lock as stale, removes it after B has claimed, and claims. B and C both
+hold the device.
+
+**The other questions.**
+- *check* (`_check.cfg`, UseExclusion, 40 states, 111 s): two agents run a device command at
+  once, each having passed `check`. A's check passes, then B replaces A's lock as above and passes
+  its own. `check` is a read without the guard, so it cannot prevent this, only notice it on the
+  next call.
+- *Release by token or name* (`_release.cfg`, NoForeignRelease, 40 states, 100 s): yes. Steps 1
+  to 5 above, and A checks and runs its command. A's release takes the guard, which is free again,
+  reads its own lock, and its token matches. B, still inside its broken guard, removes A's lock,
+  creates its own and claims. A's release then runs `rm -f` and removes B's lock. B goes on using
+  the device with no lock file, so the next claimer gets it too. A release never frees another
+  agent's claim while the guard holds, but the guard does not hold.
+- *`--no-pid`* (`_nopid.cfg`): the same 28-state double hold, because the guard does not depend
+  on `--pid`. By design, a `--no-pid` lock is stale only after `--stale-hours`, so a dead agent's
+  lock waits that long, and a live agent's lock expires after that long.
+- *PID reuse of a dead agent* (`_pidreuse.cfg`, 2 agents): DeadHolderReclaimable says no
+  read_lock verdict, as its `kill -0` and start-time steps run, ever calls a dead agent's lock
+  live. It passes, 1,468,560 states, 31 s. With the start-time comparison removed from the model
+  it fails in 8 states (the dead holder's PID is reused between the read and `kill -0`), so the
+  recorded start time is what catches reuse. A `--no-pid` lock has no such steps and is not
+  covered. Three agents with PID reuse did not finish within a few minutes (over 13 GB of heap),
+  so this result is bounded at two.
+- *The guard wedges for good* (`_guard.cfg`, 3 states). A run killed between the guard's mkdir
+  and its pid write leaves a guard with no pid. `take_guard` never breaks a pid-less guard, so
+  every claim and release exits 3 until someone removes `<path>.guard` by hand.
+  `_guard_pidreuse.cfg` (2 states) shows the same while an unrelated process holds the dead
+  owner's PID: the guard records no start time.
+- *Two agents with the same `--name`* (`_sharedname.cfg`, 30 states): one claims over the other's
+  live lock, and the other's release by name removes it. This is by design (a name is one
+  holder), recorded here so that it is not mistaken for a guard bug.
+
+**What would fix it.** Make the guard a kernel flock, as main-sync did in #499: open a new file,
+`<path>.flock`, on a spare fd and take `flock(LOCK_EX)` with a bounded wait. Not `<path>.guard`
+itself: the wedge above, or any older copy of the script, leaves a directory there, and opening
+it as a file fails. While a `<path>.guard` directory is there, judge it by its holder's liveness
+as main-sync's `olddir_busy` does: wait while its pid is alive (an older copy does not see the
+flock), and remove it once its holder is gone or it has no pid and is old. The guard is held only
+for a few file operations, so the flock fits it well. That removes the stale break, the
+`rm -rf` of another run's guard, the pid-less wedge and the guard's PID-reuse wedge. Once the
+guard really excludes, the empty-file read can no longer race a claim, because only `check`
+reads without the guard, and for `check` a "not owned" during a claim is a safe false negative.
+The lock file itself, which outlives the run, keeps its PID and start-time liveness test.
+`FlockGuard = TRUE` models this fix: the guard is an atomic try-lock that a run's exit or death
+releases, and a run releases only its own. `DeviceLock_flock.cfg` passes MutualExclusion,
+UseExclusion, NoForeignRelease and DeadHolderReclaimable (three agents, deaths at every step, a
+dead agent's lock at the start; 128,600 states, 3 s with one worker). DeadGuardBreakable also
+passes, but vacuously: with a flock no guard of a dead run can exist at all. Limits of this
+check: it has no leftover `<path>.guard` directory and no older-version run beside the new one
+(the `olddir_busy` step above is not modelled); `Die` always kills an agent together with its run,
+so a device-lock.sh run killed or timed out while its agent lives is not covered, nor is a child
+of the run inheriting the flock fd (FlockLock_inherit shows that keeps the lock held); and PID
+reuse with the flock guard was not checked to the end, because like `_pidreuse` the search grew
+too large for three agents.
+
