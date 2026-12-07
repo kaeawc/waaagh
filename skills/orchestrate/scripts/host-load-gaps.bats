@@ -124,10 +124,15 @@ lag_busy() {
 @test "without --lag-admit there is no re-check and no wait, even with a long --recheck-wait" {
   export SPECTRA_STUB_LOAD1=20
   lag_busy 0
+  : >"$BATS_TEST_TMPDIR/spectra-calls"
   SECONDS=0
   run "$SCRIPTS/host-load.sh" --top 0 --recheck-wait 5
   [ "$status" -eq 3 ]
-  [ "$SECONDS" -lt 1 ]
+  # One load read and no busy measurement: nothing was re-checked. The 5 s wait was not spent
+  # either; the bound leaves room for a slow run under bashcov (#501).
+  [ "$(grep -c '^load ' "$BATS_TEST_TMPDIR/spectra-calls")" -eq 1 ]
+  [ ! -e "$BATS_TEST_TMPDIR/busy-args" ]
+  [ "$SECONDS" -lt 4 ]
 }
 
 @test "an unreadable busy source keeps the HOLD" {
