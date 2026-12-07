@@ -3,6 +3,29 @@
 Formal models of waaagh's concurrency protocols (epic #478). TLA+ checked with TLC is the chosen
 language (#485); the Quint twin of the lock model is kept for the #479 comparison only.
 
+## Checking every model in CI (#487)
+
+| File | What |
+|---|---|
+| `expected.tsv` | one row per `.cfg` under `models/`: path from the repo root, `pass` or `violation`, tier `ci` or `slow`, the invariant or property a `violation` row must violate (`-` for `pass`), a note. `pass` is a design that must hold; `violation` is an old design (or a documented residual) whose counterexample is the evidence |
+| `check-all.sh` | `check-all.sh [--tier ci\|all] [--timeout SECONDS]`: runs `mkdir-lock/check.sh` on each row of the tier, compares its exit code (0 for `pass`, 1 for `violation`; 2, a timeout or any other mismatch fails) and, for `violation`, the `Invariant X is violated` line against the row's invariant (a different one, TypeOK included, fails), prints one line per configuration and a summary. A `.cfg` with no row or a row with no `.cfg` fails before anything runs. `MODELS_CHECK_CMD` replaces the checker (the bats suite stubs it); the default timeout is 600 s a configuration |
+| `coverage.tsv` | model directory to the scripts it models |
+| `stale-guard.sh` | `stale-guard.sh --base REF --head REF [--body-file FILE]`: fails (exit 1) when a script in `coverage.tsv` changed in `base...head` while nothing under its model directory did |
+
+Tiers: `ci` is every configuration that finishes in under about 3 minutes with 4 workers; `slow`
+is the rest, today only `MkdirLock_round2.cfg` (about 200 s; `_mutexage`, about 140 s, and `_fix`,
+about 80 s, are `ci`). The `ci` tier took about 6.5 min with 4 workers on an Apple-silicon laptop;
+`--tier all` adds about 4 minutes. CI runs `ci` on pushes to main and on PRs that touch `models/`,
+a covered script or the workflow; `--tier all` is the workflow's manual run (`workflow_dispatch`).
+The stale-model guard is its own workflow, `model-guard.yml`, on every PR, re-run when the body is edited. Adding a configuration
+means adding its row to `expected.tsv`.
+
+The escape for the stale-model guard: a line in the PR body, `model-unaffected: <reason>`, with a
+reason that says why the change cannot affect what the model models. The line may be indented or
+start with a `- ` or `* ` bullet; the key is case-sensitive. An empty reason, or the literal
+`<reason>`, fails. The workflow reads the body from the event, not from the shell text. See
+`skills/orchestrate/regression-gates.md`, section 5.
+
 ## mkdir-lock
 
 The directory lock of `skills/orchestrate/scripts/main-sync.sh`: mkdir the lock, write `pid`,
@@ -26,11 +49,14 @@ models, `approval-refresh-lock/` and `device-lock/` (below).
 
 ### Running TLC
 
-Needs Java 11 or later and `tla2tools.jar` v1.8.0 or later (the `ALIAS` trace view needs 1.8):
+Needs Java 11 or later and `tla2tools.jar` v1.8.0 or later (the `ALIAS` trace view needs 1.8).
+CI uses the jar kept as the asset of this repository's pre-release
+`toolchain-tla2tools-1.8.0-20261206` (sha256 `28db9aef…62d6f1b`), because upstream's v1.8.0 is a
+rolling pre-release whose jar changes; locally, any 1.8.0 or later jar works:
 
 ```sh
 mkdir -p .tools/tla-1.8.0
-gh release download v1.8.0 --repo tlaplus/tlaplus --pattern tla2tools.jar --dir .tools/tla-1.8.0
+gh release download toolchain-tla2tools-1.8.0-20261206 --repo kaeawc/waaagh --pattern tla2tools.jar --dir .tools/tla-1.8.0
 models/mkdir-lock/check.sh MkdirLock.cfg      # or TLA2TOOLS=/path/to/tla2tools.jar
 ```
 

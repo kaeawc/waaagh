@@ -57,7 +57,7 @@ jobs:
       - name: Check the spectra JSON contract
         run: dev/spectra-contract.sh --spectra "$SPECTRA_BIN" --root "$GITHUB_WORKSPACE"
       - name: ShellCheck
-        run: shellcheck -S warning -x skills/orchestrate/scripts/*.sh skills/orchestrate/scripts/gh-shim/gh dev/*.sh
+        run: shellcheck -S warning -x skills/orchestrate/scripts/*.sh skills/orchestrate/scripts/gh-shim/gh dev/*.sh models/*.sh models/*/*.sh
       - name: Validate manifests
         run: jq -e . .claude-plugin/plugin.json .claude-plugin/marketplace.json hooks/hooks.json >/dev/null
       # bash 3.2.57 (macOS /bin/bash) from its GNU release (checksum checked), off PATH: the suites

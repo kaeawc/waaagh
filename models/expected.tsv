@@ -1,0 +1,42 @@
+# One row per .cfg under models/ (tab separated; checked by models/check-all.sh, #487):
+# path from the repo root | expected: pass (no property violated) or violation (TLC finds a counterexample) | tier: ci or slow | invariant a violation row must violate (- for pass; check-all.sh matches TLC's "Invariant X is violated") | note
+# Tier slow: over about 3 minutes with 4 workers (measured on an Apple-silicon laptop, TLC_WORKERS=4).
+models/mkdir-lock/MkdirLock.cfg	violation	ci	MutualExclusion	before #475: MutualExclusion, the SESSEE trace (36 states)
+models/mkdir-lock/MkdirLock_fixed.cfg	pass	ci	-	#475, nobody stalls 30 s (46,559 states)
+models/mkdir-lock/MkdirLock_fixed_break.cfg	violation	ci	MutualExclusion	#475, an over-30-s mutex broken anywhere: two reclaimers
+models/mkdir-lock/MkdirLock_fixed_break_release.cfg	violation	ci	MutualExclusion	#475, only the holder's release breaks the mutex
+models/mkdir-lock/MkdirLock_fixed_break_reclaim.cfg	violation	ci	MutualExclusion	#475, only a waiter breaks the mutex
+models/mkdir-lock/MkdirLock_fixed_lockage.cfg	violation	ci	MutualExclusion	#475, a holder stalls over 1 min between mkdir and its pid write
+models/mkdir-lock/MkdirLock_fixed_pidreuse.cfg	violation	ci	DeadHolderReclaimable	#475, PID reuse: DeadHolderReclaimable violated
+models/mkdir-lock/MkdirLock_round2.cfg	violation	slow	MutualExclusion	#475 round 2, every death, no stall: MutualExclusion (about 200 s with 4 workers, 19 min with 1)
+models/mkdir-lock/MkdirLock_round2_noputfail.cfg	violation	ci	MutexExclusion	round 2, put-backs never fail: MutexExclusion
+models/mkdir-lock/MkdirLock_round2_orphan.cfg	violation	ci	NoOrphanMutex	round 2: NoOrphanMutex violated
+models/mkdir-lock/MkdirLock_round2_lockage.cfg	violation	ci	MutualExclusion	round 2, a holder stalls over 1 min: MutualExclusion
+models/mkdir-lock/MkdirLock_round2_mutexage.cfg	violation	ci	MutualExclusion	round 2, a mutex taker stalls over 1 min: MutualExclusion (about 140 s with 4 workers)
+models/mkdir-lock/MkdirLock_round2_pidreuse.cfg	violation	ci	DeadHolderReclaimable	round 2, PID reuse: DeadHolderReclaimable violated
+models/mkdir-lock/MkdirLock_round2_fix.cfg	violation	ci	MutexExclusion	round 2 plus a candidate fix: MutexExclusion still violated (about 80 s with 4 workers)
+models/mkdir-lock/FlockLock.cfg	pass	ci	-	the flock replacement, fd closed for children
+models/mkdir-lock/FlockLock_inherit.cfg	pass	ci	-	flock, children inherit the fd: safety holds
+models/mkdir-lock/FlockLock_inherit_orphan.cfg	violation	ci	NoOrphanHold	flock, children inherit the fd: NoOrphanHold violated
+models/approval-refresh-lock/ApprovalRefreshLock.cfg	violation	ci	MutualExclusion	pre-#502 mkdir lock: MutualExclusion
+models/approval-refresh-lock/ApprovalRefreshLock_empty.cfg	violation	ci	MutualExclusion	pre-#502, pid-less start: MutualExclusion
+models/approval-refresh-lock/ApprovalRefreshLock_nodeath.cfg	violation	ci	MutualExclusion	pre-#502, nobody killed, 3 runs: MutualExclusion
+models/approval-refresh-lock/ApprovalRefreshLock_nodeath4.cfg	violation	ci	MutualExclusion	pre-#502, nobody killed, 4 runs: MutualExclusion
+models/approval-refresh-lock/ApprovalRefreshLock_nodeath_empty.cfg	violation	ci	MutualExclusion	pre-#502, a run stalls 1 s before its pid write: MutualExclusion
+models/approval-refresh-lock/ApprovalRefreshLock_pidreuse.cfg	violation	ci	DeadHolderReclaimable	pre-#502, PID reuse: DeadHolderReclaimable violated
+models/approval-refresh-lock/ApprovalRefreshFlock.cfg	pass	ci	-	the fix of #502: MutualExclusion and NoOrphanHold hold
+models/approval-refresh-lock/ApprovalRefreshFlock_pidreuse.cfg	pass	ci	-	the fix of #502 with PID reuse
+models/approval-refresh-lock/ApprovalRefreshFlock_stall.cfg	violation	ci	MutualExclusion	documented residual: a live older copy stalls over 2 min before its pid write
+models/approval-refresh-lock/ApprovalRefreshFlock_mixed.cfg	violation	ci	MutualExclusion	documented residual: an older copy starts a run while a new one holds the flock
+models/device-lock/DeviceLock.cfg	violation	ci	MutualExclusion	before #503: MutualExclusion
+models/device-lock/DeviceLock_nodeath.cfg	violation	ci	MutualExclusion	before #503, nobody killed: MutualExclusion
+models/device-lock/DeviceLock_check.cfg	violation	ci	UseExclusion	check allows two agents to run a device command: UseExclusion
+models/device-lock/DeviceLock_release.cfg	violation	ci	NoForeignRelease	a release removes another agent's lock: NoForeignRelease
+models/device-lock/DeviceLock_nopid.cfg	violation	ci	MutualExclusion	claims with --no-pid: MutualExclusion
+models/device-lock/DeviceLock_pidreuse.cfg	pass	ci	-	PID reuse, 2 agents: the start-time comparison catches it (11 s with 4 workers)
+models/device-lock/DeviceLock_guard.cfg	violation	ci	DeadGuardBreakable	a guard left by a dead run: DeadGuardBreakable violated
+models/device-lock/DeviceLock_guard_pidreuse.cfg	violation	ci	DeadGuardBreakable	the same with PID reuse: DeadGuardBreakable violated
+models/device-lock/DeviceLock_sharedname.cfg	violation	ci	NoForeignRelease	two agents with one --name: NoForeignRelease, by design
+models/device-lock/DeviceLock_flock.cfg	pass	ci	-	the fix of #503: all six properties hold
+models/device-lock/DeviceLock_flock_pidreuse.cfg	pass	ci	-	the fix of #503 with PID reuse
+models/device-lock/DeviceLock_flock_mixed.cfg	violation	ci	MutualExclusion	documented residual: an old copy and the fix together

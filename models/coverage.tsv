@@ -1,0 +1,5 @@
+# model directory<TAB>script it models (path from the repo root). models/stale-guard.sh fails a
+# change to a script listed here when nothing under its model directory changed (#487).
+models/mkdir-lock	skills/orchestrate/scripts/main-sync.sh
+models/approval-refresh-lock	skills/orchestrate/scripts/approval-refresh.sh
+models/device-lock	skills/orchestrate/scripts/device-lock.sh

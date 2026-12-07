@@ -1,0 +1,34 @@
+name: Model guard
+
+# A change to a script a TLA+ model covers must come with a change to the model, or a PR body line
+# `model-unaffected: <reason>` (models/stale-guard.sh, models/coverage.tsv; #487). This is its own
+# workflow so that editing the PR body (`edited`) re-runs only this check, not the TLC job.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: model-guard-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  stale-guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      # The PR body is data: it reaches the script through the environment and a file, never
+      # through the shell text.
+      - name: Check that covered scripts changed with their models
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          printf '%s\n' "$PR_BODY" >"$RUNNER_TEMP/pr-body.txt"
+          models/stale-guard.sh --base "$BASE_SHA" --head "$HEAD_SHA" --body-file "$RUNNER_TEMP/pr-body.txt"

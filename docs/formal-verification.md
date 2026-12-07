@@ -20,6 +20,12 @@ them are in [`models/README.md`](../models/README.md). The owner has since chose
 v1.7.4 checks the model fine, but its TLC rejects the `ALIAS` line that gives the one-line-per-step
 trace, so the models use v1.8.0.
 
+CI does not download upstream's v1.8.0: it is a rolling pre-release whose jar tlaplus rebuilds from
+master, so its checksum drifts. `.github/workflows/models.yml` downloads the same verified jar
+(sha256 `28db9aef…62d6f1b`) from the checksum-pinned pre-release `toolchain-tla2tools-1.8.0-20261206` of
+this repository and checks that sha256. To refresh it, upload a new jar to a new `toolchain-*`
+release and bump the URL and the sha256 there.
+
 ## What the checkers found
 
 All three findings below are MutualExclusion violations: two processes between acquiring the
