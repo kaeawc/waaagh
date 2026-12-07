@@ -5,19 +5,27 @@
 # Usage: lane-safety.sh < payload.json        (payload: {"tool_name","tool_input":{"command"},"cwd"})
 # Denied everywhere: rm -r / find -delete on a protected root (/, $HOME, ~/Library, ~/.gradle,
 #   ~/.android, the Android SDK, system dirs, $WAAAGH_PROTECTED_PATHS) or on an ancestor of one; rm
-#   without -r and unlink on a protected root itself (a file below one is judged as a write);
+#   without -r and unlink on a protected root itself (a file below one is judged as a write); find
+#   -exec/-execdir/-ok/-okdir running rm, unlink, mv or rmdir judges each start point (after find's
+#   own options) as rm -r START/*, and START itself too when the command can take a directory (rm
+#   -r/-d, rmdir, mv) and no -mindepth N>=1 is given; the rest of that command, its {} words left
+#   out, as run alone; under -execdir/-okdir a relative path (operand, --opt=VALUE, glued -tDIR) and a
+#   {} word not starting with {} or ./{} are refused (#389, #467). On a case-insensitive filesystem the protected and forbidden roots match in any case
+#   (`rm -r ~/.GRADLE`, #467): WAAAGH_LANE_CASEFOLD=yes|no, default yes when $OSTYPE is macOS or a
+#   Windows shell; lane, temp and allowed-root bounds stay exact;
 #   pkill, killall, xargs kill, kill fed by pgrep/pidof/lsof/ps; adb kill-server, adb emu kill
 #   without -s; quitting, killing or opening Simulator.app; simctl shutdown/erase/delete all.
 # Also denied in a lane (cwd in a linked git worktree, or $WAAAGH_LANE_ROOT set): gradle --stop
 #   (it stops every lane's daemons), rm -r targets
 #   outside the lane root and temp dirs (or the lane root itself), rm -r targets built from a
 #   variable the hook cannot expand, and shell writes (>, >>, tee, cp, mv, sed -i, dd of=, ...; mv
-#   sources are judged as deletions: like rm -r for a directory, like rm for a file, a symlink or a path not yet there, #465)
+#   sources, and local rsync --remove-source-files sources (#467), are judged as deletions: like rm -r
+#   for a directory, like rm for a file, a symlink or a path not yet there, #465)
 #   that resolve outside the lane root, temp dirs, the state dir and $WAAAGH_LANE_ALLOW (temp dirs:
 #   $WAAAGH_LANE_TEMP, default /tmp:/private/tmp:/var/folders:$TMPDIR; lists are colon-separated),
 #   or whose real target through a symlink does (anything under /dev aside); rm without -r and
 #   unlink of an entry out of those bounds, and xargs rm/unlink, whose paths come from its input (#389;
-#   asked outside a lane); find -exec/-execdir/-ok/-okdir rm|unlink as find -delete; ln (also gln,
+#   asked outside a lane); ln (also gln,
 #   busybox/toybox ln, cp -s/-l, #389) whose link or target (a symlink's relative target
 #   from the link's directory) is out of them (#384). A glob in any path part is expanded and every
 #   match judged; over 100 matches in one command is too many to judge (#384). A brace expansion
@@ -491,14 +499,27 @@ real() {
   phys "$t"
 }
 # reaches T R GLOB PREFIX: R lies strictly below T, and deleting T (with GLOB: T's entries whose
-# names start with PREFIX) takes R with it.
+# names start with PREFIX) takes R with it. Under fold_on the comparisons ignore case, so R's rest
+# is cut by length, not by T's spelling.
 reaches() {
-  local rest
+  local rest t=${1%/}
   [[ "$2" != "$1" ]] && inside "$2" "$1" || return 1
   [[ $3 == yes ]] || return 0
-  rest=${2#"${1%/}"/}
+  rest=${2:${#t}+1}
   [[ "${rest%%/*}" == "$4"* ]]
 }
+# Case folding (#467). On a case-insensitive filesystem (macOS APFS by default) `rm -r ~/.GRADLE`
+# removes ~/.gradle, so a path is compared with the protected and forbidden roots without regard to
+# case. WAAAGH_LANE_CASEFOLD=yes|no decides; by default it is on for macOS and Windows shells
+# ($OSTYPE, no fork) and off elsewhere. It only ever adds denials: the in-bounds checks (lane, temp
+# dirs, allowed roots, the own lane below a forbidden root) stay exact, so another case of the lane's
+# name is no lane path. fold_on / fold_off toggle bash's nocasematch around those comparisons.
+case "${WAAAGH_LANE_CASEFOLD:-}" in
+  yes | no) fold=$WAAAGH_LANE_CASEFOLD ;;
+  *) case "${OSTYPE:-}" in darwin* | msys* | cygwin* | win*) fold=yes ;; *) fold=no ;; esac ;;
+esac
+fold_on() { [[ $fold == no ]] || shopt -s nocasematch; }
+fold_off() { shopt -u nocasematch; }
 
 # Roots a deletion may never reach. Trees: no deleting them, anything in them, or an ancestor.
 # Exact: no deleting them or an ancestor (their contents are fine, e.g. /tmp/x, ~/src/x).
@@ -662,7 +683,9 @@ forbidden() {
   local f p hit=""
   ((${#forbid[@]})) || return 1
   p=$(real "$1")
+  # The own-lane exemptions compare exactly; the forbidden roots fold case (fold_on, #467).
   [[ -z "$own" ]] || ! inside "$p" "$own_phys" || return 1
+  fold_on
   for f in "${forbid[@]}"; do
     if inside "$p" "$f"; then hit=$f; break; fi
   done
@@ -671,12 +694,15 @@ forbidden() {
     for f in "${forbid[@]}"; do
       if inside "$1" "$f"; then hit=$f; break; fi
     done
-    printf '%s\n' "$hit"; return 0
+    fold_off; printf '%s\n' "$hit"; return 0
   fi
+  fold_off
   [[ -z "$own" ]] || ! { inside "$1" "$own" || inside "$1" "$lane_phys" || inside "$1" "$own_phys"; } || return 1
+  fold_on
   for f in "${forbid[@]}"; do
-    if inside "$1" "$f"; then printf '%s\n' "$f"; return 0; fi
+    if inside "$1" "$f"; then fold_off; printf '%s\n' "$f"; return 0; fi
   done
+  fold_off
   return 1
 }
 forbid_why() { printf '%s' "$1 is in the orchestrator's checkout $2 ($state_root/lane-forbidden): never edit, check out, pull, commit or build there; work in your own worktree"; }
@@ -829,6 +855,23 @@ check_delete() {
     done
   fi
 }
+# take_source WORD BASE WHAT: a source a command takes away (mv #465, rsync --remove-source-files
+# #467), judged as a deletion: like rm -r for a directory, like rm for anything else: a file, a
+# symlink (mv moves the link) or a path that does not exist yet (it can hold only what the same
+# command creates); a glob, brace, variable or trailing-slash word cannot be told, so it is rm -r.
+take_source() {
+  local rec=yes p
+  if subst_word "$1" "$2"; then
+    p=$sw
+    case "$p" in
+      *[\*?\[\{\}\$\`]* | */) ;;
+      *)
+        [[ "$p" == /* ]] || p="$2/$p"
+        if [[ -L "$p" || ! -d "$p" ]]; then rec=no; fi ;;
+    esac
+  fi
+  check_delete "$1" "$2" "$3" "$rec"
+}
 # judge_delete WORD BASE LABEL REC: WORD (no variables left) judged as one deletion target.
 judge_delete() {
   local w=$1 base=$2 what=$3 rec=$4 t glob=no prefix="" r
@@ -860,7 +903,9 @@ judge_delete() {
   if [[ "$rt" != "$t" ]] && r=$(forbidden "$rt"); then deny "$what: $(forbid_why "$rt" "$r")"; return 0; fi
   if [[ $rec == yes ]]; then
     for r in "${forbid[@]:-}"; do
-      if [[ -n "$r" ]] && reaches "$t" "$r" "$glob" "$prefix"; then deny "$what: $(forbid_why "$t" "$r")"; return 0; fi
+      fold_on
+      if [[ -n "$r" ]] && reaches "$t" "$r" "$glob" "$prefix"; then fold_off; deny "$what: $(forbid_why "$t" "$r")"; return 0; fi
+      fold_off
     done
   fi
   [[ -n "$lane" ]] || return 0
@@ -877,7 +922,7 @@ judge_delete() {
 # protected T GLOB PREFIX [phys]: prints the protected root a deletion of T (GLOB, PREFIX: as in
 # check_delete; GLOB self: a single entry, which takes only a root it is itself) would take; with
 # phys, T is a physical path and each root counts by its physical
-# path as well.
+# path as well. The comparisons fold case when fold is on (#467).
 # phys_roots: fills exacts_p and trees_p (each root and its physical path) once, in this shell.
 phys_roots=no exacts_p=() trees_p=()
 phys_roots() {
@@ -889,6 +934,8 @@ phys_roots() {
 }
 protected() {
   local t=$1 glob=$2 prefix=$3 r ex tr
+  # Run in a command substitution only, so the folding (#467) ends with it.
+  fold_on
   if [[ "${4:-}" == phys ]]; then ex=("${exacts_p[@]}") tr=("${trees_p[@]}")
   else ex=("${exacts[@]}") tr=("${trees[@]}"); fi
   if [[ $glob == self ]]; then
@@ -1450,7 +1497,7 @@ record_vars() {
 
 analyze_simple() {
   local term=$1 base=$2 depth=$3; shift 3
-  local args=() t i mvrec mvp via_xargs=no silenced=no nredir=0 only_err=no kill_quiet=no kill_literal=no filered=no stop_named=no
+  local args=() t i via_xargs=no silenced=no nredir=0 only_err=no kill_quiet=no kill_literal=no filered=no stop_named=no
   # split redirections from words
   while (($#)); do
     t=$1; shift
@@ -1717,38 +1764,134 @@ analyze_simple() {
       for t in "${a[@]:-}"; do [[ -z "$t" || "$t" == -* ]] || check_delete "$t" "$base" "unlink" no; done ;;
     ln) check_ln "$base" "${a[@]:-}" ;;
     find)
-      local starts=() del=no
+      # Start paths: the operands after find's own options (-H -L -P, BSD -E -X -d -s -x and -f
+      # PATH, GNU -D LIST and -OLEVEL) and before the first expression word; `.` when there are none.
+      local starts=() del=no xdel=no
+      for ((j = 0; j < n; j++)); do
+        case "${a[j]}" in
+          -H | -L | -P | -E | -X | -d | -s | -x | -O*) ;;
+          -f) ((j += 1)); [[ -z "${a[j]:-}" ]] || starts+=("${a[j]}") ;;
+          -D) ((j += 1)) ;;
+          --) ((j += 1)); break ;;
+          *) break ;;
+        esac
+      done
+      for (( ; j < n; j++)); do
+        case "${a[j]}" in -* | '!' | '(' | ')' | $'\024'* | $'\025'*) break ;; *) starts+=("${a[j]}") ;; esac
+      done
+      ((${#starts[@]})) || starts=(.)
       for t in "${a[@]:-}"; do
         case "$t" in -delete) del=yes ;; esac
       done
-      # -exec, -execdir, -ok or -okdir running rm or unlink (#389) deletes what find matched below
-      # its start points, as -delete does; a literal operand beside {} is judged as rm judges it.
-      local xw xr k lits=()
+      # -exec, -execdir, -ok or -okdir running rm, unlink (#389), mv or rmdir (#467) deletes or moves
+      # away whatever find matched below its start points ({} can be any of them). The rest of the
+      # command is judged as that command run on its own, with every word holding {} left out (it
+      # names a match below a start point): rm's literal operands as rm judges them, mv's destination
+      # as a write and mv's literal sources as mv's.
+      # find yields each start point itself as a {} too, unless -mindepth N (N >= 1) is given: a
+      # command that can take a directory away (rm/unlink with -r, -R or -d, rmdir: xself=rec; mv:
+      # xself=mv) also takes START, so START itself is judged as well (`find <lane> -exec rm -rf {} +`
+      # is the lane worktree itself). Under -execdir/-okdir the command runs in each match's
+      # directory, which the hook cannot know: a relative operand other than {} or ./{} is refused,
+      # as one after a lost cwd is.
+      # A {} word with a `..` part (`{}/../..`) leads from each match to where the hook cannot know: it
+      # is refused; any other {} word names a match below a start point, judged by the starts below.
+      local xw xl="" k xa xself="" mind=0 xlost xp xv xend
+      # -mindepth among find's own expression only, not inside an -exec'd command (`-exec echo
+      # -mindepth 1 \;`): each -exec... runs to its `;`, or a `+` right after {}.
+      local inx=no
+      for ((k = 0; k < n; k++)); do
+        if [[ $inx == yes ]]; then
+          [[ "${a[k]}" != ';' ]] || inx=no
+          [[ "${a[k]}" != + || "${a[k-1]//$'\021\022'/'{}'}" != '{}' ]] || inx=no
+          continue
+        fi
+        case "${a[k]}" in
+          -exec | -execdir | -ok | -okdir) inx=yes ;;
+          -mindepth) if [[ "${a[k+1]:-}" =~ ^[0-9]+$ ]]; then mind=$((10#${a[k+1]})); fi ;;
+        esac
+      done
       for ((j = 0; j < n; j++)); do
         case "${a[j]}" in -exec | -execdir | -ok | -okdir) ;; *) continue ;; esac
         xw=${a[j+1]:-} xw=${xw##*/}
-        case "$xw" in rm | grm | unlink | gunlink) ;; *) continue ;; esac
-        del=yes xr=no
-        for ((k = j + 2; k < n; k++)); do
-          t=${a[k]}
+        case "$xw" in rm | grm | unlink | gunlink | mv | gmv | rmdir | grmdir) ;; *) continue ;; esac
+        xdel=yes xa=() xl="${xl:+$xl/}${xw#g}" xend=no
+        case "$xw" in rmdir | grmdir) xself=rec ;; mv | gmv) [[ $xself == rec ]] || xself="mv" ;; esac
+        for ((k = j + 1; k < n; k++)); do
+          # A quoted {} arrives marked (MK): '{}' is \021\022.
+          t=${a[k]//$'\021\022'/'{}'}
           case "$t" in
-            ';' | +) break ;;
-            '{}') ;;
-            --*) [[ "$t" != --recursive ]] || xr=yes ;;
-            -?*) [[ "$t" != *[rR]* || "$xw" == *unlink ]] || xr=yes ;;
-            *) lits+=("$t") ;;
+            ';') break ;;
+            +) [[ "${xa[${#xa[@]}-1]:-}" != '{}' ]] || break ;;
           esac
+          xa+=("$t")
+          ((k > j + 1)) || continue
+          # After the command's own `--` every word is an operand, `--a/../x` included.
+          if [[ $xend == no && "$t" == -- ]]; then xend=yes; continue; fi
+          if [[ $xend == no ]]; then
+            case "$xw:$t" in
+              *rm:--recursive | *rm:--dir | *unlink:--recursive | *unlink:--dir) xself=rec ;;
+              *rm:--* | *unlink:--*) ;;
+              *rm:-*[rRd]* | *unlink:-*[rRd]*) xself=rec ;;
+            esac
+          fi
+          if [[ "$t" == *'{}'* ]]; then
+            xp="/${t%/}/"
+            if [[ "$xp" == */../* ]]; then
+              glob_refuse "find ${a[j]} $xw $t" "a {} word with a .. part leads from each match to where the hook cannot know; name the path"
+            elif [[ "${a[j]}" == -execdir || "${a[j]}" == -okdir ]] && [[ "$t" != '{}'* && "$t" != './{}'* ]]; then
+              # GNU find makes {} ./NAME under -execdir, so `.{}` is ../NAME; other finds pass NAME.
+              glob_refuse "find ${a[j]} $xw $t" "{} not at the start of the word means different paths to different finds; use {} or ./{}"
+            fi
+            continue
+          fi
+          # Under -execdir/-okdir a relative path runs from each match's directory: a bare operand,
+          # a --opt=VALUE, mv's glued -tDIR, or a short option word holding a /.
+          xv=""
+          if [[ $xend == yes ]]; then
+            case "${a[j]}" in -execdir | -okdir) xv=$t ;; esac
+          else case "${a[j]}:$t" in
+            -execdir:--suffix=* | -okdir:--suffix=* | -execdir:--backup=* | -okdir:--backup=*)
+              [[ "${t#*=}" != */* ]] || xv=${t#*=} ;;
+            -execdir:--*=* | -okdir:--*=*) xv=${t#*=} ;;
+            -execdir:--* | -okdir:--*) ;;
+            -execdir:-* | -okdir:-*)
+              if [[ "$xw" == *mv && "$t" == -*t?* ]]; then xv=${t#*t}
+              elif [[ "$t" == */* ]]; then xv=${t#-}; fi ;;
+            -execdir:* | -okdir:*) xv=$t ;;
+          esac; fi
+          if [[ -n "$xv" ]]; then
+            xlost=$cwd_lost cwd_lost="find ${a[j]}"
+            if lost_rel "$xv"; then
+              glob_refuse "find ${a[j]} $xw $t" "it runs in each match's directory, which the hook cannot know; use an absolute path"
+            fi
+            cwd_lost=$xlost
+          fi
         done
-        for t in ${lits[@]+"${lits[@]}"}; do
-          if [[ $xr == yes ]]; then check_delete "$t" "$base" "find -exec ${xw#g} -r"; else check_delete "$t" "$base" "find -exec ${xw#g}" no; fi
-        done
-        lits=()
+        # The words holding {} (refused above when they climb with ..) are left out.
+        for ((k = ${#xa[@]} - 1; k > 0; k--)); do [[ "${xa[k]}" != *'{}'* ]] || unset 'xa[k]'; done
+        analyze_simple ";" "$base" "$depth" "${xa[@]}"
       done
-      if [[ $del == yes ]]; then
+      if [[ $del == yes || $xdel == yes ]]; then
         destructive=yes
-        for t in "${a[@]:-}"; do case "$t" in -* | '!' | '(') break ;; *) starts+=("$t") ;; esac; done
-        ((${#starts[@]})) || starts=(.)
-        for t in "${starts[@]}"; do check_delete "$t" "$base" "find -delete"; done
+        # -delete judges each start as a recursive deletion of itself (#389); an -exec'd command as
+        # one of everything below it (`START/*`, #467): {} is any match, the start among them, but a
+        # start in the lane is the lane's to clean, as `rm -rf <lane>/*` is.
+        for t in "${starts[@]}"; do
+          if [[ $del == yes ]]; then check_delete "$t" "$base" "find -delete"; continue; fi
+          local smk="${#denies}.${#asks}" sd=$t
+          # rm, rmdir and mv refuse . and .., so such a start is never taken itself.
+          while [[ "$sd" == */ && "$sd" != / ]]; do sd=${sd%/}; done
+          case "$sd" in . | .. | */. | */..) sd="" ;; esac
+          if ((mind == 0)) && [[ -n "$sd" ]]; then
+            # START itself, when the command can take it (xself above).
+            case "$xself" in
+              rec) check_delete "$t" "$base" "find -exec $xl" ;;
+              mv) take_source "$t" "$base" "find -exec $xl" ;;
+            esac
+          fi
+          [[ "${#denies}.${#asks}" != "$smk" ]] || check_delete "${t%/}/*" "$base" "find -exec $xl"
+        done
       fi ;;
     osascript)
       # Match the application a script targets (#452), not the word: a path or a name that merely
@@ -1864,11 +2007,17 @@ analyze_simple() {
       # inside a cluster as in `-ft DIR`, --target-directory); options that take a value (-S, and
       # install's -m -o -g) are skipped wherever they stand (#389). rsync has no -t DIR (it keeps
       # times). cp -s and cp -l make links instead of copies: judged as ln (#389).
-      local last="" tdir="" srcs=() lk="" notdir=no ends=no w o ch
+      local last="" tdir="" srcs=() lk="" notdir=no ends=no w o ch rsrm=no
       for ((j = 0; j < n; j++)); do
         w=${a[j]}
         if [[ $ends == no && "$w" == -?* ]]; then
-          if [[ $c == rsync ]]; then [[ "$w" != -- ]] || ends=yes; continue; fi
+          if [[ $c == rsync ]]; then
+            case "$w" in
+              --) ends=yes ;;
+              --remove-source-files | --remove-sent-files) rsrm=yes ;;
+            esac
+            continue
+          fi
           case "$w" in
             --) ends=yes ;;
             --target-directory=*) tdir=${w#*=} ;;
@@ -1904,23 +2053,14 @@ analyze_simple() {
         check_ln "$base" ${lna[@]+"${lna[@]}"} -- ${srcs[@]+"${srcs[@]}"} "$last"
       else
         if [[ -n "$tdir" ]]; then [[ -z "$last" ]] || srcs+=("$last"); last=$tdir; fi
-        # mv takes its sources away (#465): each is judged as a deletion, like rm -r for a directory,
-        # like rm for anything else: a file, a symlink (mv moves the link) or a path that does not
-        # exist yet (it can hold only what the same command creates); a glob, brace or variable word
-        # cannot be told, so it is judged as rm -r.
+        # mv takes its sources away (#465), and so does rsync --remove-source-files (#467; a remote
+        # host:path source is not this machine's): each is judged by take_source.
         if [[ $c == mv ]]; then
+          for t in ${srcs[@]+"${srcs[@]}"}; do take_source "$t" "$base" "mv source"; done
+        elif [[ $c == rsync && $rsrm == yes ]]; then
           for t in ${srcs[@]+"${srcs[@]}"}; do
-            mvrec=yes
-            if subst_word "$t" "$base"; then
-              mvp=$sw
-              case "$mvp" in
-                *[\*?\[\{\}\$\`]* | */) ;;
-                *)
-                  [[ "$mvp" == /* ]] || mvp="$base/$mvp"
-                  if [[ -L "$mvp" || ! -d "$mvp" ]]; then mvrec=no; fi ;;
-              esac
-            fi
-            check_delete "$t" "$base" "mv source" "$mvrec"
+            case "$t" in *::* | rsync://* | [!/]*:*) [[ "${t%%:*}" == */* ]] || continue ;; esac
+            take_source "$t" "$base" "rsync --remove-source-files source"
           done
         fi
         if [[ -n "$last" ]] && ! { [[ $c == cp ]] && local_props "$last" "$base" "${srcs[@]:-}"; }; then
