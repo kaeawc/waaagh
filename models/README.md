@@ -13,14 +13,14 @@ old, and release through the EXIT trap. Three processes, plus a holder that died
 Time is not modelled: "older than 30 s" and "older than 1 min" are flags that may turn on at any
 moment, which stands for "the process that made it stalled that long".
 
-The same protocol, with small differences, is in `approval-refresh.sh` and `device-lock.sh`
-(#486); the model covers main-sync.sh only so far.
+Related protocols are in `approval-refresh.sh` and `device-lock.sh` (#486): they have their own
+models, `approval-refresh-lock/` and `device-lock/` (below).
 
 | File | What |
 |---|---|
 | `mkdir-lock/MkdirLock.tla` | the TLA+ model; `Fixed` picks before or after #475 |
 | `mkdir-lock/*.cfg` | one TLC configuration per question (below) |
-| `mkdir-lock/check.sh` | runs TLC on one configuration and prints a counterexample one line per step |
+| `mkdir-lock/check.sh` | runs TLC on one configuration (of any model here: pass its path) and prints a counterexample one line per step |
 | `mkdir-lock/FlockLock.tla` | the kernel flock that replaces it; `Inherit` gives children the fd |
 | `mkdir-lock/mkdir_lock.qnt` | the Quint twin (no PID reuse, no 1 min lock age) |
 
@@ -88,3 +88,52 @@ HOME=$PWD/../../.tools/home $Q verify --backend tlc --main prefix --invariant mu
 Main modules: `prefix`, `prefix_nodeath`, `fixed`, `fixed_break`, `fixed_break_nodeath`.
 `quint verify` downloads Apalache (about 190 MB) into `$HOME/.quint` on first use, also for
 `--backend tlc`; the `HOME=` above keeps it under `.tools/`.
+
+## approval-refresh-lock
+
+The lock of `skills/orchestrate/scripts/approval-refresh.sh` (`take_lock` and `cleanup`):
+`<git-dir>/approval-refresh.lock`, a directory with a `pid` file. Three rounds of: mkdir and write
+the pid; else read the pid up to 5 times until non-empty, fail if `kill -0` says it is alive,
+else rename the lock to a unique tombstone and remove it if its pid is the one read, or move it
+back. The EXIT trap removes the lock when its pid is the run's own. Three runs on one worktree,
+any of them killed at any step; the lock may start out left by a dead run. The only timing is the
+five reads (0.8 s): with `PidStall = FALSE` they end empty only when the first and last read saw
+the same thing with no stall needed, a pid-less dir left by a dead run or no lock dir at all while
+no other run is about to mkdir; `PidStall = TRUE` adds a live run stalled
+0.8 s between its mkdir and its pid write. Run with `models/mkdir-lock/check.sh models/approval-refresh-lock/<config>`. Every
+configuration takes under a second with one worker; the state counts below are with
+`TLC_WORKERS=1`.
+
+| Configuration | Question | Result |
+|---|---|---|
+| `ApprovalRefreshLock.cfg` | deaths, a dead run's lock, no stall, no PID reuse | MutualExclusion violated, 15 states: a reader's stale verdict moves the next holder's lock aside |
+| `ApprovalRefreshLock_empty.cfg` | the lock starts out pid-less (a run killed before its pid write) | MutualExclusion violated, 15 states (the same shape) |
+| `ApprovalRefreshLock_nodeath.cfg` | nobody killed, lock free at the start, 3 runs | MutualExclusion violated, 17 states, no crash and no 1 s stall (the third run only pauses for about five commands): a reader that found the path free deletes the next holder's pid-less dir |
+| `ApprovalRefreshLock_nodeath4.cfg` | the same with 4 runs | MutualExclusion violated, 15 states: B deletes nothing, but its move of C's dir lets D in and C's pid write lands in D's dir |
+| `ApprovalRefreshLock_nodeath_empty.cfg` | nobody killed, a run stalls 1 s before its pid write | MutualExclusion violated, 9 states |
+| `ApprovalRefreshLock_pidreuse.cfg` | PIDs reused: is a dead holder's lock reclaimable? | DeadHolderReclaimable violated, 2 states: no start-time check, so every run fails until the unrelated process exits (the invariant only restates that `kill -0` passes a reused PID) |
+
+## device-lock
+
+`skills/orchestrate/scripts/device-lock.sh`: the lock file `<path>` (pid, time, name, token,
+start), read and written by `claim` and `release` under the guard `<path>.guard`, a mkdir mutex
+with a pid file that is broken when that pid fails `kill -0`, and removed by `rm -rf` in the
+EXIT trap. `check` reads the lock without the guard. Three agents each claim once, check, run a
+device command and release, by token or by name (`RelModes`); each device-lock.sh run has its own
+PID (the guard's owner). Death kills an agent and its run at any step. `NoPid` makes every claim
+`--no-pid`; `LockAging` lets a lock grow older than `--stale-hours`; `SharedName` gives all agents
+one `--name`. Not modelled: `record`, and the device probes of `check`. Times are with
+`TLC_WORKERS=1` (16 workers: 1 to 14 s each); state counts are of the shortest trace.
+
+| Configuration | Question | Result |
+|---|---|---|
+| `DeviceLock.cfg` | deaths, a dead run's guard or dead agent's lock, no PID reuse | MutualExclusion violated, 28 states (29 s) |
+| `DeviceLock_nodeath.cfg` | nobody killed, guard free at the start | MutualExclusion violated, 45 states (6 s): a run that exited normally is "dead" too |
+| `DeviceLock_check.cfg` | can two agents run a device command that `check` allowed? | UseExclusion violated, 40 states (111 s) |
+| `DeviceLock_release.cfg` | can a release by token or name remove the lock of another agent that holds it? | NoForeignRelease violated, 40 states (100 s) |
+| `DeviceLock_nopid.cfg` | claims with `--no-pid` | MutualExclusion violated, 28 states (21 s): the guard does not depend on `--pid` |
+| `DeviceLock_pidreuse.cfg` | PIDs reused (2 agents): does any read_lock verdict call a dead agent's lock live? | passes (1,468,560 states, 31 s); without the start-time comparison it fails in 8 states, so the start time is what catches reuse |
+| `DeviceLock_guard.cfg` | can a guard left by a dead run always be broken? | DeadGuardBreakable violated, 3 states: killed between the guard's mkdir and its pid write, wedged until someone removes the guard by hand |
+| `DeviceLock_guard_pidreuse.cfg` | the same, with PID reuse | DeadGuardBreakable violated, 2 states: wedged while the unrelated process that took the PID lives (no start time on the guard) |
+| `DeviceLock_sharedname.cfg` | two agents with one `--name` | NoForeignRelease violated, 30 states: by design, one name is one holder |
+| `DeviceLock_flock.cfg` | candidate fix (`FlockGuard`): the guard as a kernel flock; deaths, no PID reuse | passes all five properties (128,600 states, 3 s); DeadGuardBreakable holds vacuously (no dead run's guard can exist); no leftover guard dir or older-version run in it |
