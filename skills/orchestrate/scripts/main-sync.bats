@@ -206,7 +206,8 @@ SH
   aside=$(printf '%s\n' "$ORCHESTRATE_STATE_DIR"/main-sync/*)
   [ "$(cat "$aside/app/build/o")" = m1 ]
   [ "$(cat "$aside/build/o")" = m2 ]
-  [ "$(cat "$M/app/build/o")" = one ] && [ "$(cat "$M/build/o")" = two ]
+  [ "$(cat "$M/app/build/o")" = one ]
+  [ "$(cat "$M/build/o")" = two ]
   [ ! -e "$aside/rebuild" ]
 }
 
