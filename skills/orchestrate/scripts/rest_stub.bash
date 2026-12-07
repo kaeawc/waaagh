@@ -46,7 +46,7 @@ REST='def rest: {number, title: (.title // ""), body: (.body // ""),
     merged_at: (if .state == "MERGED" then "2026-09-27T00:00:00Z" else null end),
     user: ((.author.login // "") as $l | if ($l | startswith("app/")) then {login: ($l[4:] + "[bot]"), type: "Bot"}
            else {login: $l, type: "User"} end),
-    draft: (.isDraft // false), base: {ref: .baseRefName, repo: {full_name: "o/r"}},
+    draft: (.isDraft // false), base: {ref: .baseRefName, repo: {full_name: "o/r", default_branch: "main"}},
     head: {ref: .headRefName, sha: .headRefOid, repo: (if .isCrossRepository then {full_name: "fork/r"} else {full_name: "o/r"} end)},
     labels: (.labels // []), created_at: .createdAt, updated_at: .updatedAt, html_url: .url,
     mergeable: (if .mergeable == "MERGEABLE" then true elif .mergeable == "CONFLICTING" then false else null end),

@@ -22,6 +22,11 @@
 #          | threads=<n> | threads=unknown (a page of review threads was unreadable)
 #          | policy=unknown (required checks could not be read)
 #          | checks=unknown (REST path: the PR's checks or mergeable state could not be read)
+#          | base-merged:#M | base-closed:#M | base-gone, then "base=<branch> retarget: gh pr edit
+#            <n> --base <the base PR's own base branch>" (--base names a stacked base, not the default branch, and its own
+#            PR #M already merged or closed, or the branch is gone: a merge would strand the PR's
+#            changes off the default branch, #410; an open base PR changes nothing; a lookup per pass, only for a base other than the
+#            default; the default branch is read only when no fetched data names it) | stacked-base=unknown (that read failed)
 #          Review threads and policy are checked for BLOCK rows too, so a row whose only blocker
 #          is a failed check really has no other: the admin path depends on that.
 #   SKIP   draft | fork | hold | review:<verdict> | label:<label> | branch, then
@@ -108,7 +113,17 @@ done
 api=$(orch_gh_api pr-ready.sh) || exit 2
 repo=$(orch_repo "$repo")
 ((${#authors[@]})) || authors=("$(orch_author)")
-[[ -n "$base" ]] || base=$(orch_default_branch "$repo")
+# No --base: the default branch is the base and must be readable (gh's own error is kept). With
+# --base the default is not read up front (#510): the stacked-base check learns it from data this
+# pass fetches anyway (the REST rows, the review-thread query) and reads it only as a last resort.
+default=""
+if [[ -z "$base" ]]; then
+  derr=$(mktemp); trap 'rm -f "$derr"' EXIT
+  default=$(orch_default_branch "$repo" 2>"$derr") && [[ -n "$default" && "$default" != null ]] ||
+    { echo "pr-ready: the default branch of $repo could not be read; no verdicts: $(head -c 300 "$derr")" >&2; exit 3; }
+  rm -f "$derr"
+  base=$default
+fi
 # --advisory-file: the campaign's advisory checks (<state dir>/advisory-checks, #412) as --ignore-check.
 if [[ "$advisory" == yes ]]; then
   while IFS= read -r c; do [[ -z "$c" ]] || ignores+=("$c"); done < <(orch_advisory_checks "$repo")
@@ -353,7 +368,7 @@ fi
 # count is "unknown" when any page of that PR could not be read.
 thread_counts() {
   local q n
-  q='query($owner:String!,$name:String!){repository(owner:$owner,name:$name){'
+  q='query($owner:String!,$name:String!){repository(owner:$owner,name:$name){ defaultBranchRef{name}'
   for n in "$@"; do
     q+=" p$n: pullRequest(number:$n){reviewThreads(first:100){pageInfo{hasNextPage endCursor} nodes{isResolved isOutdated}}}"
   done
@@ -362,11 +377,12 @@ thread_counts() {
   { ghr api graphql -F owner="${repo%%/*}" -F name="${repo##*/}" -f query="$q" 2>>"$diag" || echo '{}'; } |
     jq -r --args '
       (.data.repository // {}) as $r
-      | $ARGS.positional[] as $n | ($r["p" + $n] // null) as $pr
+      | (["DEFAULT", ($r.defaultBranchRef.name // ""), ""] | @tsv),
+        ($ARGS.positional[] as $n | ($r["p" + $n] // null) as $pr
       | if $pr == null or $pr.reviewThreads == null then [$n, "unknown", ""]
         else [$n, ([$pr.reviewThreads.nodes[] | select((.isResolved | not) and (.isOutdated | not))] | length),
               (if $pr.reviewThreads.pageInfo.hasNextPage then ($pr.reviewThreads.pageInfo.endCursor // "?") else "" end)]
-        end | @tsv' "$@" 2>/dev/null || printf '%s\tunknown\t\n' "$@"
+        end | @tsv)' "$@" 2>/dev/null || printf '%s\tunknown\t\n' "$@"
 }
 
 # more_threads N COUNT CURSOR: add the unresolved threads on the pages after CURSOR.
@@ -409,11 +425,39 @@ if [[ "$threads" == yes ]]; then
   for ((i = 0; i < ${#ready_nums[@]}; i += 50)); do
     while IFS=$'\t' read -r n count cursor; do
       [[ -n "$n" ]] || continue
+      if [[ "$n" == DEFAULT ]]; then [[ -z "$count" ]] || default=$count; continue; fi
       if [[ "$count" == unknown ]]; then note "PR $n: review threads not returned"
       elif [[ -n "$cursor" ]]; then count=$(more_threads "$n" "$count" "$cursor"); fi
       tcounts+="$n"$'\t'"$count"$'\n'
     done < <(thread_counts "${ready_nums[@]:i:50}")
   done
+fi
+
+# A stacked base (--base other than the default branch, #410): when its own PR already merged or
+# closed, or the branch is gone, whatever merges into it is stranded off the default branch. Run once
+# per pass and only when a PR is judged against it; the default branch comes from the REST rows or
+# the thread query above, else one read. An unreadable default or lookup BLOCKs: stacked-base=unknown.
+stacked="" stacked_to="" stacked_note=""
+if [[ -z "$default" && "$api" == rest ]]; then
+  default=$(jq -r '[.[] | .baseDefaultBranch // empty][0] // ""' <<<"$prs" 2>/dev/null) || default=""
+fi
+if awk -F'\t' '$2 ~ /^(READY|BEHIND|WAIT|BLOCK)$/ { f = 1 } END { exit !f }' <<<"$rows"; then
+  [[ -n "$default" ]] || default=$(orch_default_branch "$repo" 2>/dev/null) || default=""
+  if [[ -z "$default" ]]; then
+    stacked="stacked-base=unknown"; note "default branch of $repo unreadable: stacked base $base unchecked"
+  elif [[ "$base" != "$default" ]]; then
+    src=0
+    stacked=$(orch_stacked_base_problem "$repo" "$base") || src=$?
+    case "$src" in
+      0) # "<token> [<target>]": the finished base PR's own base is where to retarget; unknown: the default
+        stacked_to=$default
+        if [[ "$stacked" == *" "* ]]; then stacked_to=${stacked#* }; stacked=${stacked%% *}
+        else stacked_note=" (or the branch $base was merged into)"; fi
+        stacked+=" base=$base" ;;
+      1) stacked="" ;;
+      *) stacked="stacked-base=unknown"; note "stacked base $base: its PRs or branch could not be read" ;;
+    esac
+  fi
 fi
 
 open=0 ready=0 behind=0 skipped_ready=0 skipped_by=""
@@ -428,11 +472,17 @@ while IFS=$'\t' read -r num verdict head mergeable passed detail inner tcount; d
   if [[ "$inner" == READY ]]; then   # excluded, but would be READY: same thread and policy rules
     n=0
     [[ "$threads" == no ]] || n=$tcount
-    if [[ "$policy" == known && "${n:-unknown}" == 0 ]]; then
+    if [[ "$policy" == known && "${n:-unknown}" == 0 && -z "$stacked" ]]; then
       detail+=" ready-but-skipped"
       skipped_ready=$((skipped_ready + 1))
       reason=${detail%% *}; skipped_by+="${reason%%:*}"$'\n'
     fi
+  fi
+  if [[ -n "$stacked" && "$verdict" =~ ^(READY|BEHIND|WAIT|BLOCK)$ ]]; then
+    s=$stacked
+    [[ "$s" == stacked-base=unknown ]] || s+=" retarget: gh pr edit $num --base $stacked_to$stacked_note"
+    if [[ "$verdict" == READY ]]; then detail=$s; else detail="$s $detail"; fi
+    verdict=BLOCK
   fi
   if [[ "$verdict" == READY || "$verdict" == BEHIND || "$verdict" == BLOCK ]]; then
     extra=""

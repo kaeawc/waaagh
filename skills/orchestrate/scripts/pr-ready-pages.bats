@@ -13,6 +13,7 @@ setup() {
 echo "$*" >>"$FX/calls"
 case "$*" in
   "api user") echo '{"login":"me"}' ;;
+  "api repos/o/r") echo '{"default_branch":"main"}' ;;
   *rules/branches*) echo '[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"build"}]}}]' ;;
   "api repos/o/r/branches/"*) echo '{"protected":false}' ;;
   "pr list"*)

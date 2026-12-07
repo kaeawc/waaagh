@@ -70,7 +70,7 @@ case "$a" in
         | {data: {repository: {pullRequest: {reviewThreads: {pageInfo: {hasNextPage: (($c + 1) < ($p | length)),
            endCursor: ("c" + (($c + 1) | tostring))}, nodes: $p[$c]}}}}}'
     else
-      jq -n --argjson t "$(<"$FX/threads.json")" --args '{data: {repository: (reduce $ARGS.positional[] as $n ({};
+      jq -n --argjson t "$(<"$FX/threads.json")" --args '{data: {repository: (reduce $ARGS.positional[] as $n ({defaultBranchRef: {name: "main"}};
         .["p" + $n] = ($t[$n] // [] | if . == "null" then null
           elif . == "more" then {reviewThreads: {pageInfo: {hasNextPage: true}, nodes: []}}
           elif type == "object" then {reviewThreads: {pageInfo: {hasNextPage: ((.pages | length) > 1), endCursor: "c1"}, nodes: .pages[0]}}
@@ -162,7 +162,7 @@ case "$a" in
   "api repos/o/r/branches/"*"/protection"*)
     [ -f "$FX/protection.json" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }; cat "$FX/protection.json" ;;
   "api repos/o/r/branches/"*) echo '{"protected":false}' ;;
-  *graphql*) jq -n --arg p "p$num" '{data: {repository: {($p): {reviewThreads: {pageInfo: {hasNextPage: false}, nodes: []}}}}}' ;;
+  *graphql*) jq -n --arg p "p$num" '{data: {repository: {defaultBranchRef: {name: "main"}, ($p): {reviewThreads: {pageInfo: {hasNextPage: false}, nodes: []}}}}}' ;;
   "api repos/o/r/actions/runs?"*) echo '{"workflow_runs":[]}' ;;
   "api --paginate repos/o/r/pulls/"*"/files"*) echo f.txt ;;
   "api repos/o/r/pulls/"*"/reviews"*) echo '[]' ;;

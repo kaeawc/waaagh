@@ -137,7 +137,7 @@ R
   for pg in 1 2 3; do
     jq -n --argjson pg "$pg" --arg p "$(pad 800)" '[range(($pg - 1) * 100 + 1; $pg * 100 + 1) | {number: ., title: $p,
       state: "open", user: {login: (if . == 250 then "me" else "other" end), type: "User"}, draft: false, body: "",
-      head: {ref: "b\(.)", sha: "sha\(.)", repo: {full_name: "o/r"}}, base: {ref: "main", repo: {full_name: "o/r"}},
+      head: {ref: "b\(.)", sha: "sha\(.)", repo: {full_name: "o/r"}}, base: {ref: "main", repo: {full_name: "o/r", default_branch: "main"}},
       labels: [], created_at: "2026-11-01T00:00:00Z", updated_at: "2026-11-01T00:00:00Z", html_url: "u"}]' >"$FX/pulls$pg.json"
   done
   jq -s 'add' "$FX"/pulls?.json >"$FX/all.json"

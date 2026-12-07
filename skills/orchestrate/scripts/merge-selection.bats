@@ -19,8 +19,8 @@ case "$*" in
   "pr list"*) cat "$FX/prs.json" ;;
   "api graphql"*)
     q=$(printf '%s\n' "$@" | sed -n 's/^query=//p')
-    printf '%s' '{"data":{"repository":{'
-    sep=""
+    printf '%s' '{"data":{"repository":{"defaultBranchRef":{"name":"main"}'
+    sep=","
     for n in $(printf '%s\n' "$q" | grep -oE 'p[0-9]+:' | tr -d 'p:'); do
       t=$(cat "$FX/threads-$n" 2>/dev/null || echo 0)
       nodes=$(jq -cn --argjson t "$t" '[range($t) | {isResolved:false,isOutdated:false}]')
