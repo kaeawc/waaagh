@@ -183,7 +183,7 @@ if [[ -f "$lanes_f" ]]; then
   lane_wt=$(awk -F'\t' -v b="$head" -v w="$wt" '!/^#/ && NF && $NF !~ /^(done|merged|closed|abandoned)$/ && ($2 == b || (w != "" && $1 == w)) { print $1; exit }' "$lanes_f")
   if [[ -n "$lane_wt" ]]; then
     dirs=("$lane_wt"); [[ -z "$wt" || "$wt" == "$lane_wt" ]] || dirs+=("$wt")
-    busy=$(proc_cwds "${dirs[@]}" | cut -f2-) || fail "lane $lane_wt: cannot check processes (spectra owner --under failed)"
+    busy=$(proc_cwds "${dirs[@]}" | cut -f2-) || fail "lane $lane_wt: cannot check processes: spectra owner --under failed"
     [[ -z "$busy" ]] || fail "lane $lane_wt is busy: a process is working under it"
   fi
 fi
