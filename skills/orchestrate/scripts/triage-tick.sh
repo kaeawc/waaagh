@@ -54,7 +54,7 @@
 #                  stalled PRs have a thread our own account answered after the head commit without
 #                  naming a fix or an issue ("agreed", nothing pushed, #209)
 #       host <ADMIT|HOLD|BACKOFF> cause=<indexing|lanes|other|-> free_gb=<g|unknown> load=<l> limit=<x>
-#            | host unknown      lane admission on this host (host-load.sh --top 3; the command is
+#            | host unknown      lane admission on this host (host-load.sh --top 3 --lag-admit; the command is
 #                  ORCHESTRATE_HOST_LOAD, default host-load.sh beside this script)
 #       orphans <n> worktrees=<name>(<n>)[,...]|- [started-by=<name>:<who>[+<who>][,...]] | orphans unknown
 #                  leftover processes under the lane worktrees (spectra orphans --root <worktree
@@ -522,7 +522,7 @@ fi
 
 # Host admission (host-load.sh): refill lanes only while it says ADMIT. A failed read holds nothing.
 host="host unknown" hl_rc=0
-hl=$("${ORCHESTRATE_HOST_LOAD:-$here/host-load.sh}" --top 3 2>/dev/null) || hl_rc=$?
+hl=$("${ORCHESTRATE_HOST_LOAD:-$here/host-load.sh}" --top 3 --lag-admit 2>/dev/null) || hl_rc=$?
 if ((hl_rc == 0 || hl_rc == 3 || hl_rc == 4)); then
   h=$(awk -F'\t' '$1 == "verdict" { v = $2 } $1 == "load" { l = $2; x = $3; sub(/.*limit /, "", x) }
       $1 == "memory" { g = $2 } $1 == "cause" { c = $2 }

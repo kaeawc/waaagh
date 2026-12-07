@@ -578,3 +578,37 @@ orch_mirror_sig() {
 orch_rerun_seen() {
   [[ -f "${reruns:-}" ]] && awk -F'\t' -v r="run=$1" '$2 == r { last = $NF } END { exit !(last != "" && last !~ /^(full-)?failed/) }' "$reruns"
 }
+
+# --- host-wide CPU busy cores over a wait (#445) ----------------------------------------------------
+# orch_busy_proc_stat CPUS S1 S2: busy cores between two "cpu ..." lines of /proc/stat:
+# (delta total - delta idle - delta iowait) / delta total x CPUS. Prints nothing and fails when the
+# lines are unreadable or no time passed.
+orch_busy_proc_stat() {
+  awk -v cpus="$1" 'NR == 1 { for (i = 2; i <= 9; i++) a[i] = $i + 0; next }
+    { for (i = 2; i <= 9; i++) b[i] = $i + 0 }
+    END { for (i = 2; i <= 9; i++) { t += b[i] - a[i] }
+      idle = (b[5] - a[5]) + (b[6] - a[6])
+      if (t <= 0) exit 1
+      printf "%.2f\n", (t - idle) / t * cpus }' < <(printf '%s\n%s\n' "$2" "$3")
+}
+# orch_busy_top CPUS: busy cores from `top -l 2` output on stdin: the idle% of the last "CPU usage"
+# line (the second sample; the first is the average since boot).
+orch_busy_top() {
+  awk -v cpus="$1" '/CPU usage:/ { for (i = 1; i < NF; i++) if ($(i + 1) ~ /^idle/) { v = $i; sub(/%/, "", v); idle = v; ok = 1 } }
+    END { if (!ok) exit 1; printf "%.2f\n", (100 - idle) / 100 * cpus }'
+}
+# orch_busy_cores CPUS WAIT: busy cores measured over WAIT seconds (macOS: whole seconds, at least 1).
+# $HOST_LOAD_BUSY_CMD (tests) replaces the measurement: it is run as CMD WAIT CPUS and prints cores.
+orch_busy_cores() {
+  local cpus=$1 wait=$2 s1 s2 w
+  if [[ -n "${HOST_LOAD_BUSY_CMD:-}" ]]; then "$HOST_LOAD_BUSY_CMD" "$wait" "$cpus"; return; fi
+  if [[ -r /proc/stat ]]; then
+    s1=$(grep -m1 '^cpu ' /proc/stat) || return 1
+    sleep "$wait"
+    s2=$(grep -m1 '^cpu ' /proc/stat) || return 1
+    orch_busy_proc_stat "$cpus" "$s1" "$s2"
+  else
+    w=$(awk -v w="$wait" 'BEGIN { w = int(w + 0.999); if (w < 1) w = 1; print w }')
+    top -l 2 -n 0 -s "$w" 2>/dev/null | orch_busy_top "$cpus"
+  fi
+}

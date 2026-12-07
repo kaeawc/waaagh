@@ -95,10 +95,15 @@ export ORCHESTRATE_WORKTREE_ROOT="${BATS_TEST_TMPDIR:-${BATS_FILE_TMPDIR:-/nonex
 # "null" when memory could not be read), read at each call, with $BATS_TEST_TMPDIR/spectra-load.json
 # (cause, top_cpu, top_rss, families, ...) merged over it when it exists. `orphans --json` prints
 # none, or $BATS_TEST_TMPDIR/spectra-orphans.json (and exits 3, as spectra does when it finds some).
+# HOST_LOAD_BUSY_CMD is a stub too, so no test measures this host's CPU for host-load.sh --lag-admit
+# (#445): it prints SPECTRA_STUB_BUSY busy cores, default every CPU (a load HOLD stays a HOLD).
 # SPECTRA_STUB_FAIL=1 makes load and orphans print an error and exit 1. Every call is appended to
 # $BATS_TEST_TMPDIR/spectra-calls.
 stub_spectra() {
   mkdir -p "$BATS_TEST_TMPDIR/bin"
+  printf '#!/bin/sh\necho "${SPECTRA_STUB_BUSY:-$2}"\n' >"$BATS_TEST_TMPDIR/bin/busy"
+  chmod +x "$BATS_TEST_TMPDIR/bin/busy"
+  export HOST_LOAD_BUSY_CMD="$BATS_TEST_TMPDIR/bin/busy"
   cat >"$BATS_TEST_TMPDIR/bin/spectra" <<'STUB'
 #!/usr/bin/env bash
 echo "$*" >>"$BATS_TEST_TMPDIR/spectra-calls"

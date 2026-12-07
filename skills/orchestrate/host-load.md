@@ -22,6 +22,12 @@ HOLD or BACKOFF turns the `dispatch=<n>` reason into `host-hold`.
 
 - **Admit** only with the 1-minute load below 1.5x the CPU count and at least 8 GB free (spectra's
   available memory; when it cannot be read, memory holds nothing).
+- **Lag re-check, opt in.** `host-load.sh --lag-admit` (or `HOST_LOAD_LAG_ADMIT=1`) re-reads a
+  HOLD for load alone against the host-wide CPU measured over `--recheck-wait` (default 2 s;
+  `/proc/stat` samples on Linux, `top -l 2` idle% on macOS, at least 1 s there). At most 0.6 x CPUs
+  busy (`HOST_LOAD_LAG_MAX_BUSY`) becomes ADMIT with reason `lag-admit`: the 1-minute load lags
+  lanes that just finished (#445). `triage-tick.sh` and `update-pace.sh` pass it; `boot-slot.sh`
+  does not. Memory holds are never lifted this way.
 - **Hold** (exit 3): start nothing new, keep running lanes. **Back off** (exit 4, under 4 GB
   free): start nothing and let running lanes finish before refilling.
 - **Device slots:** a third device slot per platform only at 12 GB free or more; the
@@ -118,6 +124,9 @@ tests. Such a check names an exclusive class (#396):
   normal gate slot. It keeps the gate slots' guarantees: a bounded `--wait` (then exit 75, naming
   the holder's label and PID), reclaim of a holder that died or whose PID was reused, and nothing
   killed. `--class` can be repeated. Names use lower-case letters, digits, `.`, `_` and `-`.
+- **`push` is the reserved class for pre-push hooks and pushes (#445).** The slot directory is
+  per host, so `gate-slot.sh --class push -- git push` lets one push gate run at a time across all
+  lanes and repos; a full-suite pre-push hook is heavier than an ordinary gate.
 - **Nothing is held while waiting.** Outside any slot, the classes and the gate slot are taken
   together or not at all. A gate waiting for `db` holds no gate slot, so other lanes' gates still
   run.

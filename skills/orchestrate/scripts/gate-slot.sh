@@ -9,6 +9,19 @@
 #   --class     an exclusive class (#396; lower-case letters, digits, . _ -; repeatable): CMD also
 #               holds that class's one slot, so no two commands of one class run at once on this
 #               host (DB-backed suites, migrations, generators sharing a database or port)
+#               The name `push` is the host-wide one-slot class for pre-push hooks and pushes (#445):
+#               `gate-slot.sh --class push -- git push` runs one push gate at a time across all lanes
+#               and repos, because the slot directory is per host, not per repo.
+#   --retry-on-timeout N  (default 0) when CMD fails with a single test timeout while host load was
+#               over the admit limit (host-load.sh says HOLD for the 1-minute load), release every slot
+#               and class, wait until host-load.sh --lag-admit says ADMIT (at most --retry-wait SECONDS,
+#               default $ORCHESTRATE_GATE_RETRY_WAIT or 300; then fail with CMD's status), take the
+#               slots again and run CMD again, up to N times; each step logs one line. A timeout on a
+#               calm host, a timeout after N retries and any other failure end with CMD's own status.
+#               A timeout is exit 124 (timeout(1)'s code) or, with --timeout-pattern, a match in the
+#               last 20 lines of output (stderr is then merged into stdout so it can be read). Works
+#               for Gradle/Xcode/fastlane commands too: each attempt is a whole gate-slot.sh run.
+#   --timeout-pattern REGEX  an extended regex naming a test timeout line, for runners that do not exit 124
 #   --env-file  sourced before CMD runs, for worker/timeout/retry caps every gate should carry even
 #               when a lane forgot them (default $ORCHESTRATE_GATE_ENV, else
 #               <state dir>/<owner>__<repo>/gate-env.sh for this checkout's origin, if present)
@@ -37,11 +50,15 @@ source "$here/_slots.sh"
 source "$here/_build_dirs.sh"
 
 slots=${ORCHESTRATE_GATE_SLOTS:-3} wait_s=${ORCHESTRATE_GATE_WAIT:-1800} label=gate env_file=${ORCHESTRATE_GATE_ENV:-}
-pass=() classes=""
+orig=("$@")
+pass=() classes="" retries=0 tpattern="" retry_wait=${ORCHESTRATE_GATE_RETRY_WAIT:-300} fwd=()
 while (($#)); do
   case "$1" in
     --slots) slots=$2; shift 2 ;;
     --class) [[ -n "${2:-}" ]] || { echo "gate-slot.sh: --class needs a name" >&2; exit 2; }; classes+=" $2"; shift 2 ;;
+    --retry-on-timeout) retries=${2:-}; shift 2 ;;
+    --retry-wait) retry_wait=${2:-}; shift 2 ;;
+    --timeout-pattern) [[ -n "${2:-}" ]] || { echo "gate-slot.sh: --timeout-pattern needs a regex" >&2; exit 2; }; tpattern=$2; shift 2 ;;
     --wait) wait_s=$2; pass+=(--wait "$2"); shift 2 ;;
     --label) label=$2; pass+=(--label "$2"); shift 2 ;;
     --env-file) env_file=$2; pass+=(--env-file "$2"); shift 2 ;;
@@ -52,6 +69,61 @@ while (($#)); do
 done
 (($#)) || { awk 'NR == 1 { next } /^#/ { print; next } { exit }' "$0" >&2; exit 2; }
 [[ "$slots" =~ ^[1-9][0-9]*$ && "$wait_s" =~ ^[0-9]+$ ]] || { echo "gate-slot.sh: bad --slots or --wait" >&2; exit 2; }
+[[ "$retries" =~ ^[0-9]+$ && "$retry_wait" =~ ^[0-9]+$ ]] || { echo "gate-slot.sh: bad --retry-on-timeout or --retry-wait" >&2; exit 2; }
+
+# --retry-on-timeout (#445): each attempt is a whole gate-slot.sh run without the retry flags, so a
+# failed attempt has released every slot and class (heavy builds included) before the wait.
+if ((retries > 0)); then
+  fwd=() i=0
+  while ((i < ${#orig[@]})) && [[ "${orig[i]}" != -- ]]; do
+    case "${orig[i]}" in
+      --retry-on-timeout | --retry-wait | --timeout-pattern) i=$((i + 2)) ;;
+      *) fwd+=("${orig[i]}"); i=$((i + 1)) ;;
+    esac
+  done
+  out=$(mktemp "${TMPDIR:-/tmp}/gate-slot-out.XXXXXX")
+  trap 'rm -f "$out"' EXIT
+  attempt() {
+    rc=0
+    if [[ -n "$tpattern" ]]; then
+      set +e
+      "$here/gate-slot.sh" ${fwd[@]+"${fwd[@]}"} -- "$@" 2>&1 | tee "$out"
+      rc=${PIPESTATUS[0]}
+      set -e
+    else
+      "$here/gate-slot.sh" ${fwd[@]+"${fwd[@]}"} -- "$@" || rc=$?
+    fi
+  }
+  # over_limit: the failure is a test timeout (exit 124, or --timeout-pattern in the last 20 lines)
+  # and host-load.sh holds on the 1-minute load right now; sets load_reason.
+  over_limit() {
+    local v
+    if [[ "$rc" -ne 124 ]]; then
+      [[ -n "$tpattern" ]] || return 1
+      grep -Eq -- "$tpattern" < <(tail -n 20 "$out") || return 1
+    fi
+    v=$(HOST_LOAD_LAG_ADMIT=0 "$here/host-load.sh" --top 0 2>/dev/null | awk -F'\t' '$1 == "verdict" { print $2 "\t" $3; exit }') || true  # exit 3 is the HOLD itself
+    [[ "$v" == HOLD$'\t'"1-min load"* ]] || return 1
+    load_reason=${v#*$'\t'}
+  }
+  tries=0 load_reason=""
+  attempt "$@"
+  while ((rc != 0 && tries < retries)) && over_limit; do
+    tries=$((tries + 1))
+    echo "gate-slot: test timeout under host load ($load_reason); slots released, waiting up to ${retry_wait}s for the load to drop (retry $tries/$retries)" >&2
+    until_t=$(($(date +%s) + retry_wait))
+    until "$here/host-load.sh" --top 0 --lag-admit >/dev/null 2>&1; do
+      if (($(date +%s) >= until_t)); then
+        echo "gate-slot: host load still over the admit limit after ${retry_wait}s; not retrying, exit $rc" >&2
+        exit "$rc"
+      fi
+      slot_sleep
+    done
+    echo "gate-slot: host load is down (host-load.sh --lag-admit says ADMIT); retry $tries/$retries" >&2
+    attempt "$@"
+  done
+  exit "$rc"
+fi
 
 # The per-repo gate environment, found without any network call. Resolved before routing, so heavy
 # builds (which most need the repo JDK/SDK settings) get it too (#288).
