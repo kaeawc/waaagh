@@ -6,7 +6,7 @@
 # Usage: merge-pass.sh [--repo OWNER/REPO] [--author LOGIN]... [--ignore-check NAME]...
 #                      [--exclude-label LABEL]... [--cap N] [--max-untested N --workflow NAME]
 #                      [--every SECONDS] [--loop-pid PID] [--advisory-file] [--cancel-every N]
-#                      [--dry-run]
+#                      [--main-sync DIR] [--dry-run]
 #   --cap           merge at most N PRs this pass (default 8)
 #   --max-untested  merge only while fewer than N commits on the default branch are past the
 #                   newest one whose --workflow push run finished green; the cap this pass is
@@ -16,6 +16,10 @@
 #                   runs this pass), so loops.sh status sees the loop alive between passes
 #   --advisory-file pass --advisory-file to pr-ready.sh and pr-merge.sh (<state dir>/advisory-checks)
 #   --cancel-every  after every N merges, cancel-stale-runs.sh --apply (default 0: never; #413)
+#   --main-sync     the owner's main checkout (default $ORCHESTRATE_MAIN_SYNC; off when neither is set):
+#                   after each merge, main-sync.sh --repo-dir DIR fast-forwards it (#446). Best effort: its
+#                   one-line result goes to stderr as `main-sync: ...`, it is stopped after
+#                   ORCHESTRATE_MAIN_SYNC_TIMEOUT seconds (default 120), and a failure never fails the pass.
 #   --dry-run       print what it would merge; merge nothing
 # A pass:
 #   1. main-health.sh (with --workflow when given): red or unknown holds the whole pass.
@@ -44,7 +48,7 @@ case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esa
 source "$here/_lib.sh"
 orch_gh_priority high
 
-repo="" cap=8 untested_max="" workflow="" every="" dry=no loop_pid=$PPID advisory=no cancel_every=0
+repo="" cap=8 untested_max="" workflow="" every="" dry=no loop_pid=$PPID advisory=no cancel_every=0 main_sync=${ORCHESTRATE_MAIN_SYNC:-}
 authors=() ignores=() excludes=(needs-device-recheck)
 while (($#)); do
   case "$1" in
@@ -59,6 +63,7 @@ while (($#)); do
     --loop-pid) loop_pid=${2:-}; shift $(($# > 1 ? 2 : 1)) ;;
     --advisory-file) advisory=yes; shift ;;
     --cancel-every) cancel_every=${2:-}; shift $(($# > 1 ? 2 : 1)) ;;
+    --main-sync) main_sync=${2:-}; shift $(($# > 1 ? 2 : 1)) ;;
     --dry-run) dry=yes; shift ;;
     -h | --help) orch_usage; exit 0 ;;
     *) echo "merge-pass.sh: unknown argument: $1" >&2; exit 2 ;;
@@ -199,6 +204,14 @@ while ((merged < cap)); do
   first=$(head -n 1 <<<"$out")
   if ((rc == 0)); then
     echo "merged $next"; merged=$((merged + 1)); merged_groups+="$gs"
+    # The owner's main checkout follows the default branch (#446): best effort, never fails the pass.
+    if [[ -n "$main_sync" ]]; then
+      # Bounded (ORCHESTRATE_MAIN_SYNC_TIMEOUT, default 120 s): a hung fetch must not hold the pass.
+      ms_rc=0
+      ms_out=$(orch_timeout "${ORCHESTRATE_MAIN_SYNC_TIMEOUT:-120}" "$(orch_script_path main-sync.sh)" --repo-dir "$main_sync" 2>&1 </dev/null) || ms_rc=$?
+      if ((ms_rc == 124)); then echo "main-sync: timed out after ${ORCHESTRATE_MAIN_SYNC_TIMEOUT:-120}s; main checkout not synced" >&2
+      elif [[ -n "$ms_out" ]]; then head -n 3 <<<"$ms_out" >&2; fi
+    fi
     # Stale runs hold runners current heads wait for (#413): cancel them every N merges.
     if ((cancel_every > 0 && merged % cancel_every == 0)); then
       orch_run cancel-stale-runs.sh --repo "$repo" --apply 2>/dev/null | tail -n 1 | sed 's/^/cancel-stale-runs /' || true

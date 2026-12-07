@@ -202,9 +202,27 @@ and costs a whole lane run to diagnose. So this is not left to each lane's judgm
   the tool as the gate's own command (`gate-slot.sh -- xcodebuild ...`), or have the build read
   `$ORCHESTRATE_LANE_BUILD_DIR`.
 - **Cleanup.** `wt-cleanup.sh` lists a lane's build dir as a `build` row once its worktree is
-  gone, whether it removed the worktree or someone else did. With `--apply` it removes the dir,
-  unless a process is working inside it. Only directories under the build root that have a
-  `.worktree` marker naming a missing path are touched.
+  gone, whether it removed the worktree or someone else did. It also lists it while the worktree
+  still exists when the lane is finished (#446): the lane's row in `<state dir>/<owner>__<repo>/lanes.tsv`
+  (`lane-claim.sh`) is `done`, `merged`, `closed` or `abandoned`, or its branch has PRs and none is
+  open (merged or closed; one `gh pr list` read, repository from `--repo` or the checkout). With
+  `--apply` it removes the dir, unless a process is working inside it (spectra `owner --under`; such a
+  dir is kept, with the reason in the row). Only the build dir goes: that rule never removes the
+  worktree. Only directories under the build root that have a `.worktree` marker naming an absolute
+  path are touched.
+
+## Fast-forwarding the main checkout
+
+`main-sync.sh --repo-dir <main checkout> [--remote origin] [--branch <default>] [--wait SECONDS]`
+fast-forwards the owner's main checkout after a merge (#446), so local runs do not use stale code.
+It takes a lock in the checkout's git dir (a second call waits up to `--wait`, default 60 s, then
+exits 4), skips with a one-line reason (exit 0) when the checkout has tracked changes, is on another
+branch or is detached, fetches with `GIT_TERMINAL_PROMPT=0`, and runs `git merge --ff-only`. When
+untracked `build/`, `.gradle/`, `target/`, `DerivedData/` or `node_modules/` block the fast-forward
+they are moved to `<state dir>/main-sync/<timestamp>/` and it is retried once; any other blocking file
+fails (exit 3). It never resets, force-checks-out, stashes or deletes. `merge-pass.sh` runs it after
+each merge when given `--main-sync <dir>` or `ORCHESTRATE_MAIN_SYNC=<dir>`; a failure is logged to
+stderr and never fails the pass.
 
 ## No shared Gradle daemon
 

@@ -57,7 +57,8 @@ review of the new head. Never record a verdict yourself: report the PR as held b
    priority file's PRs in PR_READY_EXTRA), `shipped-blocked.sh`, `device-recheck.sh check` and
    pr-merge.sh as above, and reports `merged`, `hold`, `released` and `note` lines. Still yours:
    the review request for an exit 13 hold (below), the `fast`-mode steps 4 and later, and
-   reporting each `shipped-blocked` line.
+   reporting each `shipped-blocked` line. `--main-sync <main checkout>` (or ORCHESTRATE_MAIN_SYNC)
+   also fast-forwards the owner's checkout after each merge (`main-sync.sh`, best effort).
 3. For each `READY` row, oldest first, one at a time:
    `{{SCRIPTS}}/pr-merge.sh --repo {{REPO}} {{AUTHORS}} --pr <n> --head <head>`.
    Exit 3 (head moved or ineligible), 4 (red hold), 5 (GitHub refused) or 7 (no longer READY on a

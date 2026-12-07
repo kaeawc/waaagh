@@ -55,7 +55,7 @@ idle() { touch -t "$old" "$BATS_TEST_TMPDIR/$1" "$(git -C "$BATS_TEST_TMPDIR/$1"
 sync() { git -C "$M" fetch -q origin; }
 wtc() { "$SCRIPTS/wt-cleanup.sh" --repo-dir "$M" "$@"; }
 verdict() { printf '%s\n' "$output" | awk -F'\t' -v p="$BATS_TEST_TMPDIR/$1" '$2 == p { print $1 "\t" $3 }'; }
-has_merge_tree() { git merge-tree --write-tree HEAD HEAD >/dev/null 2>&1; }
+has_merge_tree() { git -C "$M" merge-tree --write-tree HEAD HEAD >/dev/null 2>&1; }
 
 @test "ancestor: a lane fast-forwarded into main counts as merged, even under --pr-closed with no PR" {
   lane ff; commit ff g ff "ff"; idle ff
@@ -179,4 +179,87 @@ has_merge_tree() { git merge-tree --write-tree HEAD HEAD >/dev/null 2>&1; }
 @test "the -h header names every proof and --include-likely" {
   run "$SCRIPTS/wt-cleanup.sh" -h
   for w in ancestor cherry tree squash pr subject --include-likely --default-branch; do [[ "$output" == *"$w"* ]]; done
+}
+
+# bdir NAME: a lane build dir for the worktree NAME, as gate-slot.sh leaves it.
+bdir() { mkdir -p "$ORCHESTRATE_BUILD_ROOT/$1/out"; printf '%s\n' "$BATS_TEST_TMPDIR/$1" >"$ORCHESTRATE_BUILD_ROOT/$1/.worktree"; }
+brow() { printf '%s\n' "$output" | awk -F'\t' -v p="$ORCHESTRATE_BUILD_ROOT/$1" '$1 == "build" && $2 == p { print $3 }'; }
+
+@test "#446: the build dir of a lane whose PR is merged is a build row and --apply removes it, the worktree stays" {
+  lane fin; bdir fin
+  echo '[{"state":"MERGED"}]' >"$FX/pr-fin"
+  run wtc --repo acme/widget
+  [ "$status" -eq 0 ]
+  [[ "$(brow fin)" == "removable: lane finished (PR for fin: MERGED); worktree $BATS_TEST_TMPDIR/fin is kept (dry run: --apply removes it)" ]]
+  [ -d "$ORCHESTRATE_BUILD_ROOT/fin" ]
+  run wtc --repo acme/widget --apply
+  [[ "$(brow fin)" == "removed: lane finished (PR for fin: MERGED)"* ]]
+  [ ! -e "$ORCHESTRATE_BUILD_ROOT/fin" ]
+  [ -d "$BATS_TEST_TMPDIR/fin" ]
+}
+
+@test "#446: a finished lane's build dir with a live process inside it is kept, with a reason" {
+  lane fin; bdir fin
+  echo '[{"state":"CLOSED"}]' >"$FX/pr-fin"
+  printf '9\t%s\n' "$ORCHESTRATE_BUILD_ROOT/fin/out" >"$BATS_TEST_TMPDIR/spectra-cwds"
+  run wtc --repo acme/widget --apply
+  [[ "$(brow fin)" == "keep: a process is working inside it (lane finished (PR for fin: CLOSED)"* ]]
+  [ -d "$ORCHESTRATE_BUILD_ROOT/fin/out" ]
+}
+
+@test "#446: a lane recorded done in lanes.tsv has its build dir listed though its worktree is present" {
+  lane dn; bdir dn
+  mkdir -p "$ORCHESTRATE_STATE_DIR/acme__widget"
+  printf '%s\tdn\t446\tf\t-\tdone\n' "$BATS_TEST_TMPDIR/dn" >"$ORCHESTRATE_STATE_DIR/acme__widget/lanes.tsv"
+  run wtc --repo acme/widget
+  [[ "$(brow dn)" == "removable: lane finished (lanes.tsv: done); worktree "* ]]
+  [ ! -e "$FX/gh-calls" ]   # lanes.tsv decided: no PR read
+}
+
+@test "#446: an active lane, or one with an open PR or none, keeps its build dir unlisted" {
+  lane act; bdir act; lane opn; bdir opn; lane nop; bdir nop
+  mkdir -p "$ORCHESTRATE_STATE_DIR/acme__widget"
+  printf '%s\tact\t446\tf\t-\tactive\n' "$BATS_TEST_TMPDIR/act" >"$ORCHESTRATE_STATE_DIR/acme__widget/lanes.tsv"
+  echo '[{"state":"OPEN"},{"state":"CLOSED"}]' >"$FX/pr-opn"
+  echo '[{"state":"CLOSED"}]' >"$FX/pr-act"   # an older PR on the same branch: the active row still wins
+  run wtc --repo acme/widget --apply
+  [ -z "$(brow act)$(brow opn)$(brow nop)" ]
+  for n in act opn nop; do [ -d "$ORCHESTRATE_BUILD_ROOT/$n/out" ]; done
+}
+
+@test "#446: a process in the finished lane's worktree (not its build dir) keeps the build dir" {
+  lane fin; bdir fin
+  echo '[{"state":"MERGED"}]' >"$FX/pr-fin"
+  printf '9\t%s\n' "$BATS_TEST_TMPDIR/fin" >"$BATS_TEST_TMPDIR/spectra-cwds"
+  run wtc --repo acme/widget --apply
+  [[ "$(brow fin)" == "keep: a process is working inside it (lane finished"* ]]
+  [ -d "$ORCHESTRATE_BUILD_ROOT/fin/out" ]
+}
+
+@test "#446: busy is read again right before each removal: a process that arrived meanwhile keeps the dir" {
+  lane fin; bdir fin
+  echo '[{"state":"MERGED"}]' >"$FX/pr-fin"
+  printf '9\t%s\n' "$ORCHESTRATE_BUILD_ROOT/fin/out" >"$BATS_TEST_TMPDIR/spectra-late-cwds"
+  echo 3 >"$BATS_TEST_TMPDIR/spectra-late-at"   # call 1 initial, 2 the apply read, 3 the per-dir read
+  run wtc --repo acme/widget --apply
+  [[ "$(brow fin)" == "keep: a process is working inside it (lane finished"* ]]
+  [ -d "$ORCHESTRATE_BUILD_ROOT/fin/out" ]
+}
+
+@test "#446: the PR rule skips another repo's worktree, the main checkout and protected or default branches" {
+  # another repository whose worktree is on a branch with a closed PR
+  F="$BATS_TEST_TMPDIR/foreign"
+  git clone -q "$O" "$F" 2>/dev/null
+  git -C "$F" worktree add -q -b fb "$BATS_TEST_TMPDIR/fb" origin/main
+  bdir fb
+  echo '[{"state":"CLOSED"}]' >"$FX/pr-fb"
+  # a protected branch and the default branch in this repo
+  git -C "$M" worktree add -q -b release/1 "$BATS_TEST_TMPDIR/rel" origin/main
+  mkdir -p "$ORCHESTRATE_BUILD_ROOT/rel/out"; echo "$BATS_TEST_TMPDIR/rel" >"$ORCHESTRATE_BUILD_ROOT/rel/.worktree"
+  echo '[{"state":"MERGED"}]' >"$FX/pr-release/1"  2>/dev/null || { mkdir -p "$FX/pr-release"; echo '[{"state":"MERGED"}]' >"$FX/pr-release/1"; }
+  mkdir -p "$ORCHESTRATE_BUILD_ROOT/mainwt/out"; echo "$M" >"$ORCHESTRATE_BUILD_ROOT/mainwt/.worktree"
+  echo '[{"state":"MERGED"}]' >"$FX/pr-main"
+  run wtc --repo acme/widget --apply
+  [ -z "$(brow fb)$(brow rel)$(brow mainwt)" ]
+  for n in fb rel mainwt; do [ -d "$ORCHESTRATE_BUILD_ROOT/$n/out" ]; done
 }
