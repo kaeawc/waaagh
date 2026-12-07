@@ -331,7 +331,7 @@ problem.
 
 ## device-lock.sh (#486)
 
-`models/device-lock/DeviceLock.tla` (about 300 lines) models
+`models/device-lock/DeviceLock.tla` (about 400 lines) models
 `skills/orchestrate/scripts/device-lock.sh`. The lock is a file, `<path>`: pid, time, name, token
 and start. `claim` and `release` read and write it under the guard `<path>.guard`, a mkdir mutex
 with a pid file.
@@ -422,15 +422,61 @@ for a few file operations, so the flock fits it well. That removes the stale bre
 guard really excludes, the empty-file read can no longer race a claim, because only `check`
 reads without the guard, and for `check` a "not owned" during a claim is a safe false negative.
 The lock file itself, which outlives the run, keeps its PID and start-time liveness test.
-`FlockGuard = TRUE` models this fix: the guard is an atomic try-lock that a run's exit or death
-releases, and a run releases only its own. `DeviceLock_flock.cfg` passes MutualExclusion,
-UseExclusion, NoForeignRelease and DeadHolderReclaimable (three agents, deaths at every step, a
-dead agent's lock at the start; 128,600 states, 3 s with one worker). DeadGuardBreakable also
-passes, but vacuously: with a flock no guard of a dead run can exist at all. Limits of this
-check: it has no leftover `<path>.guard` directory and no older-version run beside the new one
-(the `olddir_busy` step above is not modelled); `Die` always kills an agent together with its run,
-so a device-lock.sh run killed or timed out while its agent lives is not covered, nor is a child
-of the run inheriting the flock fd (FlockLock_inherit shows that keeps the lock held); and PID
-reuse with the flock guard was not checked to the end, because like `_pidreuse` the search grew
-too large for three agents.
+**The fix (#503), as implemented and modelled.** `FlockGuard = TRUE` runs the new script for every
+agent not in `Old`.
+- `take_guard` polls `flock(LOCK_EX|LOCK_NB)` on `<path>.flock` (fd 9). Holding the flock, it also
+  takes the old guard directory, so older copies still exclude against it. It runs `mkdir`, writes
+  `start` (its start time; older copies ignore it), writes `pid` (`$$`, the format older copies
+  read), and reads both back. If the `mkdir` fails, it judges the directory that is there:
+  - With no pid file, it waits until the directory is 10 s old, then runs `rm start` and `rmdir`.
+    The `rmdir` fails if a pid has landed in the meantime.
+  - If the pid's holder is alive (`kill -0` or `ps -p`, and the start time matches when one is
+    recorded), it waits.
+  - Otherwise it re-reads pid and start, and removes them and the directory only if they are still
+    the ones it judged.
+- `drop_guard` removes the directory only while its pid and start are the run's own. The kernel
+  drops the flock when the run ends, by `kill -9` too.
+- `read_lock` treats an empty or partly written lock file as held until it is 10 s old.
+- `claim` and `release` remove the lock file only if it still reads as it did when judged.
+  `claim` writes the whole lock to a temp file and `link(2)`s it into place, and its read-back
+  also compares the token.
+
+The 10 s ages are environment steps. They are allowed only once no live run is between its
+`mkdir` and its pid write, or between its create and its write of the lock. Every child and
+`$(...)` closes fd 9 while the flock is held; device-lock-gaps.bats checks this with a stub per
+command that leaves a sleeping child behind.
+
+Results with one worker:
+- `DeviceLock_flock.cfg` passes MutualExclusion, UseExclusion, GuardExclusion (at most one run
+  inside the guard), NoForeignRelease, DeadHolderReclaimable and DeadGuardBreakable: 536,952
+  states, 12 s. It has three agents, deaths at every step, and every kind of leftover guard
+  directory (an old run's, a pid-less one, a new run's). The lock starts as a dead agent's lock,
+  an empty file, or no file.
+- `DeviceLock_flock_pidreuse.cfg` passes the same properties with PID reuse: two agents, 865,072
+  states, 23 s.
+- With the flock taken away (the directory alone, as the new script handles it), GuardExclusion
+  fails in 18 states: two runs both break one aged pid-less directory. So the flock is what
+  excludes, and the directory is only for older copies.
+
+**Residual with older copies** (`DeviceLock_flock_mixed.cfg`: agent 1 runs the old script, 2 and 3
+the fix; nobody is killed): MutualExclusion fails in 53 states. The old copy reads the pid of new
+run B's guard just before B exits, so its `kill -0` verdict is out of date. A new run takes the
+flock and makes its guard, and the old copy's `rm -rf` removes it. The old copy and the new run
+are then both inside. The same race exists between two old copies (`DeviceLock_nodeath.cfg`), and
+the new script cannot close it, because it lives in the old copy's break. Two more paths lead to
+the same double hold:
+- The reverse, in the new copy's break. Between its re-read of a dead guard's pid and start and
+  its `rm -f pid start; rmdir`, an old copy can rightly break that guard and take it again. The
+  new copy then deletes the old copy's fresh guard. The model has this window (`NChk`, then
+  `NRm`).
+- The 10 s rule for a pid-less guard. It assumes an old copy writes its pid within 10 s of its
+  `mkdir`. An old copy stopped longer in between (SIGSTOP, a suspended host) has its guard
+  removed, and its later pid write fails without the old copy noticing. `GuardAges` encodes the
+  assumption, so the model does not cover a stopped old copy.
+
+Update every copy together. The device-lock.sh header says so.
+
+Limits: `Die` always kills an agent together with its run, so a device-lock.sh run killed or timed
+out while its agent lives is not covered. An old-format guard (pid, no start) whose PID was reused
+is still waited on while the unrelated process lives, because that format has no start time.
 

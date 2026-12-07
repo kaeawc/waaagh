@@ -118,7 +118,9 @@ configuration takes under a second with one worker; the state counts below are w
 `skills/orchestrate/scripts/device-lock.sh`: the lock file `<path>` (pid, time, name, token,
 start), read and written by `claim` and `release` under the guard `<path>.guard`, a mkdir mutex
 with a pid file that is broken when that pid fails `kill -0`, and removed by `rm -rf` in the
-EXIT trap. `check` reads the lock without the guard. Three agents each claim once, check, run a
+EXIT trap (before #503); with `FlockGuard`, the fix of #503 for agents not in `Old` (a flock,
+then that directory with pid and start files, judged by its holder's liveness; see the module
+header). `check` reads the lock without the guard. Three agents each claim once, check, run a
 device command and release, by token or by name (`RelModes`); each device-lock.sh run has its own
 PID (the guard's owner). Death kills an agent and its run at any step. `NoPid` makes every claim
 `--no-pid`; `LockAging` lets a lock grow older than `--stale-hours`; `SharedName` gives all agents
@@ -136,4 +138,6 @@ one `--name`. Not modelled: `record`, and the device probes of `check`. Times ar
 | `DeviceLock_guard.cfg` | can a guard left by a dead run always be broken? | DeadGuardBreakable violated, 3 states: killed between the guard's mkdir and its pid write, wedged until someone removes the guard by hand |
 | `DeviceLock_guard_pidreuse.cfg` | the same, with PID reuse | DeadGuardBreakable violated, 2 states: wedged while the unrelated process that took the PID lives (no start time on the guard) |
 | `DeviceLock_sharedname.cfg` | two agents with one `--name` | NoForeignRelease violated, 30 states: by design, one name is one holder |
-| `DeviceLock_flock.cfg` | candidate fix (`FlockGuard`): the guard as a kernel flock; deaths, no PID reuse | passes all five properties (128,600 states, 3 s); DeadGuardBreakable holds vacuously (no dead run's guard can exist); no leftover guard dir or older-version run in it |
+| `DeviceLock_flock.cfg` | the fix of #503 (`FlockGuard`): a flock on `<path>.flock`, then the old guard dir as old copies expect; deaths, every kind of leftover guard dir, a dead agent's or an empty lock | passes all six properties, GuardExclusion included (536,952 states, 12 s); without the flock (the dir alone) GuardExclusion fails in 18 states |
+| `DeviceLock_flock_pidreuse.cfg` | the fix with PID reuse (2 agents), a leftover new-format or pid-less guard dir | passes all six properties (865,072 states, about 23 s) |
+| `DeviceLock_flock_mixed.cfg` | agent 1 runs the old script, 2 and 3 the fix; nobody killed | MutualExclusion violated, 53 states: the residual. The old copy's out-of-date `kill -0` verdict leads to its `rm -rf` of a new run's guard. The same race exists between two old copies |
