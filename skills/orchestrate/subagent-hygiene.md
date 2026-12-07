@@ -39,6 +39,22 @@ states them itself:
 still want (a partial diff, evidence); use `TaskStop` when it holds nothing but noise. Never stop
 a task you did not launch.
 
+## Notifications
+
+Extends "An interim stop is not a result" in `SKILL.md`.
+
+1. **Interim is never a result.** A notification that says the agent is "waiting on its own
+   background work", or whose result is only a status line, gets no action; act only on the final
+   report of the same task.
+2. **A recorded lane is closed.** A lane whose result is already recorded (committed or pushed, PR
+   opened, or its `lanes.tsv` row done) is closed. A later notification from it (for example the
+   owner reopened it from its transcript) is logged and ignored, never acted on. Before treating
+   any claim from it as new, check the branch head and the PR state.
+3. **Do not read a tree that is still being edited.** Start no validator (or any other read of the
+   tree) while the lane is still editing: a run whose tree changed mid-run is VOID. Send fix passes
+   only after the validator and reviewer for the previous state have reported, or accept that
+   their results are void and re-run both.
+
 ## Model choice by role
 
 Pick the cheapest model that has done the role well; always pass `model` explicitly.
