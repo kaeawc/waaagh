@@ -29,13 +29,17 @@
 #      shipped-blocked.sh prints each approved PR that is not READY.
 #   Serial groups: <state dir>/serial-groups, `NAME REGEX` per line; PRs whose title matches REGEX
 #      (extended, any case) merge one per pass (`hold <n> serial:NAME (one merge per pass)`).
+#      A PR whose only red check is the approval gate (APPROVAL_CHECK in <state dir>/approval-refresh.env,
+#      see approval-refresh.sh) is listed as a `refresh` row, not left as blocked; with no APPROVAL_CHECK
+#      nothing changes. The orchestrator runs approval-refresh.sh --pr N for each.
 #   3. READY rows in order: the PR numbers in <state dir>/merge-priority first (one per line, in
 #      file order), then the rest oldest first. Before each: device-recheck.sh check (anything
 #      but exit 0 holds it).
 #      Then pr-merge.sh --pr N --head H. After a merge the rows are read again (mergeability of
 #      the others changes); `outage:` from pr-merge.sh ends the pass.
 # Output, one line each: `merged <n>` | `hold <n> <reason>` | `would merge <n>` (--dry-run)
-#   | `hold main <main-health line>` | `hold untested=<k> since=<sha>` | `stop outage <line>`,
+#   | `refresh <n> <head> only red check: <name> (approval-refresh.sh ...)` | `hold main <main-health line>`
+#   | `hold untested=<k> since=<sha>` | `stop outage <line>`,
 #   then `pass merged=<n> held=<n> ready=<n> cap=<n> untested=<k|->`.
 # Env: ORCHESTRATE_SCRIPTS_DIR (tests stub the scripts it runs).
 # Exit: 0 the pass ran (even with nothing to merge) | 2 usage (also an invalid serial-groups REGEX)
@@ -181,8 +185,30 @@ ready=$(grep -c . <<<"$list" || true)
 # Older PRs may be missing from a short page: say so every pass.
 sum=$(tail -n 1 "$sumfile")
 case "$sum" in *truncated=yes* | *page=*) echo "note pr-ready $sum" ;; esac
-# Approved PRs that are not READY (merge-bot step 2): one line each, never dropped unread.
-orch_run shipped-blocked.sh --repo "$repo" --rows "$rowfile" 2>/dev/null || true
+# A BLOCK row whose only red check is the approval gate (APPROVAL_CHECK in <state dir>/approval-refresh.env,
+# #441) is a `refresh` row, not blocked: approval-refresh.sh --pr N clears it. No config, no rows.
+refresh=$(orch_conf_get "$state/approval-refresh.env" APPROVAL_CHECK)
+refresh_rows=""
+if [[ -n "$refresh" ]]; then
+  # The detail is space-separated reasons, and a check name may hold spaces, so `fail:<names>` runs
+  # up to the next known reason token; the whole run must equal the one APPROVAL_CHECK name.
+  refresh_rows=$(awk -F'\t' -v c="$refresh" '
+    $2 == "BLOCK" && match($6, /(^| )fail:/) {
+      before = substr($6, 1, RSTART - 1); rest = substr($6, RSTART + RLENGTH)
+      after = ""
+      if (match(rest, / (conflict|missing-required:|few-checks=|pending:|mergeable=|threads=|policy=unknown|checks=unknown|behind)/)) {
+        after = substr(rest, RSTART); rest = substr(rest, 1, RSTART - 1)
+      }
+      other = before " " after; gsub(/^ +| +$/, "", other); gsub(/  +/, " ", other)
+      if (rest == c && (other == "" || other == "behind")) print $1, $3
+    }' "$rowfile")
+  while read -r n h; do
+    [[ -z "$n" ]] || echo "refresh $n $h only red check: $refresh (approval-refresh.sh --repo $repo --pr $n)"
+  done <<<"$refresh_rows"
+fi
+# Approved PRs that are not READY: a refresh row already says why, so it is not repeated as blocked.
+orch_run shipped-blocked.sh --repo "$repo" --rows "$rowfile" 2>/dev/null |
+  RR="$refresh_rows" awk 'BEGIN { n = split(ENVIRON["RR"], l, "\n"); for (i = 1; i <= n; i++) { split(l[i], f, " "); if (f[1] != "") skip["#" f[1]] = 1 } } !($2 in skip)' || true
 while ((merged < cap)); do
   next="" head=""
   while read -r n h; do

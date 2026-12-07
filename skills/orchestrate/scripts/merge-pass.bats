@@ -259,3 +259,40 @@ STUB
   [[ "$output" == *"main-sync: timed out after 1s; main checkout not synced"* ]]
   [[ "$output" == *"pass merged=1 "* ]]
 }
+
+@test "refresh: a PR whose only red check is APPROVAL_CHECK is a refresh row, not blocked (#441)" {
+  printf 'APPROVAL_CHECK=visual-approvals\n' >"$STATE/approval-refresh.env"
+  printf '9\tBLOCK\taaa09\tMERGEABLE\t1\tfail:visual-approvals\n5\tBLOCK\taaa05\tMERGEABLE\t1\tfail:visual-approvals behind\n' >"$FX/rows"
+  echo 'shipped-blocked #9 verdict=BLOCK reason=fail:visual-approvals' >"$FX/shipped"
+  mp
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "refresh 9 aaa09 only red check: visual-approvals (approval-refresh.sh --repo o/r --pr 9)" ]
+  [ "${lines[1]}" = "refresh 5 aaa05 only red check: visual-approvals (approval-refresh.sh --repo o/r --pr 5)" ]
+  [ "${lines[2]}" = "pass merged=0 held=0 ready=0 cap=8 untested=-" ]
+}
+
+@test "refresh: another red check too keeps the PR blocked" {
+  printf 'APPROVAL_CHECK=visual-approvals\n' >"$STATE/approval-refresh.env"
+  printf '9\tBLOCK\taaa09\tMERGEABLE\t1\tfail:build,visual-approvals\n' >"$FX/rows"
+  echo 'shipped-blocked #9 verdict=BLOCK reason=fail:build,visual-approvals' >"$FX/shipped"
+  mp
+  [ "${lines[0]}" = "shipped-blocked #9 verdict=BLOCK reason=fail:build,visual-approvals" ]
+  [ "${lines[1]}" = "pass merged=0 held=0 ready=0 cap=8 untested=-" ]
+}
+
+@test "refresh: with no APPROVAL_CHECK configured the rows are unchanged" {
+  printf '9\tBLOCK\taaa09\tMERGEABLE\t1\tfail:visual-approvals\n' >"$FX/rows"
+  echo 'shipped-blocked #9 verdict=BLOCK reason=fail:visual-approvals' >"$FX/shipped"
+  mp
+  [ "${lines[0]}" = "shipped-blocked #9 verdict=BLOCK reason=fail:visual-approvals" ]
+  [ "${lines[1]}" = "pass merged=0 held=0 ready=0 cap=8 untested=-" ]
+}
+
+@test "refresh: a check name with spaces matches as a whole name" {
+  printf 'APPROVAL_CHECK=Screenshot tests\n' >"$STATE/approval-refresh.env"
+  printf '9\tBLOCK\taaa09\tMERGEABLE\t1\tfail:Screenshot tests\n5\tBLOCK\taaa05\tMERGEABLE\t1\tfail:Screenshot tests behind\n6\tBLOCK\taaa06\tMERGEABLE\t1\tfail:Screenshot tests,build\n4\tBLOCK\taaa04\tMERGEABLE\t1\tconflict fail:Screenshot tests\n3\tBLOCK\taaa03\tMERGEABLE\t1\tfail:Screenshot\n' >"$FX/rows"
+  mp
+  [ "${lines[0]}" = "refresh 9 aaa09 only red check: Screenshot tests (approval-refresh.sh --repo o/r --pr 9)" ]
+  [ "${lines[1]}" = "refresh 5 aaa05 only red check: Screenshot tests (approval-refresh.sh --repo o/r --pr 5)" ]
+  [ "${lines[2]}" = "pass merged=0 held=0 ready=0 cap=8 untested=-" ]
+}
