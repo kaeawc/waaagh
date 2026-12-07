@@ -110,7 +110,9 @@ blocked one, and `scripts/approval-refresh.sh` clears it.
   be clean and at the PR head (one that only trails it is fast-forwarded; one ahead of it or
   diverged is `failed`). A lane's worktree is used only while the lane is idle: a fresh PR claim,
   or any process working under the worktree, refuses the run. A run holds the worktree through a
-  lock in its git dir (`approval-refresh.lock`; a dead PID's lock is reclaimed), and fails if
+  kernel flock on a file in its git dir (`approval-refresh.flock`, freed when the run ends however
+  it ends; a second run reports `failed` at once, or after `ORCHESTRATE_APPROVAL_REFRESH_WAIT`
+  seconds when that is set), and fails if
   anything outside the approvals paths changes during the run. It merges the base in
   (a conflict aborts the merge and reports `failed`, never a half-merged tree); runs the approve
   command; prints one line: `refreshed | unchanged | stale-removed | failed`, with `truncated`

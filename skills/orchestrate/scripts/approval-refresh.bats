@@ -246,28 +246,10 @@ ar() { run "$SCRIPTS/approval-refresh.sh" --repo o/r --pr 7 --repo-dir "$T/clone
   [ -f "$WT/more.txt" ]
 }
 
-@test "a live lock PID refuses; a stale lock from a killed run is reclaimed; the lock never shows in git status" {
-  printf '[]\n' >"$T/out.json"
-  ar
-  [ "$status" -eq 0 ]
-  LK="$T/clone/.git/worktrees/approval-refresh-7/approval-refresh.lock"
-  sleep 30 &
-  live=$!
-  mkdir "$LK"; printf '%s\n' "$live" >"$LK/pid"
-  rewind
-  ar
-  [ "$status" -eq 1 ]
-  [ "${lines[0]}" = "failed #7: another approval-refresh run (pid $live) is working in $WT" ]
-  [ "$(cat "$LK/pid")" = "$live" ]
-  [ -z "$(git -C "$WT" status --porcelain)" ]
-  kill "$live"
-  wait "$live" 2>/dev/null || true
-  ar
-  [ "$status" -eq 0 ]
-  [ ! -e "$LK" ]
-}
+# The lock (#502) is a kernel flock on <git dir>/approval-refresh.flock.
+GD_REL=.git/worktrees/approval-refresh-7
 
-@test "two concurrent runs: exactly one runs the approve command" {
+@test "two concurrent runs, default (no wait): exactly one runs the approve command; the lock never shows in git status" {
   printf '[]\n' >"$T/out.json"
   slow="echo ran >>$T/ran; sleep 4; echo '[]'"
   "$SCRIPTS/approval-refresh.sh" --repo o/r --pr 7 --repo-dir "$T/clone" --cmd "$slow" >"$T/one.out" 2>&1 &
@@ -281,7 +263,135 @@ ar() { run "$SCRIPTS/approval-refresh.sh" --repo o/r --pr 7 --repo-dir "$T/clone
   [ "$(wc -l <"$T/ran" | tr -d ' ')" -eq 1 ]
   [ "$rc1" -eq 0 ]
   [ "$rc2" -eq 1 ]
-  grep -q "^failed #7: another approval-refresh run" "$T/two.out"
+  [ "$(cat "$T/two.out")" = "failed #7: another approval-refresh run is working in $WT" ]
+  [ -f "$T/clone/$GD_REL/approval-refresh.flock" ]
+  [ ! -e "$T/clone/$GD_REL/approval-refresh.lock" ]
+  [ -z "$(git -C "$WT" status --porcelain)" ]
+  run env ORCHESTRATE_APPROVAL_REFRESH_WAIT=x "$SCRIPTS/approval-refresh.sh" --repo o/r --pr 7 --repo-dir "$T/clone"
+  [ "$status" -eq 2 ]
+}
+
+@test "three concurrent runs, 15 rounds: the approve commands never overlap" {
+  printf '[]\n' >"$T/out.json"
+  ar   # creates the worktree, so the rounds below all reuse it
+  [ "$status" -eq 0 ]
+  rewind
+  # Each run fails after its approve command, so its rollback puts the worktree back at the PR head
+  # and every run of every round gets as far as the approve command.
+  stub="echo B >>$T/seq; sleep 0.2; echo E >>$T/seq; exit 3"
+  export ORCHESTRATE_APPROVAL_REFRESH_WAIT=10   # opt in: each run waits for the others
+  for round in $(seq 15); do
+    : >"$T/seq"
+    for n in 1 2 3; do "$SCRIPTS/approval-refresh.sh" --repo o/r --pr 7 --repo-dir "$T/clone" --cmd "$stub" >"$T/out$n" 2>&1 & done
+    wait
+    q=$(tr -d '\n' <"$T/seq")
+    [ "$q" = BEBEBE ] || { echo "round $round: seq $q"; cat "$T"/out[123]; false; }
+    for n in 1 2 3; do grep -q '^failed #7: approve command exit 3' "$T/out$n" || { cat "$T/out$n"; false; }; done
+    [ "$(git -C "$WT" rev-parse HEAD)" = "$(cat "$T/sha")" ]
+  done
+}
+
+@test "a SIGKILLed holder's lock is free at once, though its approve command still runs" {
+  printf '[]\n' >"$T/out.json"
+  ar
+  [ "$status" -eq 0 ]
+  rewind
+  "$SCRIPTS/approval-refresh.sh" --repo o/r --pr 7 --repo-dir "$T/clone" --cmd "echo \$\$ >$T/started; exec sleep 30" >"$T/one.out" 2>&1 3>&- &
+  p=$!
+  for _ in $(seq 100); do [ -s "$T/started" ] && break; sleep 0.05; done
+  [ -s "$T/started" ]
+  kill -9 "$p"; wait "$p" || true
+  cmdpid=$(cat "$T/started")
+  kill -0 "$cmdpid"   # the approve command outlived its run
+  rewind
+  ar
+  kill "$cmdpid" 2>/dev/null || true
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "unchanged #7: empty list" ]
+}
+
+@test "the approve command, and a child it leaves running, never hold the lock" {
+  printf '[]\n' >"$T/out.json"
+  # fd 9 holds the flock in approval-refresh.sh: the approve command must not have it open.
+  ar --cmd "if { : >&9; } 2>/dev/null; then echo open >$T/fd9; fi; sleep 30 >/dev/null 2>&1 3>&- & echo \$! >$T/orphan; echo '[]'"
+  [ "$status" -eq 0 ]
+  [ ! -e "$T/fd9" ]
+  orphan=$(cat "$T/orphan")
+  kill -0 "$orphan"   # still running
+  if command -v lsof >/dev/null; then
+    run lsof -t "$T/clone/$GD_REL/approval-refresh.flock"
+    [ -z "$output" ]
+  fi
+  rewind
+  ar
+  kill "$orphan" 2>/dev/null || true
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "unchanged #7: empty list" ]
+}
+
+@test "an older copy's lock directory is waited on while its holder lives" {
+  printf '[]\n' >"$T/out.json"
+  ar
+  [ "$status" -eq 0 ]
+  LK="$T/clone/$GD_REL/approval-refresh.lock"
+  sleep 30 &
+  live=$!
+  mkdir "$LK"; printf '%s\n' "$live" >"$LK/pid"
+  touch -t 200001010000 "$LK"   # age does not matter while the pid lives
+  rewind
+  ar   # the default: refused at once
+  [ "$status" -eq 1 ]
+  [ "${lines[0]}" = "failed #7: another approval-refresh run (pid $live) is working in $WT" ]
+  [ "$(cat "$LK/pid")" = "$live" ]
+  ORCHESTRATE_APPROVAL_REFRESH_WAIT=1 ar   # opted in: waited on, then refused
+  [ "$status" -eq 1 ]
+  [ "${lines[0]}" = "failed #7: another approval-refresh run (pid $live) is working in $WT" ]
+  [ -z "$(git -C "$WT" status --porcelain)" ]
+  kill "$live"; wait "$live" 2>/dev/null || true
+  # No pid file yet, and young: an older copy between its mkdir and its pid write.
+  rm -f "$LK/pid"; touch "$LK"
+  ORCHESTRATE_APPROVAL_REFRESH_WAIT=1 ar
+  [ "$status" -eq 1 ]
+  [ "${lines[0]}" = "failed #7: another approval-refresh run is working in $WT (its lock $LK has no pid yet)" ]
+  [ -d "$LK" ]
+  # A holder that finishes during the wait: the run goes on.
+  rmdir "$LK"
+  sleep 1 &
+  short=$!
+  mkdir "$LK"; printf '%s\n' "$short" >"$LK/pid"
+  ORCHESTRATE_APPROVAL_REFRESH_WAIT=10 ar
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"unchanged #7: empty list"* ]]
+  [ ! -e "$LK" ]
+}
+
+@test "an older copy's lock directory is removed when its holder is dead, its PID reused, or it is pid-less and old" {
+  printf '[]\n' >"$T/out.json"
+  ar
+  [ "$status" -eq 0 ]
+  LK="$T/clone/$GD_REL/approval-refresh.lock"
+  sleep 0.1 & dead=$!; wait "$dead"
+  mkdir "$LK"; printf '%s\n' "$dead" >"$LK/pid"
+  rewind
+  ar
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"approval-refresh.sh: removing $LK, an older copy's lock whose holder is gone"* ]]
+  [[ "$output" == *$'\n'"unchanged #7: empty list"$'\n'* ]]
+  [ ! -e "$LK" ]
+  # Alive, but a recorded start time that is not its own: the PID was reused.
+  mkdir "$LK"; printf '%s\n' "$$" >"$LK/pid"; printf 'Thu Jan  1 00:00:00 2015\n' >"$LK/start"
+  rewind
+  ar
+  [ "$status" -eq 0 ]
+  [ ! -e "$LK" ]
+  # No pid file and over 2 minutes old: its maker died before writing it.
+  mkdir "$LK"; touch -t 200001010000 "$LK"
+  rewind
+  ar
+  [ "$status" -eq 0 ]
+  [ ! -e "$LK" ]
+  run ls "$T/clone/$GD_REL"
+  [[ "$output" != *stale* ]]
 }
 
 @test "a change outside the approvals paths during the run fails with no next line" {
@@ -438,18 +548,6 @@ ar() { run "$SCRIPTS/approval-refresh.sh" --repo o/r --pr 7 --repo-dir "$T/clone
   ar --cmd 'echo "[{\"name\":\"a\",\"status\":\"approved\"}]"; mkdir -p shots; for i in 1 2 3 4 5 6 7; do echo p >shots/$i.png; done'
   [ "$status" -eq 0 ]
   [[ "${lines[0]}" == *"[shots: 7 changed: shots/1.png, shots/2.png, shots/3.png, shots/4.png, shots/5.png, ...]" ]]
-}
-
-@test "a reclaimed dead lock leaves no tombstone behind" {
-  printf '[]\n' >"$T/out.json"
-  ar
-  GD="$T/clone/.git/worktrees/approval-refresh-7"
-  mkdir "$GD/approval-refresh.lock"; printf '999999\n' >"$GD/approval-refresh.lock/pid"
-  rewind
-  ar
-  [ "$status" -eq 0 ]
-  run ls "$GD"
-  [[ "$output" != *stale* ]]
 }
 
 @test "a lane edit made mid-run survives a failure; the approvals paths are restored" {
