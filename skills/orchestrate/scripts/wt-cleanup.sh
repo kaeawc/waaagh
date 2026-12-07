@@ -32,7 +32,9 @@
 #   linked worktrees (count, and size via du when --max-gb is given) and exit 3 when over it.
 #   Lane build dirs (#213, _build_dirs.sh): a lane-private build output dir whose worktree no
 #   longer exists (removed here or by hand) is listed as a build row and, with --apply, removed,
-#   unless a process is working inside it. Shared per-commit builds (#215, shared-build.sh) that are
+#   unless a process is working inside it. So is the build dir of a lane that is finished while its
+#   worktree stays (#446): its PR is merged or closed (no open PR for its branch), or its lanes.tsv
+#   row (lane-claim.sh) is done, merged, closed or abandoned. Only the build dir goes, never the tree. Shared per-commit builds (#215, shared-build.sh) that are
 #   partial or past the keep / size cap are build rows too. Skipped when processes cannot be read.
 # Output (TSV): verdict  path  reason      verdict: remove | removed | keep | build | budget
 #   The reason of a remove / removed row ends in "pushed" or in "merged (<proof>): <evidence>";
@@ -249,11 +251,54 @@ done < <(git -C "$repo_dir" worktree list --porcelain | awk '
   /^locked/ { l = "yes" }
   END { if (p != "") print p "\t" b "\t" l }')
 
-# Lane build dirs of worktrees that are gone, with the working directories read again when removing.
+# bd_lane_finished WORKTREE (#446, used by build_dirs_sweep): sets BD_WHY to why the lane that works in
+# WORKTREE is finished and returns 0; returns 1 when it is not, or cannot be told. A lanes.tsv row
+# (any <state root>/*/lanes.tsv, lane-claim.sh) decides alone: done, merged, closed or abandoned is
+# finished, any other status (active) is not, whatever its PRs say. With no row, and only for a
+# worktree of this repository on a branch that is not protected or the default, the lane is
+# finished when its branch has PRs and none is open (one gh read; needs the repository, bd_repo).
+bd_repo=$repo bd_repo_tried=no BD_WHY=""
+export BD_WHY   # read by build_dirs_sweep
+bd_lane_finished() {
+  local wt=$1 row="" branch="" st="" f states g w
+  for f in "$(orch_state_root)"/*/lanes.tsv; do
+    [[ -f "$f" ]] || continue
+    row=$(awk -F'\t' -v w="$wt" '$1 == w { r = $2 "\t" $NF } END { print r }' "$f")
+    [[ -z "$row" ]] || { branch=${row%%$'\t'*} st=${row##*$'\t'}; break; }
+  done
+  if [[ -n "$row" ]]; then
+    case "$st" in done | merged | closed | abandoned) BD_WHY="lane finished (lanes.tsv: $st)"; return 0 ;; esac
+    return 1
+  fi
+  # No row: the PR rule, for a worktree of this repo only (the build root is shared by all repos).
+  w=$(cd "$wt" 2>/dev/null && pwd -P) || return 1
+  for g in "${wt_dirs[@]}"; do [[ "$g" == "$w" || "$(cd "$g" 2>/dev/null && pwd -P)" == "$w" ]] && break || g=""; done
+  [[ -n "$g" && "$w" != "$main" ]] || return 1
+  branch=$(git -C "$w" branch --show-current 2>/dev/null || true)
+  [[ -n "$branch" && "$branch" != "$default" ]] || return 1
+  for g in "${protect[@]}"; do
+    # shellcheck disable=SC2053  # glob match intended
+    [[ "$branch" != $g ]] || return 1
+  done
+  # The repository, looked up once (this runs in the current shell, so the lookup is cached).
+  if [[ -z "$bd_repo" && "$bd_repo_tried" == no ]]; then
+    bd_repo_tried=yes
+    bd_repo=$(cd "$repo_dir" && orch_repo 2>/dev/null || true)
+  fi
+  [[ -n "$bd_repo" ]] || return 1
+  states=$("$here/gh-read.sh" --json -- pr list --repo "$bd_repo" --head "$branch" --state all --limit 20 --json state 2>/dev/null |
+    jq -r '[.[].state] | join(",")' 2>/dev/null) || return 1
+  [[ -n "$states" && ",$states," != *,OPEN,* ]] || return 1
+  BD_WHY="lane finished (PR for $branch: $states)"
+}
+# bd_fresh_cwds DIR...: the working directories now inside DIR..., one per line; fails when unreadable.
+bd_fresh_cwds() { proc_cwds "$@" | cut -f2-; }
+
+# Lane build dirs of worktrees that are gone or whose lane is finished (#446), with the working directories read again when removing.
 if [[ "$can_check" == yes ]]; then
   if [[ "$apply" != yes ]]; then
     build_dirs_sweep no "$cwds"
-  elif fresh=$(proc_cwds "$(build_root)" | cut -f2-); then
+  elif fresh=$(proc_cwds "${wt_dirs[@]}" "$(build_root)" | cut -f2-); then
     build_dirs_sweep yes "$fresh"
   fi
 fi

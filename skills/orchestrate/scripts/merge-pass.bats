@@ -232,3 +232,30 @@ mp() { run "$SCRIPTS/merge-pass.sh" --repo o/r "$@"; }
   mp --cap x
   [ "$status" -eq 2 ]
 }
+
+@test "#446: --main-sync runs main-sync.sh after each merge; its failure never fails the pass" {
+  cat >"$ST/main-sync.sh" <<'STUB'
+#!/bin/sh
+echo "main-sync $*" >>"$FX/calls"; echo "main-sync: cannot fast-forward main"; exit 3
+STUB
+  chmod +x "$ST/main-sync.sh"
+  mp --cap 2 --main-sync /the/main/checkout
+  [ "$status" -eq 0 ]
+  [ "$(grep -c '^main-sync --repo-dir /the/main/checkout$' "$FX/calls")" -eq 2 ]   # once per merge
+  [[ "$output" == *"pass merged=2 "* ]]
+  : >"$FX/calls"
+  mp --cap 1 --dry-run
+  [ "$status" -eq 0 ]
+  [ "$(grep -c '^main-sync' "$FX/calls" || true)" -eq 0 ]   # off unless given; never on a dry run
+  ORCHESTRATE_MAIN_SYNC=/env/checkout mp --cap 1
+  grep -qx 'main-sync --repo-dir /env/checkout' "$FX/calls"
+}
+
+@test "#446: a main-sync that hangs is stopped after ORCHESTRATE_MAIN_SYNC_TIMEOUT and logged; the pass still merges" {
+  printf '#!/bin/sh\necho "main-sync $*" >>"$FX/calls"\nexec sleep 20\n' >"$ST/main-sync.sh"
+  chmod +x "$ST/main-sync.sh"
+  ORCHESTRATE_MAIN_SYNC_TIMEOUT=1 mp --cap 1 --main-sync /the/main/checkout
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"main-sync: timed out after 1s; main checkout not synced"* ]]
+  [[ "$output" == *"pass merged=1 "* ]]
+}

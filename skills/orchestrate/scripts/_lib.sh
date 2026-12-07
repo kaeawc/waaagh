@@ -25,11 +25,46 @@ case "${BASH_SOURCE[0]}" in */*) _orch_lib_dir=${BASH_SOURCE[0]%/*} ;; *) _orch_
 # code): every other NAME still runs from the real tree, so bashcov credits it, where a copy of
 # the tree is credited nothing. The helpers below, and the scripts whose siblings tests stub
 # (merge-queue.sh, pr-merge.sh, issue-candidates.sh, triage-tick.sh), call their siblings through it.
-orch_run() {
+orch_script_path() {
   local f="$_orch_lib_dir/$1"
   [[ -z "${ORCHESTRATE_SCRIPTS_DIR:-}" || ! -x "$ORCHESTRATE_SCRIPTS_DIR/$1" ]] || f="$ORCHESTRATE_SCRIPTS_DIR/$1"
+  echo "$f"
+}
+orch_run() {
+  local f
+  f=$(orch_script_path "$1")
   shift
   "$f" "$@"
+}
+
+# orch_timeout SECONDS CMD ARGS...: run the external command CMD, stopping it (SIGTERM) after
+# SECONDS together with everything it started; exit 124 then, else CMD's own status. A bash
+# watchdog, so no timeout(1) or perl is needed. The descendants are found from a `ps` snapshot of
+# the process tree under CMD's PID (a process group would need job control), so only processes
+# descended from the one started here are signalled. CMD must be a program, not a shell function.
+# Output goes where the caller sends it.
+orch_timeout() {
+  local secs=$1 pid wd rc=0
+  shift
+  "$@" &
+  pid=$!
+  { sleep "$secs"; _orch_kill_tree "$pid"; } >/dev/null 2>&1 &
+  wd=$!
+  wait "$pid" 2>/dev/null || rc=$?
+  kill "$wd" 2>/dev/null || true
+  wait "$wd" 2>/dev/null || true
+  if ((rc == 143)); then return 124; fi
+  return "$rc"
+}
+# _orch_kill_tree PID: SIGTERM PID and all its descendants (root last, so none is reparented first).
+_orch_kill_tree() {
+  local all
+  all=$(ps -A -o pid= -o ppid= 2>/dev/null | awk -v r="$1" '
+    { par[$1] = $2 }
+    END { seen[r] = 1; do { c = 0; for (i in par) if (!(i in seen) && (par[i] in seen)) { seen[i] = 1; c = 1 } } while (c)
+          for (i in seen) if (i != r) print i; print r }') || all=$1
+  # shellcheck disable=SC2086  # one PID per word
+  kill -TERM $all 2>/dev/null || true
 }
 
 # orch_repo [OWNER/REPO] -> OWNER/REPO (falls back to the checkout's repository). A checkout with

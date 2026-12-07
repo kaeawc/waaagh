@@ -21,7 +21,7 @@
 #   lane dir   lane_build_dir: <root>/<id>, root ORCHESTRATE_BUILD_ROOT (default <state dir>/build),
 #              id ORCHESTRATE_LANE_ID, else the worktree's basename and a checksum of its path. The
 #              dir holds .worktree (the worktree path); wt-cleanup.sh removes a lane dir once its
-#              worktree is gone. lane_build_dir is the one place the directory is derived: keep it
+#              worktree is gone or its lane is finished (#446). lane_build_dir is the one place the directory is derived: keep it
 #              that way.
 #   shared     shared_build_dir (#215): verification and device lanes on one tree fingerprint share
 #              one build of their artifacts, <root>/shared/<fingerprint>--<name> (shared-build.sh).
@@ -135,34 +135,63 @@ build_dirs_apply() {
 
 # build_dirs_sweep APPLY CWDS: one TSV row per lane build dir whose worktree is gone, and with APPLY
 # = yes remove it, unless a process is working inside it (CWDS: one resolved cwd per line).
-# Only direct children of the build root that hold a .worktree marker naming an absolute path that
-# no longer exists are touched.
+# Only direct children of the build root that hold a .worktree marker naming an absolute path are
+# touched. Also listed (#446), with the worktree left alone: a dir whose worktree still exists but
+# whose lane is finished, when the caller defines bd_lane_finished WORKTREE (wt-cleanup.sh does:
+# the lane's PR merged or closed, or its lanes.tsv row ended), which sets BD_WHY to the reason and returns 0 (called, not substituted, so it can cache);
+# and bd_fresh_cwds DIR WORKTREE, which reads the working directories again right before a removal.
 # _bd_busy CWDS DIR: some cwd in CWDS (resolved, one per line) is DIR or below it. DIR is compared
 # by its physical path too: the build root may be spelled through a symlink (macOS /var is
 # /private/var) while the cwds are not.
 _bd_busy() {
-  local p
+  local p q
   p=$(cd "$2" 2>/dev/null && pwd -P) || p=$2
-  printf '%s\n' "$1" | awk -v d="$2" -v p="$p" '$0 == d || index($0, d "/") == 1 || $0 == p || index($0, p "/") == 1 { f = 1 } END { exit !f }'
+  q=${3:-$2}
+  [[ "$q" == /* ]] || q=$2
+  printf '%s\n' "$1" | awk -v d="$2" -v p="$p" -v w="$q" '
+    $0 == d || index($0, d "/") == 1 || $0 == p || index($0, p "/") == 1 || $0 == w || index($0, w "/") == 1 { f = 1 }
+    END { exit !f }'
 }
 build_dirs_sweep() {
-  local apply=$1 cwds=$2 root d wt
+  local apply=$1 cwds=$2 root d wt why fresh
   root=$(build_root)
   [[ -n "$root" && -d "$root" ]] || return 0
   for d in "$root"/*; do
     [[ -d "$d" && -f "$d/.worktree" ]] || continue
     wt=$(sed -n 1p "$d/.worktree" 2>/dev/null || true)
-    [[ "$wt" == /* && ! -e "$wt" ]] || continue
-    if _bd_busy "$cwds" "$d"; then
-      printf 'build\t%s\tkeep: a process is working inside it (worktree %s is gone)\n' "$d" "$wt"
+    [[ "$wt" == /* ]] || continue
+    if [[ ! -e "$wt" ]]; then
+      why="worktree $wt is gone"
+    elif declare -F bd_lane_finished >/dev/null && bd_lane_finished "$wt"; then
+      why=$BD_WHY
+      why="$why; worktree $wt is kept" # #446: a finished lane's build dir goes, its worktree stays
+    else
+      continue
+    fi
+    # Busy: a process inside the build dir or, for a lane whose worktree stays, inside the worktree
+    # (its gates write to the build dir from there).
+    if _bd_busy "$cwds" "$d" "$wt"; then
+      printf 'build\t%s\tkeep: a process is working inside it (%s)\n' "$d" "$why"
     elif [[ "$apply" == yes ]]; then
+      # Read the processes again right before removing: the finished-lane check above can take a
+      # network round trip per dir (#446).
+      if declare -F bd_fresh_cwds >/dev/null; then
+        if ! fresh=$(bd_fresh_cwds "$d" "$wt"); then
+          printf 'build\t%s\tkeep: cannot check processes: spectra owner --under failed (%s)\n' "$d" "$why"
+          continue
+        fi
+        if _bd_busy "$fresh" "$d" "$wt"; then
+          printf 'build\t%s\tkeep: a process is working inside it (%s)\n' "$d" "$why"
+          continue
+        fi
+      fi
       if rm -rf "$d" 2>/dev/null; then
-        printf 'build\t%s\tremoved: worktree %s is gone\n' "$d" "$wt"
+        printf 'build\t%s\tremoved: %s\n' "$d" "$why"
       else
-        printf 'build\t%s\tkeep: could not remove it (worktree %s is gone)\n' "$d" "$wt"
+        printf 'build\t%s\tkeep: could not remove it (%s)\n' "$d" "$why"
       fi
     else
-      printf 'build\t%s\tremovable: worktree %s is gone (dry run: --apply removes it)\n' "$d" "$wt"
+      printf 'build\t%s\tremovable: %s (dry run: --apply removes it)\n' "$d" "$why"
     fi
   done
   shared_builds_sweep "$apply" "$cwds"
