@@ -55,7 +55,7 @@ review of the new head. Never record a verdict yourself: report the PR as held b
    --repo {{REPO}} {{AUTHORS}} {{IGNORE_CHECKS}} {{EXCLUDE_LABELS}} [--cap N] [--max-untested N
    --workflow NAME]` each pass, then sleep. It runs `hold.sh check --release`, pr-ready (the
    priority file's PRs in PR_READY_EXTRA), `shipped-blocked.sh`, `device-recheck.sh check` and
-   pr-merge.sh as above, and reports `merged`, `hold`, `released` and `note` lines. Still yours:
+   pr-merge.sh as above, and reports `merged`, `hold`, `released`, `note` and `refresh` lines. A `refresh <n> <head> only red check: <name>` row is a PR blocked only by an approval-file gate: run `{{SCRIPTS}}/approval-refresh.sh --repo {{REPO}} --pr <n>` (the approve command comes from `<state dir>/approval-refresh.env`), and report its result line and its `next:` command like a `shipped-blocked` line; it commits and pushes nothing, and `failed` is reported with its reason (`regression-gates.md` section 4). Still yours:
    the review request for an exit 13 hold (below), the `fast`-mode steps 4 and later, and
    reporting each `shipped-blocked` line. `--main-sync <main checkout>` (or ORCHESTRATE_MAIN_SYNC)
    also fast-forwards the owner's checkout after each merge (`main-sync.sh`, best effort).
@@ -100,6 +100,6 @@ review of the new head. Never record a verdict yourself: report the PR as held b
 ## Report (under 250 words)
 Merged (number, merge SHA, admin + evidence if used); holds released this pass and holds kept
 (`#N until:<event>`, age, reason); `ready-but-skipped: <n> (<reasons>)` when
-pr-ready reported any; every `shipped-blocked` line; per unmerged PR one line with the verdict and
+pr-ready reported any; every `shipped-blocked` line; every `refresh` row with the `approval-refresh.sh` result; per unmerged PR one line with the verdict and
 reason (`conflict` → needs the rebase bot; `fail:` → failing check and your classification;
 `threads=` → needs a fix pass or a follow-up issue); `{{BASE}}` health; anything denied.

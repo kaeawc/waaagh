@@ -85,3 +85,33 @@ Refuted: report the source's state, not the claim, and fix whatever relied on it
 the decision queue, the lane's next step). Unverified: say "unconfirmed" and check again next tick;
 never relay it as fact. `pr-merge.sh` exit 0 is itself a read of the PR state, so a merge you ran
 needs no second check; a merge a lane or bot reports does.
+
+## 4. Approval-file gates go stale on every merge
+
+An approval-file gate is a CI job that compares what the code produces (screenshots, snapshots,
+API dumps) with approvals a lane committed. The approvals are keyed to the base they were made on,
+so **every merge to the default branch can make every open PR's approvals stale**: each green PR
+then needs the repo's approve command run again on its head merged with the new base. Budget for
+it: in the merge pass, a PR whose only red check is the approval gate is a `refresh` row, not a
+blocked one, and `scripts/approval-refresh.sh` clears it.
+
+```bash
+"$SCRIPTS/approval-refresh.sh" --repo <o/r> --pr <n> [--cmd '<approve command>'] [--dry-run]
+```
+
+- Per-repo config, next to the other state: `<state dir>/approval-refresh.env` with
+  `APPROVE_CMD=...`, `APPROVALS_FILE=...` (relative to the worktree root) and `APPROVAL_CHECK=...`
+  (the gate's check name, which `merge-pass.sh` uses to sort `refresh` rows from `blocked` ones;
+  without it nothing changes).
+- It reuses the worktree already checked out on the PR's head branch (never a second one for the
+  same branch), else creates one at `wt-root.sh path approval-refresh-<n>`; merges the base in
+  (a conflict aborts the merge and reports `failed`, never a half-merged tree); runs the approve
+  command; prints one line: `refreshed | unchanged | stale-removed | failed`, with `truncated`
+  when it applies, and the commit and push commands for you (it commits and pushes nothing).
+- The approve command prints a JSON list of entries, each with a `status`: `unchanged` (the
+  approval already matched) or another value such as `approved` or `changed` (the command wrote a
+  new approval). Parser rules: **a truncated list** (cut mid-JSON, as long output often is) is not
+  an error: the complete entries are used and `truncated` is reported. **Every entry unchanged**
+  means the approvals file is stale: the file is removed (only that path) and the result is
+  `stale-removed`, instead of the PR staying red. A truncated list never removes the file, since
+  the entries that were cut off could be changed ones; rerun with a command that prints less.

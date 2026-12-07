@@ -136,3 +136,15 @@ author() { (source "$SCRIPTS/_lib.sh" && orch_author); }
     [ "$got" = "$want" ] || { echo "orch_iso $t: got $got, want $want"; return 1; }
   done
 }
+
+@test "orch_conf_get trims space after =, cuts an unquoted inline comment, keeps a quoted one, last duplicate wins" {
+  source "$SCRIPTS/_lib.sh"
+  f="$BATS_TEST_TMPDIR/c.env"
+  printf '# A=no\nA=old\nA=   a.json   # note\nB="x # y"  # tail\nC=\x27q r\x27\nD=a#b\r\nAB=other\n' >"$f"
+  [ "$(orch_conf_get "$f" A)" = "a.json" ]
+  [ "$(orch_conf_get "$f" B)" = "x # y" ]
+  [ "$(orch_conf_get "$f" C)" = "q r" ]
+  [ "$(orch_conf_get "$f" D)" = "a#b" ]
+  [ -z "$(orch_conf_get "$f" Z)" ]
+  [ -z "$(orch_conf_get "$BATS_TEST_TMPDIR/none" A)" ]
+}

@@ -153,6 +153,25 @@ orch_state_dir_into() {
   if [[ ! -d "$_orch_sdr/${2//\//__}" ]]; then mkdir -p "$_orch_sdr/${2//\//__}" || true; fi
 }
 
+# orch_conf_get FILE KEY: the value of the last `KEY=value` line in a per-repo config file (the
+# state dir's approval-refresh.env, #441), one `KEY=value` per line, # comments, one pair of
+# surrounding quotes dropped, whitespace after `=` trimmed, and an unquoted value's trailing ` # comment` cut. The file is data, never sourced. Prints nothing when FILE or KEY is
+# missing.
+orch_conf_get() {
+  [[ -f "$1" ]] || return 0
+  sed -e 's/\r$//' "$1" | awk -v k="$2" -v q="'" '
+    { sub(/^[ \t]+/, "") }
+    /^#/ { next }
+    index($0, k "=") == 1 { v = substr($0, length(k) + 2); f = 1 }
+    END {
+      if (!f) exit
+      sub(/^[ \t]+/, "", v); c = substr(v, 1, 1)
+      if ((c == "\"" || c == q) && (e = index(substr(v, 2), c)) > 0) v = substr(v, 2, e - 1)
+      else { sub(/[ \t]+#.*$/, "", v); sub(/[ \t]+$/, "", v) }
+      print v
+    }'
+}
+
 # GraphQL or REST (#108, #109, #123). Claude Code cloud sessions answer every GraphQL call
 # (`gh pr list`, `gh issue list`, `gh api graphql`) with an HTTP 403 that names GraphQL; scripts
 # with a REST path (gh-issues.sh, gh-rest-pr.sh) then read over REST. ORCHESTRATE_GH_API=auto
