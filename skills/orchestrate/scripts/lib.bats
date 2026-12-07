@@ -148,3 +148,22 @@ author() { (source "$SCRIPTS/_lib.sh" && orch_author); }
   [ -z "$(orch_conf_get "$f" Z)" ]
   [ -z "$(orch_conf_get "$BATS_TEST_TMPDIR/none" A)" ]
 }
+
+@test "orch_conf_get takes a quoted value with text after the closing quote whole" {
+  source "$SCRIPTS/_lib.sh"
+  f="$BATS_TEST_TMPDIR/c.env"
+  printf "APPROVE_CMD='./gradlew' recordPaparazzi\nB=\"x\" y  # tail\nC='z'  # only a comment\n" >"$f"
+  [ "$(orch_conf_get "$f" APPROVE_CMD)" = "'./gradlew' recordPaparazzi" ]
+  [ "$(orch_conf_get "$f" B)" = '"x" y' ]
+  [ "$(orch_conf_get "$f" C)" = "z" ]
+}
+
+@test "orch_conf_get cuts a comment only outside quotes" {
+  source "$SCRIPTS/_lib.sh"
+  f="$BATS_TEST_TMPDIR/c.env"
+  printf 'A=run --msg "a # b" # note\nB=x --y \x27p # q\x27 z\nC="a # b"\nD=plain # c\n' >"$f"
+  [ "$(orch_conf_get "$f" A)" = 'run --msg "a # b"' ]
+  [ "$(orch_conf_get "$f" B)" = "x --y 'p # q' z" ]
+  [ "$(orch_conf_get "$f" C)" = "a # b" ]
+  [ "$(orch_conf_get "$f" D)" = "plain" ]
+}

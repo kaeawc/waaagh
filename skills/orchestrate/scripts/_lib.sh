@@ -155,7 +155,7 @@ orch_state_dir_into() {
 
 # orch_conf_get FILE KEY: the value of the last `KEY=value` line in a per-repo config file (the
 # state dir's approval-refresh.env, #441), one `KEY=value` per line, # comments, one pair of
-# surrounding quotes dropped, whitespace after `=` trimmed, and an unquoted value's trailing ` # comment` cut. The file is data, never sourced. Prints nothing when FILE or KEY is
+# surrounding quotes dropped, whitespace after `=` trimmed, a ` # comment` outside quotes cut, and a quoted value with text after its closing quote taken whole. The file is data, never sourced. Prints nothing when FILE or KEY is
 # missing.
 orch_conf_get() {
   [[ -f "$1" ]] || return 0
@@ -165,9 +165,20 @@ orch_conf_get() {
     index($0, k "=") == 1 { v = substr($0, length(k) + 2); f = 1 }
     END {
       if (!f) exit
-      sub(/^[ \t]+/, "", v); c = substr(v, 1, 1)
-      if ((c == "\"" || c == q) && (e = index(substr(v, 2), c)) > 0) v = substr(v, 2, e - 1)
-      else { sub(/[ \t]+#.*$/, "", v); sub(/[ \t]+$/, "", v) }
+      sub(/^[ \t]+/, "", v)
+      # A trailing ` # comment` ends the value only outside quotes.
+      inq = ""
+      for (i = 1; i <= length(v); i++) {
+        ch = substr(v, i, 1)
+        if (inq != "") { if (ch == inq) inq = "" }
+        else if (ch == "\"" || ch == q) inq = ch
+        else if (ch == "#" && i > 1 && substr(v, i - 1, 1) ~ /[ \t]/) { v = substr(v, 1, i - 1); break }
+      }
+      sub(/[ \t]+$/, "", v)
+      # A value that is one quoted string loses its quotes; text after the closing quote keeps them
+      # (a command like ./gradlew in quotes, then a task, is taken as written).
+      c = substr(v, 1, 1)
+      if ((c == "\"" || c == q) && index(substr(v, 2), c) == length(v) - 1) v = substr(v, 2, length(v) - 2)
       print v
     }'
 }

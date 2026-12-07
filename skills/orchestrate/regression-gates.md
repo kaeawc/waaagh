@@ -100,14 +100,22 @@ blocked one, and `scripts/approval-refresh.sh` clears it.
 ```
 
 - Per-repo config, next to the other state: `<state dir>/approval-refresh.env` with
-  `APPROVE_CMD=...`, `APPROVALS_FILE=...` (relative to the worktree root) and `APPROVAL_CHECK=...`
+  `APPROVE_CMD=...`, `APPROVALS_FILE=...` and/or `APPROVALS_DIR=...` (relative to the worktree
+  root; at least one is required: they are the only paths a run may change or stage) and
+  `APPROVAL_CHECK=...`
   (the gate's check name, which `merge-pass.sh` uses to sort `refresh` rows from `blocked` ones;
   without it nothing changes).
 - It reuses the worktree already checked out on the PR's head branch (never a second one for the
-  same branch), else creates one at `wt-root.sh path approval-refresh-<n>`; merges the base in
+  same branch), else creates one at `wt-root.sh path approval-refresh-<n>`. A reused worktree must
+  be clean and at the PR head (one that only trails it is fast-forwarded; one ahead of it or
+  diverged is `failed`). A lane's worktree is used only while the lane is idle: a fresh PR claim,
+  or any process working under the worktree, refuses the run. A run holds the worktree through a
+  lock in its git dir (`approval-refresh.lock`; a dead PID's lock is reclaimed), and fails if
+  anything outside the approvals paths changes during the run. It merges the base in
   (a conflict aborts the merge and reports `failed`, never a half-merged tree); runs the approve
   command; prints one line: `refreshed | unchanged | stale-removed | failed`, with `truncated`
-  when it applies, and the commit and push commands for you (it commits and pushes nothing).
+  when it applies, and the commit and push commands for you, staging only the approvals paths
+  (it commits and pushes nothing).
 - The approve command prints a JSON list of entries, each with a `status`: `unchanged` (the
   approval already matched) or another value such as `approved` or `changed` (the command wrote a
   new approval). Parser rules: **a truncated list** (cut mid-JSON, as long output often is) is not
@@ -115,3 +123,6 @@ blocked one, and `scripts/approval-refresh.sh` clears it.
   means the approvals file is stale: the file is removed (only that path) and the result is
   `stale-removed`, instead of the PR staying red. A truncated list never removes the file, since
   the entries that were cut off could be changed ones; rerun with a command that prints less.
+- The printed commit is path-limited (`git commit -m ... -- <approvals paths>`), so anything else already staged in that worktree stays out of it.
+- A run that fails after the base merge (approve command, unexpected shape, a change outside the approvals paths, a kill) restores the approvals paths and moves HEAD back to the PR head with `reset --keep`, never `--hard`: edits anyone else made during the run are left alone, and a HEAD that moved during the run (someone committed) is not reset. A successful run keeps the merge commit and the approvals for you to push.
+- `APPROVALS_FILE` and `APPROVALS_DIR` are literal paths: values with `*`, `?`, `[` or `\`, or starting with `:`, are refused. `APPROVALS_DIR` may not be `.`, absolute, contain `..` or resolve to the worktree root, and the result line lists the files changed inside it (count and up to five names) so you see what you will commit. A worktree with uncommitted changes is refused with the paths named.

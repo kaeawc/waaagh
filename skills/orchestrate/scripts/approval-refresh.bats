@@ -37,12 +37,12 @@ esac
 STUB
   chmod +x "$T/bin/gh"
   git -C "$T/clone" rev-parse origin/feat >"$T/sha"
-  export SHAFILE="$T/sha" LCALLS="$T/lane-calls"
-  # lane-claim.sh is a stub: it records its calls (the real one reads the open PRs from GitHub).
+  export SHAFILE="$T/sha"
+  # Stub scripts (pr-claim.sh in one test) and a spectra that sees no process in any worktree.
   mkdir "$T/stubs"
-  printf '#!/bin/sh\necho "lane-claim $*" >>"$LCALLS"\n' >"$T/stubs/lane-claim.sh"
-  chmod +x "$T/stubs/lane-claim.sh"
   export ORCHESTRATE_SCRIPTS_DIR="$T/stubs"
+  stub_spectra
+  : >"$T/spectra-cwds"
   printf 'APPROVE_CMD=%s\nAPPROVALS_FILE=approvals/list.json\n' "'cat $T/out.json'" >"$STATE/approval-refresh.env"
   WT="$T/wts/clone/approval-refresh-7"
 }
@@ -52,10 +52,10 @@ ar() { run "$SCRIPTS/approval-refresh.sh" --repo o/r --pr 7 --repo-dir "$T/clone
 
 @test "a truncated list: the complete entries are used and truncated is reported" {
   printf '[{"name":"a","status":"approved"},{"name":"b","status":"unchanged"},{"name":"c","stat' >"$T/out.json"
-  ar
+  ar --cmd "cat $T/out.json; echo x >>approvals/list.json"
   [ "$status" -eq 0 ]
   [ "${lines[0]}" = "refreshed truncated #7: 1 of 2 entries rewritten" ]
-  [[ "${lines[1]}" == "next: git -C $WT add -A && "* ]]
+  [[ "${lines[1]}" == "next: git --literal-pathspecs -C $WT add -- approvals/list.json && git --literal-pathspecs -C $WT commit -m "* ]]
   [ -f "$WT/approvals/list.json" ]
 }
 
@@ -79,7 +79,7 @@ ar() { run "$SCRIPTS/approval-refresh.sh" --repo o/r --pr 7 --repo-dir "$T/clone
   ar
   [ "$status" -eq 0 ]
   [ "${lines[0]}" = "stale-removed #7: all 2 entries unchanged: removed approvals/list.json" ]
-  [[ "${lines[1]}" == "next: git -C $WT add -A && git -C $WT commit -m 'Remove stale approvals"* ]]
+  [[ "${lines[1]}" == "next: git --literal-pathspecs -C $WT add -- approvals/list.json && git --literal-pathspecs -C $WT commit -m 'Remove stale approvals"* ]]
   [ ! -e "$WT/approvals/list.json" ]
   [ -f "$WT/b.txt" ]
 }
@@ -105,8 +105,7 @@ ar() { run "$SCRIPTS/approval-refresh.sh" --repo o/r --pr 7 --repo-dir "$T/clone
   [ "$status" -eq 0 ]
   [ "$(git -C "$WT" rev-parse --abbrev-ref HEAD)" = feat ]
   [ -f "$WT/a.txt" ]
-  grep -q "^lane-claim add --repo o/r --worktree $WT --branch feat --files .approval-refresh/pr-7 --agent approval-refresh$" "$LCALLS"
-  grep -q "^lane-claim set --repo o/r --worktree $WT --status done$" "$LCALLS"
+  [ ! -e "$T/clone/.git/worktrees/approval-refresh-7/approval-refresh.lock" ]
 }
 
 @test "an existing worktree for the branch is reused, not recreated" {
@@ -115,7 +114,7 @@ ar() { run "$SCRIPTS/approval-refresh.sh" --repo o/r --pr 7 --repo-dir "$T/clone
   printf '[{"name":"a","status":"approved"}]\n' >"$T/out.json"
   ar
   [ "$status" -eq 0 ]
-  [[ "${lines[1]}" == "next: git -C $T/mine/feat-tree add -A"* ]]
+  [ "${lines[1]}" = "next: git -C $T/mine/feat-tree push origin HEAD:feat" ]
   [ ! -e "$WT" ]
   [ -f "$T/mine/feat-tree/b.txt" ]
   [ "$(git -C "$T/clone" worktree list --porcelain | grep -c 'branch refs/heads/feat$')" -eq 1 ]
@@ -141,7 +140,7 @@ ar() { run "$SCRIPTS/approval-refresh.sh" --repo o/r --pr 7 --repo-dir "$T/clone
 @test "a failing approve command fails with its exit code" {
   ar --cmd 'echo boom >&2; exit 3'
   [ "$status" -eq 1 ]
-  [[ "${lines[0]}" == "failed #7: approve command exit 3: boom" ]]
+  [[ "${lines[0]}" == "failed #7: approve command exit 3: boom"* ]]
 }
 
 @test "no approve command, a fork head, and a missing --pr are refused" {
@@ -173,7 +172,6 @@ ar() { run "$SCRIPTS/approval-refresh.sh" --repo o/r --pr 7 --repo-dir "$T/clone
   [ "$status" -eq 1 ]
   [[ "${lines[0]}" == "failed #7: local branch has commits not on the PR"* ]]
   [ ! -e "$WT" ]
-  [ ! -e "$T/lane-calls" ]
 }
 
 @test "a reused worktree ahead of the PR head fails" {
@@ -200,25 +198,114 @@ ar() { run "$SCRIPTS/approval-refresh.sh" --repo o/r --pr 7 --repo-dir "$T/clone
   [ -f "$WT/approvals/list.json" ]
 }
 
-@test "a branch with an active lanes.tsv row is refused; a done row is not" {
-  printf '%s\tfeat\t5\ta.txt\tlane-x\tactive\n' "$T/elsewhere" >"$STATE/lanes.tsv"
-  printf '[]\n' >"$T/out.json"
-  ar
-  [ "$status" -eq 1 ]
-  [[ "${lines[0]}" == "failed #7: branch feat belongs to an active lane (agent lane-x"* ]]
-  [ ! -e "$WT" ]
-  printf '%s\tfeat\t5\ta.txt\tlane-x\tdone\n' "$T/elsewhere" >"$STATE/lanes.tsv"
+@test "an active lane row does not block an idle lane (clean worktree, nothing running in it)" {
+  git -C "$T/clone" worktree add -q "$T/mine" feat
+  printf '%s\tfeat\t5\ta.txt\tlane-x\tactive\n' "$T/mine" >"$STATE/lanes.tsv"
+  printf '[{"name":"a","status":"changed"}]\n' >"$T/out.json"
   ar
   [ "$status" -eq 0 ]
+  [[ "${lines[0]}" == "refreshed #7: "* ]]
+  [ -f "$T/mine/b.txt" ]
 }
 
-@test "a worktree listed as an active lane is not reused" {
+@test "an active lane with a process working under its worktree is busy and refused" {
   git -C "$T/clone" worktree add -q "$T/mine" feat
-  printf '%s\tother-name\t5\ta.txt\tlane-y\tactive\n' "$T/mine" >"$STATE/lanes.tsv"
+  printf '%s\tfeat\t5\ta.txt\tlane-x\tactive\n' "$T/mine" >"$STATE/lanes.tsv"
+  printf '9\t%s/sub\n' "$T/mine" >"$T/spectra-cwds"
+  mkdir "$T/mine/sub"
   printf '[]\n' >"$T/out.json"
   ar
   [ "$status" -eq 1 ]
-  [[ "${lines[0]}" == *"belongs to an active lane (agent lane-y"* ]]
+  [ "${lines[0]}" = "failed #7: lane $T/mine is busy: a process is working under it" ]
+  [ ! -f "$T/mine/b.txt" ]
+}
+
+@test "an idle lane with uncommitted changes is refused" {
+  git -C "$T/clone" worktree add -q "$T/mine" feat
+  printf '%s\tfeat\t5\ta.txt\tlane-x\tactive\n' "$T/mine" >"$STATE/lanes.tsv"
+  printf 'dirty\n' >"$T/mine/a.txt"
+  printf '[]\n' >"$T/out.json"
+  ar
+  [ "$status" -eq 1 ]
+  [[ "${lines[0]}" == *"has uncommitted changes: M a.txt" ]]
+}
+
+@test "a worktree that only trails the PR head is fast-forwarded on the next run" {
+  printf '[{"name":"a","status":"changed"}]\n' >"$T/out.json"
+  ar
+  [ "$status" -eq 0 ]
+  git -C "$WT" reset -q --hard "$(cat "$T/sha")"
+  git -C "$T/clone" checkout -q --detach origin/feat
+  printf 'more\n' >"$T/clone/more.txt"
+  git -C "$T/clone" add more.txt; git -C "$T/clone" commit -q -m "pr moves"
+  git -C "$T/clone" push -q origin HEAD:feat
+  git -C "$T/clone" rev-parse HEAD >"$T/sha"
+  git -C "$T/clone" checkout -q main
+  ar
+  [ "$status" -eq 0 ]
+  [ -f "$WT/more.txt" ]
+}
+
+@test "a live lock PID refuses; a stale lock from a killed run is reclaimed; the lock never shows in git status" {
+  printf '[]\n' >"$T/out.json"
+  ar
+  [ "$status" -eq 0 ]
+  LK="$T/clone/.git/worktrees/approval-refresh-7/approval-refresh.lock"
+  sleep 30 &
+  live=$!
+  mkdir "$LK"; printf '%s\n' "$live" >"$LK/pid"
+  rewind
+  ar
+  [ "$status" -eq 1 ]
+  [ "${lines[0]}" = "failed #7: another approval-refresh run (pid $live) is working in $WT" ]
+  [ "$(cat "$LK/pid")" = "$live" ]
+  [ -z "$(git -C "$WT" status --porcelain)" ]
+  kill "$live"
+  wait "$live" 2>/dev/null || true
+  ar
+  [ "$status" -eq 0 ]
+  [ ! -e "$LK" ]
+}
+
+@test "two concurrent runs: exactly one runs the approve command" {
+  printf '[]\n' >"$T/out.json"
+  slow="echo ran >>$T/ran; sleep 4; echo '[]'"
+  "$SCRIPTS/approval-refresh.sh" --repo o/r --pr 7 --repo-dir "$T/clone" --cmd "$slow" >"$T/one.out" 2>&1 &
+  p1=$!
+  sleep 2
+  "$SCRIPTS/approval-refresh.sh" --repo o/r --pr 7 --repo-dir "$T/clone" --cmd "$slow" >"$T/two.out" 2>&1 &
+  p2=$!
+  rc1=0; rc2=0
+  wait "$p1" || rc1=$?
+  wait "$p2" || rc2=$?
+  [ "$(wc -l <"$T/ran" | tr -d ' ')" -eq 1 ]
+  [ "$rc1" -eq 0 ]
+  [ "$rc2" -eq 1 ]
+  grep -q "^failed #7: another approval-refresh run" "$T/two.out"
+}
+
+@test "a change outside the approvals paths during the run fails with no next line" {
+  printf '[{"name":"a","status":"approved"}]\n' >"$T/out.json"
+  ar --cmd "cat $T/out.json; echo x >>approvals/list.json; echo junk >stray.txt"
+  [ "$status" -eq 1 ]
+  [[ "${lines[0]}" == "failed #7: worktree changed during the run: "*"?? stray.txt"* ]]
+  [ "${#lines[@]}" -eq 1 ]
+}
+
+@test "next stages only the approvals file and APPROVALS_DIR, never add -A" {
+  printf 'APPROVALS_FILE=approvals/list.json\nAPPROVALS_DIR=shots\n' >"$STATE/approval-refresh.env"
+  printf '[{"name":"a","status":"approved"}]\n' >"$T/out.json"
+  ar --cmd "cat $T/out.json; mkdir -p shots; echo png >shots/a.png; echo x >>approvals/list.json"
+  [ "$status" -eq 0 ]
+  [[ "${lines[1]}" == "next: git --literal-pathspecs -C $WT add -- approvals/list.json shots && "* ]]
+  [[ "${lines[1]}" != *"add -A"* ]]
+}
+
+@test "no APPROVALS_FILE or APPROVALS_DIR configured is refused" {
+  rm "$STATE/approval-refresh.env"
+  ar --cmd true
+  [ "$status" -eq 1 ]
+  [[ "${lines[0]}" == "failed #7: set APPROVALS_FILE"* ]]
 }
 
 @test "a fresh PR claim by another orchestrator refuses the refresh" {
@@ -277,4 +364,135 @@ ar() { run "$SCRIPTS/approval-refresh.sh" --repo o/r --pr 7 --repo-dir "$T/clone
   ar
   [ "$status" -eq 0 ]
   [[ "${lines[0]}" == "stale-removed #7: "* ]]
+}
+
+@test "the printed commit is path-limited: a file staged beforehand stays out of it" {
+  printf '[{"name":"a","status":"approved"}]\n' >"$T/out.json"
+  ar --cmd "cat $T/out.json; echo x >>approvals/list.json"
+  [ "$status" -eq 0 ]
+  next=${lines[1]#next: }
+  [[ "$next" == *"commit -m "*" -- approvals/list.json && "* ]]
+  printf 'staged\n' >"$WT/staged.txt"
+  git -C "$WT" add staged.txt
+  run bash -c "$next"
+  [ "$status" -eq 0 ]
+  [ "$(git -C "$WT" show --name-only --format= HEAD)" = "approvals/list.json" ]
+  [ "$(git -C "$WT" diff --cached --name-only)" = "staged.txt" ]
+}
+
+@test "a failing approve command puts the worktree back at the PR head, and a rerun works" {
+  printf '[]\n' >"$T/out.json"
+  ar --cmd 'echo x >>approvals/list.json; exit 3'
+  [ "$status" -eq 1 ]
+  [[ "${lines[0]}" == "failed #7: approve command exit 3"* ]]
+  [ "$(git -C "$WT" rev-parse HEAD)" = "$(cat "$T/sha")" ]
+  [ -z "$(git -C "$WT" status --porcelain)" ]
+  ar --cmd 'echo "[{\"name\":\"a\",\"status\":\"changed\"}]"; echo y >>approvals/list.json'
+  [ "$status" -eq 0 ]
+  [[ "${lines[0]}" == "refreshed #7: "* ]]
+}
+
+@test "unexpected shape, and a change outside the approvals paths, also reset the tree" {
+  ar --cmd 'echo "[\"x\"]"; echo y >>approvals/list.json'
+  [ "$status" -eq 1 ]
+  [ "$(git -C "$WT" rev-parse HEAD)" = "$(cat "$T/sha")" ]
+  [ -z "$(git -C "$WT" status --porcelain)" ]
+  ar --cmd 'echo "[]"; echo junk >stray.txt'
+  [ "$status" -eq 1 ]
+  [ "$(git -C "$WT" rev-parse HEAD)" = "$(cat "$T/sha")" ]
+}
+
+@test "success keeps the merge commit and the approvals (no reset)" {
+  ar --cmd 'echo "[{\"name\":\"a\",\"status\":\"changed\"}]"; echo y >>approvals/list.json'
+  [ "$status" -eq 0 ]
+  [ "$(git -C "$WT" rev-parse HEAD)" != "$(cat "$T/sha")" ]
+  [ -n "$(git -C "$WT" status --porcelain)" ]
+}
+
+@test "APPROVALS_DIR only, every entry unchanged: unchanged with the push-only next line" {
+  printf 'APPROVALS_DIR=approvals\n' >"$STATE/approval-refresh.env"
+  ar --cmd 'echo "[{\"name\":\"a\",\"status\":\"unchanged\"}]"'
+  [ "$status" -eq 0 ]
+  [[ "${lines[0]}" == "unchanged #7: all 1 entries unchanged (only APPROVALS_DIR is set"* ]]
+  [ "${lines[1]}" = "next: git -C $WT push origin HEAD:feat" ]
+}
+
+@test "APPROVALS_DIR of ., an absolute path, .. or a link to the worktree root is refused; changed names are listed" {
+  for d in . ./ /abs "a/../b" ".."; do
+    printf 'APPROVALS_DIR=%s\n' "$d" >"$STATE/approval-refresh.env"
+    ar --cmd true
+    [ "$status" -eq 1 ]
+    [[ "${lines[0]}" == "failed #7: APPROVALS_FILE and APPROVALS_DIR must be paths inside the worktree"* ]]
+  done
+  git -C "$T/clone" checkout -q --detach origin/feat
+  ln -s . "$T/clone/rootlink"
+  git -C "$T/clone" add rootlink; git -C "$T/clone" commit -q -m rootlink
+  git -C "$T/clone" push -q origin HEAD:feat
+  git -C "$T/clone" rev-parse HEAD >"$T/sha"
+  git -C "$T/clone" checkout -q main
+  printf 'APPROVALS_DIR=rootlink\n' >"$STATE/approval-refresh.env"
+  ar --cmd true
+  [ "$status" -eq 1 ]
+  [[ "${lines[0]}" == *"resolves to the worktree root or outside it"* ]]
+  printf 'APPROVALS_DIR=shots\n' >"$STATE/approval-refresh.env"
+  ar --cmd 'echo "[{\"name\":\"a\",\"status\":\"approved\"}]"; mkdir -p shots; for i in 1 2 3 4 5 6 7; do echo p >shots/$i.png; done'
+  [ "$status" -eq 0 ]
+  [[ "${lines[0]}" == *"[shots: 7 changed: shots/1.png, shots/2.png, shots/3.png, shots/4.png, shots/5.png, ...]" ]]
+}
+
+@test "a reclaimed dead lock leaves no tombstone behind" {
+  printf '[]\n' >"$T/out.json"
+  ar
+  GD="$T/clone/.git/worktrees/approval-refresh-7"
+  mkdir "$GD/approval-refresh.lock"; printf '999999\n' >"$GD/approval-refresh.lock/pid"
+  rewind
+  ar
+  [ "$status" -eq 0 ]
+  run ls "$GD"
+  [[ "$output" != *stale* ]]
+}
+
+@test "a lane edit made mid-run survives a failure; the approvals paths are restored" {
+  ar --cmd 'echo LANE-WORK >>a.txt; echo x >>approvals/list.json; echo "[]"'
+  [ "$status" -eq 1 ]
+  [[ "${lines[0]}" == "failed #7: worktree changed during the run: "*"nothing outside the approvals paths was touched"* ]]
+  grep -q LANE-WORK "$WT/a.txt"
+  [ "$(git -C "$WT" status --porcelain)" = " M a.txt" ]
+  [ "$(git -C "$WT" rev-parse HEAD)" = "$(cat "$T/sha")" ]
+}
+
+@test "a lane edit made mid-run survives an approve-command failure after the merge" {
+  ar --cmd 'echo LANE-WORK >>a.txt; exit 3'
+  [ "$status" -eq 1 ]
+  grep -q LANE-WORK "$WT/a.txt"
+  [ "$(git -C "$WT" rev-parse HEAD)" = "$(cat "$T/sha")" ]
+}
+
+@test "a commit made mid-run stays on the branch after a failure" {
+  ar --cmd 'git commit -q --allow-empty -m "orchestrator commit mid-run"; exit 3'
+  [ "$status" -eq 1 ]
+  [[ "${lines[0]}" == *"HEAD moved during the run"*"left alone"* ]]
+  [ "$(git -C "$WT" log -1 --format=%s)" = "orchestrator commit mid-run" ]
+}
+
+@test "glob and magic values for APPROVALS_FILE or APPROVALS_DIR are refused" {
+  for v in '*' ':/' ':(top)x' 'a?b' 'dir[1]'; do
+    printf 'APPROVALS_DIR=%s\n' "$v" >"$STATE/approval-refresh.env"
+    ar --cmd true
+    [ "$status" -eq 1 ]
+    [[ "${lines[0]}" == "failed #7: APPROVALS_FILE and APPROVALS_DIR are literal paths"* ]]
+    printf 'APPROVALS_FILE=%s\n' "$v" >"$STATE/approval-refresh.env"
+    ar --cmd true
+    [ "$status" -eq 1 ]
+    [[ "${lines[0]}" == "failed #7: APPROVALS_FILE and APPROVALS_DIR are literal paths"* ]]
+  done
+}
+
+@test "a refusal for uncommitted changes names the modified and untracked paths" {
+  git -C "$T/clone" worktree add -q "$T/mine" feat
+  printf 'dirty\n' >"$T/mine/a.txt"
+  printf 'new\n' >"$T/mine/new.txt"
+  ar --cmd true
+  [ "$status" -eq 1 ]
+  [[ "${lines[0]}" == *"has uncommitted changes: M a.txt;?? new.txt"* ]]
 }
