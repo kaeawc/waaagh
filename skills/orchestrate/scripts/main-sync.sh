@@ -8,7 +8,7 @@
 #   --wait      how long to wait for the lock another main-sync.sh holds (default 60)
 # Steps, under a lock (<git dir>/main-sync.lock, a directory holding the holder's `pid` and its
 # process `start` time; stale only when that PID is dead or now has another start time, i.e. was
-# reused, and then taken over by renaming it to a unique tombstone, which one waiter wins), so two
+# reused; reclaimed under a `<lock>.reclaim` mutex), so two
 # merges finishing together do not race:
 # skip when the checkout is on another branch or detached, or has tracked changes; `git fetch` of
 # the branch (never asks for a password or ssh passphrase: GIT_TERMINAL_PROMPT=0, ssh BatchMode,
@@ -66,9 +66,12 @@ lock="$gitdir/main-sync.lock"
 # The lock is a directory with the holder's `pid` and `start` (ps lstart) files. A lock is stale when
 # its PID is dead or alive with another start time (PID reused); one with no pid file yet is its
 # creator's first moments, stale only when over a minute old (the creator died between mkdir and
-# write). A stale lock is renamed to a unique tombstone (one waiter wins the rename), then every
-# waiter races on mkdir again; the loser keeps waiting.
-lstart_of() { ps -o lstart= -p "$1" 2>/dev/null | awk 'NF { $1 = $1; print; exit }' || true; }
+# write). Reclaiming: only the waiter that creates the mutex <lock>.reclaim may; under it the lock
+# is judged again and removed (pid and start files, then rmdir) only if still stale, then the mutex
+# goes (rmdir; one over 30 s old is abandoned and removed with rmdir alone). Every waiter, the
+# reclaimer included, then races on a plain mkdir of the lock, so a lock made after the check is
+# never touched.
+lstart_of() { LC_ALL=C TZ=UTC0 ps -o lstart= -p "$1" 2>/dev/null | awk 'NF { $1 = $1; print; exit }' || true; }
 lock_stale() {
   local h s cur
   [[ -d "$lock" ]] || return 1
@@ -89,15 +92,13 @@ for ((i = 0; i <= wait_s * 10; i++)); do
     got=yes; break
   fi
   if lock_stale; then
-    seen=$(cat "$lock/pid" 2>/dev/null || true)
-    tomb="$lock.dead.$$.$i"
-    if mv -- "$lock" "$tomb" 2>/dev/null; then
-      if [[ "$(cat "$tomb/pid" 2>/dev/null || true)" == "$seen" ]]; then
-        rm -f "$tomb/pid" "$tomb/start"; rmdir "$tomb" 2>/dev/null || true
-      elif mkdir "$lock" 2>/dev/null; then
-        # What we renamed was a live lock another waiter had just taken: put it back.
-        mv "$tomb"/* "$lock"/ 2>/dev/null || true; rmdir "$tomb" 2>/dev/null || true
-      fi
+    if mkdir "$lock.reclaim" 2>/dev/null; then
+      if lock_stale; then rm -f "$lock/pid" "$lock/start"; rmdir "$lock" 2>/dev/null || true; fi
+      rmdir "$lock.reclaim" 2>/dev/null || true
+    else
+      m=$(stat -c %Y "$lock.reclaim" 2>/dev/null || stat -f %m "$lock.reclaim" 2>/dev/null || true)
+      if [[ "$m" =~ ^[0-9]+$ ]] && (($(date +%s) - m > 30)); then rmdir "$lock.reclaim" 2>/dev/null || true; fi
+      sleep 0.05
     fi
     continue
   fi

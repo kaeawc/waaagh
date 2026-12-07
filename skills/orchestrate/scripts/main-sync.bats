@@ -24,7 +24,7 @@ land() {
 mklock() {
   mkdir "$M/.git/main-sync.lock"
   echo "$1" >"$M/.git/main-sync.lock/pid"
-  echo "${2:-$(ps -o lstart= -p "$1" | awk '{ $1 = $1; print }')}" >"$M/.git/main-sync.lock/start"
+  echo "${2:-$(LC_ALL=C TZ=UTC0 ps -o lstart= -p "$1" | awk '{ $1 = $1; print }')}" >"$M/.git/main-sync.lock/start"
 }
 ms() { run "$SCRIPTS/main-sync.sh" --repo-dir "$M" "$@"; }
 
@@ -151,22 +151,25 @@ ms() { run "$SCRIPTS/main-sync.sh" --repo-dir "$M" "$@"; }
   [ "$status" -eq 4 ]
 }
 
-@test "three waiters on a dead holder's lock: exactly one holds it at a time" {
-  land g one
-  sleep 0.1 & dead=$!; wait "$dead"
-  mklock "$dead" "Thu Jan  1 00:00:00 2015"
+@test "three waiters on a dead holder's lock: exactly one holds it at a time (10 rounds, each holder sleeps inside)" {
   mkdir -p "$BATS_TEST_TMPDIR/gbin"
   cat >"$BATS_TEST_TMPDIR/gbin/git" <<'SH'
 #!/bin/sh
-case " $* " in *" fetch "*) echo "S" >>"$BATS_TEST_TMPDIR/seq"; sleep 0.4; echo "E" >>"$BATS_TEST_TMPDIR/seq" ;; esac
+case " $* " in *" fetch "*) echo "S" >>"$BATS_TEST_TMPDIR/seq"; sleep 0.2; echo "E" >>"$BATS_TEST_TMPDIR/seq" ;; esac
 exec "$REAL_GIT" "$@"
 SH
   chmod +x "$BATS_TEST_TMPDIR/gbin/git"
   export REAL_GIT=$(command -v git) PATH="$BATS_TEST_TMPDIR/gbin:$PATH"
-  for n in 1 2 3; do "$SCRIPTS/main-sync.sh" --repo-dir "$M" --wait 30 >"$BATS_TEST_TMPDIR/out$n" 2>&1 & done
-  wait
-  [ "$(tr -d '\n' <"$BATS_TEST_TMPDIR/seq")" = SESESE ]
-  [ ! -e "$M/.git/main-sync.lock" ]
+  sleep 0.1 & dead=$!; wait "$dead"
+  for round in 1 2 3 4 5 6 7 8 9 10; do
+    : >"$BATS_TEST_TMPDIR/seq"
+    mklock "$dead" "Thu Jan  1 00:00:00 2015"
+    for n in 1 2 3; do "$SCRIPTS/main-sync.sh" --repo-dir "$M" --wait 60 >"$BATS_TEST_TMPDIR/out$n" 2>&1 & done
+    wait
+    [ "$(tr -d '\n' <"$BATS_TEST_TMPDIR/seq")" = SESESE ]
+    [ ! -e "$M/.git/main-sync.lock" ]
+    [ ! -e "$M/.git/main-sync.lock.reclaim" ]
+  done
 }
 
 @test "an ignored local file the new commits would overwrite is never lost: exit 3, nothing moved" {
