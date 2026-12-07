@@ -20,8 +20,9 @@ land() {
   mkdir -p "$(dirname "$U/$1")"; printf '%s\n' "$2" >"$U/$1"; git -C "$U" add -A; git -C "$U" commit -qm "land $1"
   git -C "$U" push -q origin HEAD:main
 }
-# mklock PID [START]: a lock held by PID, started at START (default: PID's own start time).
-mklock() {
+# mkold PID [START]: an older main-sync's lock directory held by PID, started at START (default:
+# PID's own start time, as that version recorded it).
+mkold() {
   mkdir "$M/.git/main-sync.lock"
   echo "$1" >"$M/.git/main-sync.lock/pid"
   local st=""
@@ -30,6 +31,15 @@ mklock() {
     else st=$(LC_ALL=C TZ=UTC0 ps -o lstart= -p "$1" | awk '{ $1 = $1; print }'); fi
   fi
   echo "${2:-$st}" >"$M/.git/main-sync.lock/start"
+}
+# holdlock SECONDS: hold main-sync's flock from a background perl for SECONDS; returns once it is
+# held, with the holder's PID in $holder.
+holdlock() {
+  perl -MFcntl=:flock -e 'open(my $f, ">>", $ARGV[0]) or die; flock($f, LOCK_EX) or die; open(my $r, ">", $ARGV[2]); close $r; sleep $ARGV[1]' \
+    "$M/.git/main-sync.flock" "$1" "$BATS_TEST_TMPDIR/held" 3>&- &
+  holder=$!
+  for _ in $(seq 100); do [ -e "$BATS_TEST_TMPDIR/held" ] && break; sleep 0.05; done
+  [ -e "$BATS_TEST_TMPDIR/held" ]
 }
 ms() { run "$SCRIPTS/main-sync.sh" --repo-dir "$M" "$@"; }
 
@@ -42,7 +52,7 @@ ms() { run "$SCRIPTS/main-sync.sh" --repo-dir "$M" "$@"; }
   [ -f "$M/g" ]
   ms   # again: nothing to do
   [ "$status" -eq 0 ]; [[ "$output" == *"already up to date"* ]]
-  [ ! -e "$M/.git/main-sync.lock" ]
+  [ -f "$M/.git/main-sync.flock" ]   # the lock file stays; the kernel lock went with the process
 }
 
 @test "tracked changes: skipped with a reason, HEAD unchanged, the edit kept" {
@@ -108,11 +118,9 @@ ms() { run "$SCRIPTS/main-sync.sh" --repo-dir "$M" "$@"; }
 
 @test "a second concurrent call waits on the lock and proceeds once it is free" {
   land g one
-  mklock "$$"   # held by this (live) test process
-  ( sleep 1; rm -rf "$M/.git/main-sync.lock" ) &
-  rel=$!
+  holdlock 1
   ms --wait 20
-  wait "$rel"
+  wait "$holder"
   [ "$status" -eq 0 ]
   [[ "$output" == "main-sync: fast-forwarded main "* ]]
 }
@@ -120,12 +128,12 @@ ms() { run "$SCRIPTS/main-sync.sh" --repo-dir "$M" "$@"; }
 @test "a lock that stays held times out with a reason (exit 4) and syncs nothing" {
   land g one
   before=$(git -C "$M" rev-parse HEAD)
-  mklock "$$"
+  holdlock 30
   ms --wait 1
+  kill "$holder"; wait "$holder" || true
   [ "$status" -eq 4 ]
   [[ "$output" == "main-sync: another main-sync holds the lock (waited 1s); not synced" ]]
   [ "$(git -C "$M" rev-parse HEAD)" = "$before" ]
-  [ "$(cat "$M/.git/main-sync.lock/pid")" = "$$" ]   # not ours: left alone
 }
 
 @test "usage: -h prints the header, a missing --repo-dir is exit 2" {
@@ -137,26 +145,7 @@ ms() { run "$SCRIPTS/main-sync.sh" --repo-dir "$M" "$@"; }
   [ "$status" -eq 2 ]
 }
 
-@test "a lock whose holder PID is dead, or was reused (other start time), is replaced; a live holder's never" {
-  land g one
-  sleep 0.1 & dead=$!; wait "$dead"
-  mklock "$dead" "Thu Jan  1 00:00:00 2015"
-  ms --wait 5
-  [ "$status" -eq 0 ]
-  [[ "$output" == "main-sync: fast-forwarded main "* ]]
-  [ ! -e "$M/.git/main-sync.lock" ]
-  land h two
-  mklock "$$" "Thu Jan  1 00:00:00 2015"   # alive, but not the process that took the lock
-  ms --wait 5
-  [ "$status" -eq 0 ]
-  land i three
-  mklock "$$"
-  touch -t 200001010000 "$M/.git/main-sync.lock"   # old, but the holder is the same live process
-  ms --wait 1
-  [ "$status" -eq 4 ]
-}
-
-@test "three waiters on a dead holder's lock: exactly one holds it at a time (10 rounds, each holder sleeps inside)" {
+@test "three waiters: exactly one holds the lock at a time (20 rounds, each holder sleeps inside)" {
   mkdir -p "$BATS_TEST_TMPDIR/gbin"
   cat >"$BATS_TEST_TMPDIR/gbin/git" <<'SH'
 #!/bin/sh
@@ -164,18 +153,92 @@ case " $* " in *" fetch "*) echo "S" >>"$BATS_TEST_TMPDIR/seq"; sleep 0.2; echo 
 exec "$REAL_GIT" "$@"
 SH
   chmod +x "$BATS_TEST_TMPDIR/gbin/git"
-  export REAL_GIT=$(command -v git) PATH="$BATS_TEST_TMPDIR/gbin:$PATH"
-  sleep 0.1 & dead=$!; wait "$dead"
-  for round in 1 2 3 4 5 6 7 8 9 10; do
+  # A short fetch timeout: orch_timeout's watchdog sleep outlives the script and holds bats' output
+  # open until it ends, so the default 60 s would be most of this test's time.
+  export REAL_GIT=$(command -v git) PATH="$BATS_TEST_TMPDIR/gbin:$PATH" ORCHESTRATE_FETCH_TIMEOUT=10
+  for round in $(seq 20); do
     : >"$BATS_TEST_TMPDIR/seq"
-    mklock "$dead" "Thu Jan  1 00:00:00 2015"
     for n in 1 2 3; do "$SCRIPTS/main-sync.sh" --repo-dir "$M" --wait 60 >"$BATS_TEST_TMPDIR/out$n" 2>&1 & done
     wait
     q=$(tr -d '\n' <"$BATS_TEST_TMPDIR/seq")
     [ "$q" = SESESE ] || { echo "round $round: seq $q"; tail -n 3 "$BATS_TEST_TMPDIR"/out*; false; }
-    [ ! -e "$M/.git/main-sync.lock" ]
-    [ ! -e "$M/.git/main-sync.lock.reclaim" ]
+    [ -f "$M/.git/main-sync.flock" ]
   done
+}
+
+@test "a SIGKILLed holder's lock is free at once" {
+  mkdir -p "$BATS_TEST_TMPDIR/gbin"
+  cat >"$BATS_TEST_TMPDIR/gbin/git" <<'SH'
+#!/bin/sh
+case " $* " in *" fetch "*) if mkdir "$BATS_TEST_TMPDIR/once" 2>/dev/null; then echo $$ >"$BATS_TEST_TMPDIR/fetching"; exec sleep 30; fi ;; esac
+exec "$REAL_GIT" "$@"
+SH
+  chmod +x "$BATS_TEST_TMPDIR/gbin/git"
+  export REAL_GIT=$(command -v git) PATH="$BATS_TEST_TMPDIR/gbin:$PATH" ORCHESTRATE_FETCH_TIMEOUT=10
+  "$SCRIPTS/main-sync.sh" --repo-dir "$M" >"$BATS_TEST_TMPDIR/out" 2>&1 3>&- &
+  p=$!
+  for _ in $(seq 100); do [ -s "$BATS_TEST_TMPDIR/fetching" ] && break; sleep 0.05; done
+  [ -s "$BATS_TEST_TMPDIR/fetching" ]
+  kill -9 "$p"; wait "$p" || true
+  ms --wait 0
+  kill "$(cat "$BATS_TEST_TMPDIR/fetching")" 2>/dev/null || true
+  [ "$status" -eq 0 ]
+  [[ "$output" == "main-sync: main already up to date with origin/main" ]]
+}
+
+@test "a child that outlives the holder (a backgrounded sleep) does not keep the lock" {
+  mkdir -p "$BATS_TEST_TMPDIR/gbin"
+  cat >"$BATS_TEST_TMPDIR/gbin/git" <<'SH'
+#!/bin/sh
+case " $* " in *" fetch "*) if mkdir "$BATS_TEST_TMPDIR/once" 2>/dev/null; then sleep 30 >/dev/null 2>&1 3>&- & echo $! >"$BATS_TEST_TMPDIR/orphan"; fi ;; esac
+exec "$REAL_GIT" "$@"
+SH
+  chmod +x "$BATS_TEST_TMPDIR/gbin/git"
+  export REAL_GIT=$(command -v git) PATH="$BATS_TEST_TMPDIR/gbin:$PATH" ORCHESTRATE_FETCH_TIMEOUT=10
+  ms
+  [ "$status" -eq 0 ]
+  orphan=$(cat "$BATS_TEST_TMPDIR/orphan")
+  kill -0 "$orphan"   # still running
+  ms --wait 0
+  kill "$orphan" 2>/dev/null || true
+  [ "$status" -eq 0 ]
+  [[ "$output" == "main-sync: main already up to date with origin/main" ]]
+}
+
+@test "an older main-sync's lock directory is waited on while its holder lives, whatever its age" {
+  land g one
+  mkold "$$"   # this live test process, with its own start time
+  touch -t 200001010000 "$M/.git/main-sync.lock"
+  ms --wait 1
+  [ "$status" -eq 4 ]
+  [[ "$output" == "main-sync: another main-sync holds the lock (waited 1s); not synced" ]]
+  [ "$(cat "$M/.git/main-sync.lock/pid")" = "$$" ]
+  rm -f "$M/.git/main-sync.lock/pid" "$M/.git/main-sync.lock/start"   # no pid file yet, and young
+  ms --wait 1
+  [ "$status" -eq 4 ]
+  [ -d "$M/.git/main-sync.lock" ]
+}
+
+@test "an older main-sync's lock directory is removed when its holder is dead or its PID reused" {
+  land g one
+  sleep 0.1 & dead=$!; wait "$dead"
+  mkold "$dead" 12345   # any start: the PID itself is gone
+  ms --wait 5
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"main-sync: removing $M/.git/main-sync.lock, an older main-sync's lock whose holder is gone"* ]]
+  [[ "${lines[${#lines[@]}-1]}" == "main-sync: fast-forwarded main "* ]]
+  [ ! -e "$M/.git/main-sync.lock" ]
+  [ -f "$M/.git/main-sync.flock" ]
+  land h two
+  mkold "$$" "Thu Jan  1 00:00:00 2015"   # alive, but not the process that took it
+  ms --wait 5
+  [ "$status" -eq 0 ]
+  [ ! -e "$M/.git/main-sync.lock" ]
+  land i three
+  mkdir "$M/.git/main-sync.lock"; touch -t 200001010000 "$M/.git/main-sync.lock"   # no pid, over 2 minutes
+  ms --wait 5
+  [ "$status" -eq 0 ]
+  [ ! -e "$M/.git/main-sync.lock" ]
 }
 
 @test "an ignored local file the new commits would overwrite is never lost: exit 3, nothing moved" {
