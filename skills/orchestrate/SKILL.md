@@ -203,6 +203,8 @@ engine's claims before dispatching, so that two engines never take the same issu
   final notification of the same task, which follows when that work ends. Only if the background
   work has ended and no final report came, resume that agent once to finish inline. Briefs say
   "run gates inline, never in the background", so interim stops should be rare.
+  A lane whose result is already recorded (pushed, PR open, `lanes.tsv` row done) is closed: a later
+  notification from it is logged and ignored (`subagent-hygiene.md`, "Notifications").
 - **Stop what is done or only noisy** (`subagent-hygiene.md`). Every brief says: check the premise
   first, stop all monitors before finishing, report in N lines. A lane whose issue closed elsewhere
   gets a stop message; one that holds nothing but noise (no answer, or its only notifications come

@@ -44,6 +44,8 @@ has() { grep -qF -- "$2" "$1" || { echo "missing in ${1#"$ROOT"/}: $2"; return 1
   has "$ROLES/implementation-lane.md" "Build every manifest that compiles a file you touched"
   has "$ROLES/implementation-lane.md" "swift build --package-path"
   has "$ROOT/skills/orchestrate/SKILL.md" "does not prove the aggregate build"
+  has "$ROLES/implementation-lane.md" "On resume, first check whether the commit or PR"
+  has "$ROOT/skills/orchestrate/subagent-hygiene.md" "A recorded lane is closed."
   has "$ROLES/_common.md" "re-read it with"
 }
 

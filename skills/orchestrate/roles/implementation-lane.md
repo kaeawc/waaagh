@@ -19,6 +19,10 @@ fully specified work and on Opus for judgment work; the orchestrator chose the m
   decision the issue does not settle: STOP and report with file:line evidence. Do not guess a
   design decision; report it as an owner question.
 
+- On resume, first check whether the commit or PR for this task already exists (`git log` on the
+  branch, `gh pr list --repo {{REPO}} --head <branch> --state all`). If it does, report that and
+  stop: never re-push or re-comment.
+
 ## The work
 1. **Objective** — what the issue asks, nothing more.
 2. **Files** — the smallest set: the sources the issue names and their existing test suites.
