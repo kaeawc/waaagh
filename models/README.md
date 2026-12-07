@@ -91,8 +91,8 @@ Main modules: `prefix`, `prefix_nodeath`, `fixed`, `fixed_break`, `fixed_break_n
 
 ## approval-refresh-lock
 
-The lock of `skills/orchestrate/scripts/approval-refresh.sh` (`take_lock` and `cleanup`):
-`<git-dir>/approval-refresh.lock`, a directory with a `pid` file. Three rounds of: mkdir and write
+`ApprovalRefreshLock.tla`: the lock of `skills/orchestrate/scripts/approval-refresh.sh` before
+#502 (`take_lock` and `cleanup`): `<git-dir>/approval-refresh.lock`, a directory with a `pid` file. Three rounds of: mkdir and write
 the pid; else read the pid up to 5 times until non-empty, fail if `kill -0` says it is alive,
 else rename the lock to a unique tombstone and remove it if its pid is the one read, or move it
 back. The EXIT trap removes the lock when its pid is the run's own. Three runs on one worktree,
@@ -104,6 +104,15 @@ no other run is about to mkdir; `PidStall = TRUE` adds a live run stalled
 configuration takes under a second with one worker; the state counts below are with
 `TLC_WORKERS=1`.
 
+`ApprovalRefreshFlock.tla` models the fix of #502: a flock on `<git-dir>/approval-refresh.flock`
+(atomic, dropped when its holder exits or dies), then, holding it, the judgement of a leftover
+`approval-refresh.lock` directory made by an older copy: wait while its pid is alive, or while it
+has no pid and is under 2 minutes old; else re-read the pid, and if it is unchanged remove the pid
+and rmdir. The older copy is one process (the pre-#502 script), which may have left its directory
+before the model starts, alive or dead, and (`OldRun`) may start a run during it. "Over 2 minutes
+old" may turn on at any moment, except, with `Stall = FALSE`, on a pid-less directory whose maker
+is alive. The fd closed for children is `FlockLock.tla`'s `Inherit = FALSE`, not modelled again.
+
 | Configuration | Question | Result |
 |---|---|---|
 | `ApprovalRefreshLock.cfg` | deaths, a dead run's lock, no stall, no PID reuse | MutualExclusion violated, 15 states: a reader's stale verdict moves the next holder's lock aside |
@@ -112,6 +121,10 @@ configuration takes under a second with one worker; the state counts below are w
 | `ApprovalRefreshLock_nodeath4.cfg` | the same with 4 runs | MutualExclusion violated, 15 states: B deletes nothing, but its move of C's dir lets D in and C's pid write lands in D's dir |
 | `ApprovalRefreshLock_nodeath_empty.cfg` | nobody killed, a run stalls 1 s before its pid write | MutualExclusion violated, 9 states |
 | `ApprovalRefreshLock_pidreuse.cfg` | PIDs reused: is a dead holder's lock reclaimable? | DeadHolderReclaimable violated, 2 states: no start-time check, so every run fails until the unrelated process exits (the invariant only restates that `kill -0` passes a reused PID) |
+| `ApprovalRefreshFlock.cfg` | the fix of #502: a flock on `approval-refresh.flock`, then a leftover `approval-refresh.lock` judged by its holder; deaths, every kind of leftover (dead or live, with or without its pid) | passes MutualExclusion and NoOrphanHold (6,947 distinct states); without the re-read of the pid before the removal it fails in 10 states |
+| `ApprovalRefreshFlock_pidreuse.cfg` | the same, the dead older copy's PID reused (older copies write no start file) | passes (10,947 distinct states): a reused PID only makes runs wait, then fail |
+| `ApprovalRefreshFlock_stall.cfg` | a live older copy stalls over 2 min between its mkdir and its pid write | MutualExclusion violated, 10 states: the documented residual |
+| `ApprovalRefreshFlock_mixed.cfg` | an older copy starts a run while a new one holds the flock | MutualExclusion violated, 5 states: the documented mixed-version residual (the older copy does not see the flock) |
 
 ## device-lock
 

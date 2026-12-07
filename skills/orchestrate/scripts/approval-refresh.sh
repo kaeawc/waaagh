@@ -28,11 +28,15 @@
 # checked out on the head branch (`git worktree list --porcelain`; it must be clean), else create one
 # at `wt-root.sh path approval-refresh-<N>`: never a second one for the same branch. A reused worktree
 # that only trails the PR head is fast-forwarded to the PR head SHA; one that is ahead of it or has
-# diverged fails (`local branch has commits not on the PR`) and nothing changes. The run holds a lock
-# directory, `<the worktree's git dir>/approval-refresh.lock` (mkdir, with a `pid` file), taken before it
-# inspects the worktree: a second run refuses while that PID is alive, a dead PID's lock is reclaimed,
-# and the lock is removed at exit only when its pid file is this run's PID. It lives in the git dir, so
-# it can never be committed. Then merge origin/<base> in (non-interactive; a conflict aborts the merge and
+# diverged fails (`local branch has commits not on the PR`) and nothing changes. The run holds a lock,
+# a kernel flock on `<the worktree's git dir>/approval-refresh.flock` (#502; see take_lock), taken
+# before it inspects the worktree: a second run fails at once (`another approval-refresh run ... is
+# working in <worktree>`), or, opted in, after waiting $ORCHESTRATE_APPROVAL_REFRESH_WAIT seconds; the kernel
+# frees the lock when the holder exits, however it ends. The lock file lives in the git dir, so it
+# can never be committed. Mixed rollout with a pre-#502 copy (directory lock
+# `<git dir>/approval-refresh.lock`): this one waits while that directory's holder is alive and
+# removes it once the holder is dead, but an older copy does not see the flock, so an older run
+# started while a new one holds it can overlap. Update every copy together. Then merge origin/<base> in (non-interactive; a conflict aborts the merge and
 # fails, leaving no half-merged tree); snapshot `git status --porcelain` outside the approvals paths;
 # run the approve command; snapshot again: anything else that changed fails (`worktree changed during
 # the run`) with no `next:` line; read its output.
@@ -56,7 +60,8 @@
 # commands for the orchestrator on a second line, `next: git -C <worktree> add -- <approvals paths> && ... push ...`
 # (never `add -A`; just `push` when only the base merge is to be pushed).
 # Exit: 0 refreshed | unchanged | stale-removed | dry-run | 1 failed | 2 usage
-# Env: ORCHESTRATE_SCRIPTS_DIR (tests stub wt-root.sh), ORCHESTRATE_GIT_DIR, WAAAGH_WORKTREE_HOME.
+# Env: ORCHESTRATE_SCRIPTS_DIR (tests stub wt-root.sh), ORCHESTRATE_GIT_DIR, WAAAGH_WORKTREE_HOME,
+# ORCHESTRATE_APPROVAL_REFRESH_WAIT (seconds to wait for the lock; default 0, refuse at once).
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
 case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esac
@@ -88,7 +93,7 @@ approvals=$(orch_conf_get "$conf" APPROVALS_FILE)
 adir_conf=$(orch_conf_get "$conf" APPROVALS_DIR)
 adir_conf=${adir_conf%/}
 
-truncated="" wt="" outf="" lockdir="" reset_to="" merge_sha="" succeeded=no rolled=no note=""
+truncated="" wt="" outf="" reset_to="" merge_sha="" succeeded=no rolled=no note=""
 paths=() lpaths=()
 # rollback: a run that fails after the base merge takes its own work back, and nothing else. The
 # approvals paths are restored (their partial writes go); HEAD goes back to the pre-merge commit only
@@ -99,15 +104,15 @@ rollback() {
   [[ -n "$reset_to" && "$succeeded" != yes && "$rolled" != yes ]] || return 0
   rolled=yes
   local cur pth
-  cur=$(git -C "$wt" rev-parse HEAD 2>/dev/null) || return 0
+  cur=$(exec 9>&-; git -C "$wt" rev-parse HEAD 2>/dev/null) || return 0
   for pth in "${lpaths[@]}"; do
-    git -C "$wt" checkout -q HEAD -- "$pth" >/dev/null 2>&1 || true
+    wg checkout -q HEAD -- "$pth" >/dev/null 2>&1 || true
   done
-  git -C "$wt" clean -fdq -- "${lpaths[@]}" >/dev/null 2>&1 || true
+  wg clean -fdq -- "${lpaths[@]}" >/dev/null 2>&1 || true
   if [[ "$cur" == "$reset_to" ]]; then
     note="approvals paths restored"
   elif [[ "$cur" == "$merge_sha" ]]; then
-    if git -C "$wt" reset -q --keep "$reset_to" >/dev/null 2>&1; then
+    if wg reset -q --keep "$reset_to" >/dev/null 2>&1; then
       note="worktree restored to the PR head ${reset_to:0:9}; edits outside the approvals paths were left untouched"
     else
       note="could not move HEAD back (it would overwrite local edits): the merge commit stays, approvals paths restored"
@@ -117,9 +122,8 @@ rollback() {
   fi
 }
 cleanup() {
-  [[ -z "$outf" ]] || rm -f "$outf" "$outf.err"
+  [[ -z "$outf" ]] || rm -f "$outf" "$outf.err" 9>&-
   rollback
-  if [[ -n "$lockdir" && "$(cat "$lockdir/pid" 2>/dev/null || true)" == "$$" ]]; then rm -f "$lockdir/pid"; rmdir "$lockdir" 2>/dev/null || true; fi
 }
 trap cleanup EXIT
 trap 'exit 143' TERM INT HUP
@@ -133,36 +137,89 @@ for pth in "$approvals" "$adir_conf"; do
 done
 git -C "$repo_dir" rev-parse --git-dir >/dev/null 2>&1 || fail "not a git checkout: $repo_dir"
 
-# take_lock: the lock directory in WT's git dir; refuses while another live run holds it, reclaims a
-# dead one's.
+# The lock (#502): a kernel flock(2) on the plain file <the worktree's git dir>/approval-refresh.flock,
+# held on fd 9. It belongs to the open file description, so it stays held after the perl that took
+# it exits, and the kernel drops it when the last copy of fd 9 closes: at exit, SIGKILL included,
+# with nothing stale to judge, reclaim or tombstone, and no PID to be reused. Every child and $(...)
+# run while it is held gets fd 9 closed (wg, `exec 9>&-` first in a $(...), `9>&-` on the rest),
+# the approve command above all: it, or anything it leaves running in the background, never keeps
+# the lock. Tried once by default (a busy lock, or a live older copy's directory, is refused at once);
+# with $ORCHESTRATE_APPROVAL_REFRESH_WAIT seconds, polled every 0.1 s for that long.
+# Mixed rollout: a pre-#502 copy locked with the directory <git dir>/approval-refresh.lock. Holding
+# the flock, this one also waits while that directory's holder is alive (pid alive and, when a
+# start file is there, the same start time; older copies write none), and removes it only when
+# that holder is dead, or it has no pid file and is over 2 minutes old, after re-reading pid and
+# start just before the removal. An older copy does not see the flock, so one started while a new
+# run holds it can overlap (models/approval-refresh-lock, ApprovalRefreshFlock_mixed.cfg), as can
+# an older copy stalled over 2 minutes between its mkdir and its pid write (_stall.cfg). Update
+# every copy together.
+lock_wait=${ORCHESTRATE_APPROVAL_REFRESH_WAIT:-0}
+[[ "$lock_wait" =~ ^[0-9]+$ ]] || { echo "approval-refresh.sh: ORCHESTRATE_APPROVAL_REFRESH_WAIT needs seconds" >&2; exit 2; }
+olddir="" old_pid=""
+flock_try() { perl -MFcntl=:flock -e 'open(my $f, ">&=", 9) or exit 2; flock($f, LOCK_EX|LOCK_NB) or exit 1'; }
+# git in the worktree, without the lock's fd.
+wg() { git -C "$wt" "$@" 9>&-; }
+# old_alive PID [START]: is an older copy's lock holder alive? START: the starttime field of
+# /proc/PID/stat on Linux, else ps lstart (as main-sync.sh records it).
+old_alive() {
+  local st="" cur
+  kill -0 "$1" 2>/dev/null || ps -p "$1" >/dev/null 2>&1 9>&- || return 1
+  [[ -n "${2:-}" ]] || return 0
+  if [[ -r "/proc/$1/stat" ]]; then
+    { read -r st <"/proc/$1/stat"; } 2>/dev/null || return 1
+    st=${st##*) }
+    cur=$(exec 9>&-; awk '{ print $20; exit }' <<<"$st")
+  else
+    cur=$(exec 9>&-; LC_ALL=C TZ=UTC0 ps -o lstart= -p "$1" 2>/dev/null | awk 'NF { $1 = $1; print; exit }' || true)
+  fi
+  [[ "$cur" == "$2" ]]
+}
+# read_old: old_pid and old_start from the leftover directory (empty when absent).
+read_old() {
+  old_pid="" old_start=""
+  { read -r old_pid <"$olddir/pid"; } 2>/dev/null || true
+  { read -r old_start <"$olddir/start"; } 2>/dev/null || true
+}
+# olddir_busy: 0 while an older copy's lock directory is held (or could not be removed); a dead
+# one's is removed and 1 returned.
+olddir_busy() {
+  local h s
+  [[ -d "$olddir" ]] || return 1
+  read_old; h=$old_pid s=$old_start
+  if [[ -z "$h" ]]; then
+    [[ -n "$(exec 9>&-; find "$olddir" -maxdepth 0 -mmin +2 2>/dev/null)" ]] || return 0
+  elif [[ "$h" =~ ^[0-9]+$ ]] && old_alive "$h" "$s"; then
+    return 0
+  fi
+  # Remove it only while it is still the directory judged: a pid written since means poll again.
+  read_old
+  [[ "$old_pid" == "$h" && "$old_start" == "$s" ]] || return 0
+  echo "approval-refresh.sh: removing $olddir, an older copy's lock whose holder is gone" >&2
+  rm -f "$olddir/pid" "$olddir/start" 9>&-
+  ! rmdir "$olddir" 9>&- 2>/dev/null
+}
+# take_lock: the flock in WT's git dir, then no live older copy's directory; fails when that is
+# not so within the wait.
 take_lock() {
-  local gd pid
+  local gd i frc flocked=no
   gd=$(git -C "$wt" rev-parse --absolute-git-dir) || fail "cannot read the git dir of $wt"
-  for _ in 1 2 3; do
-    if mkdir "$gd/approval-refresh.lock" 2>/dev/null; then
-      printf '%s\n' "$$" >"$gd/approval-refresh.lock/pid"
-      lockdir="$gd/approval-refresh.lock"
-      return 0
+  olddir="$gd/approval-refresh.lock"
+  { exec 9>>"$gd/approval-refresh.flock"; } 2>/dev/null || fail "cannot open $gd/approval-refresh.flock"
+  for ((i = 0; i <= lock_wait * 10; i++)); do
+    if [[ "$flocked" == no ]]; then
+      frc=0; flock_try || frc=$?
+      ((frc <= 1)) || fail "cannot lock $gd/approval-refresh.flock (perl flock exit $frc)"
+      ((frc == 1)) || flocked=yes
     fi
-    pid=""
-    for _ in 1 2 3 4 5; do   # the holder writes its pid right after mkdir
-      pid=$(head -n 1 "$gd/approval-refresh.lock/pid" 2>/dev/null || true)
-      [[ -z "$pid" ]] || break
-      sleep 0.2
-    done
-    if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then fail "another approval-refresh run (pid $pid) is working in $wt"; fi
-    # A dead holder's lock: rename it to a unique tombstone (only one contender's rename wins, as in
-    # pr-claim.sh), and only the winner removes it; everyone then races on mkdir again.
-    tomb="$gd/approval-refresh.lock.stale.$$.$RANDOM"
-    if mv "$gd/approval-refresh.lock" "$tomb" 2>/dev/null; then
-      if [[ "$(head -n 1 "$tomb/pid" 2>/dev/null || true)" == "$pid" ]]; then
-        rm -f "$tomb/pid"; rmdir "$tomb" 2>/dev/null || true
-      else
-        mv "$tomb" "$gd/approval-refresh.lock" 2>/dev/null || true   # a live run took it in between
-      fi
-    fi
+    if [[ "$flocked" == yes ]] && ! olddir_busy; then return 0; fi
+    ((i == lock_wait * 10)) || sleep 0.1 9>&-
   done
-  fail "could not take the lock in $gd"
+  [[ "$flocked" == yes ]] || fail "another approval-refresh run is working in $wt"
+  if [[ -n "$old_pid" ]] && old_alive "$old_pid" "$old_start"; then
+    fail "another approval-refresh run (pid $old_pid) is working in $wt"
+  fi
+  if [[ -z "$old_pid" ]]; then fail "another approval-refresh run is working in $wt (its lock $olddir has no pid yet)"; fi
+  fail "$olddir, an older copy's lock whose holder is gone, could not be removed (not empty?): remove it by hand"
 }
 
 meta=$("$here/gh-read.sh" --tries 3 -- api "repos/$repo/pulls/$pr" \
@@ -201,15 +258,15 @@ tip=$(git -C "$repo_dir" rev-parse "origin/$head")
 [[ "$tip" == "$psha" ]] || fail "origin/$head is ${tip:0:9}, not the PR head ${psha:0:9}: the PR moved, rerun"
 if [[ -n "$wt" ]]; then
   take_lock
-  dirty=$(git -C "$wt" status --porcelain)
+  dirty=$(exec 9>&-; git -C "$wt" status --porcelain)
   if [[ -n "$dirty" ]]; then
-    fail "worktree $wt has uncommitted changes: $(head -n 5 <<<"$dirty" | sed 's/^ *//' | paste -sd';' - | cut -c1-200)"
+    fail "worktree $wt has uncommitted changes: $(exec 9>&-; head -n 5 <<<"$dirty" | sed 's/^ *//' | paste -sd';' - | cut -c1-200)"
   fi
-  here_sha=$(git -C "$wt" rev-parse HEAD)
+  here_sha=$(exec 9>&-; git -C "$wt" rev-parse HEAD)
   if [[ "$here_sha" != "$psha" ]]; then
-    git -C "$wt" merge-base --is-ancestor "$here_sha" "$psha" ||
+    wg merge-base --is-ancestor "$here_sha" "$psha" ||
       fail "local branch has commits not on the PR: $wt is at ${here_sha:0:9}, the PR head is ${psha:0:9}"
-    out=$(git -C "$wt" merge --ff-only "$psha" 2>&1) || fail "fast-forward to the PR head failed: ${out:0:200}"
+    out=$(exec 9>&-; git -C "$wt" merge --ff-only "$psha" 2>&1) || fail "fast-forward to the PR head failed: ${out:0:200}"
   fi
 else
   local_tip=$(git -C "$repo_dir" rev-parse -q --verify "refs/heads/$head" || true)
@@ -224,33 +281,34 @@ fi
 
 [[ -z "$approvals" ]] || { paths+=("$approvals"); lpaths+=(":(literal)$approvals"); }
 [[ -z "$adir_conf" ]] || { paths+=("$adir_conf"); lpaths+=(":(literal)$adir_conf"); }
-before=$(git -C "$wt" rev-parse HEAD)
+before=$(exec 9>&-; git -C "$wt" rev-parse HEAD)
 reset_to=$before
-if ! out=$(git -C "$wt" merge --no-edit "origin/$base" 2>&1); then
-  git -C "$wt" merge --abort >/dev/null 2>&1 || git -C "$wt" reset --merge >/dev/null 2>&1 || true
-  fail "merge of origin/$base conflicts (merge aborted, tree clean): $(head -n 1 <<<"$out" | cut -c1-160)"
+if ! out=$(exec 9>&-; git -C "$wt" merge --no-edit "origin/$base" 2>&1); then
+  wg merge --abort >/dev/null 2>&1 || wg reset --merge >/dev/null 2>&1 || true
+  fail "merge of origin/$base conflicts (merge aborted, tree clean): $(exec 9>&-; head -n 1 <<<"$out" | cut -c1-160)"
 fi
-merge_sha=$(git -C "$wt" rev-parse HEAD)
+merge_sha=$(exec 9>&-; git -C "$wt" rev-parse HEAD)
 merged=no; [[ "$merge_sha" == "$before" ]] || merged=yes
 
 # APPROVALS_DIR must be a real directory strictly inside the worktree.
 if [[ -n "$adir_conf" ]]; then
-  wt_real=$(cd -P "$wt" && pwd -P)
-  dreal=$(cd -P "$wt/$adir_conf" 2>/dev/null && pwd -P) || dreal=""
+  wt_real=$(exec 9>&-; cd -P "$wt" && pwd -P)
+  dreal=$(exec 9>&-; cd -P "$wt/$adir_conf" 2>/dev/null && pwd -P) || dreal=""
   if [[ -n "$dreal" && ( "$dreal" == "$wt_real" || "$dreal" != "$wt_real"/* ) ]]; then
     fail "APPROVALS_DIR $adir_conf resolves to the worktree root or outside it: refused"
   fi
 fi
 # Everything but the approvals paths must come out of the run as it went in.
 spec=(-- .); for pth in "${paths[@]}"; do spec+=(":(exclude,literal)$pth"); done
-snap_before=$(git -C "$wt" status --porcelain "${spec[@]}")
-outf=$(mktemp "${TMPDIR:-/tmp}/approval-refresh.XXXXXX")
-rc=0; (cd "$wt" && bash -c "$cmd") >"$outf" 2>"$outf.err" </dev/null || rc=$?
-((rc == 0)) || fail "approve command exit $rc: $(tail -n 1 "$outf.err" | cut -c1-160)"
+snap_before=$(exec 9>&-; git -C "$wt" status --porcelain "${spec[@]}")
+outf=$(exec 9>&-; mktemp "${TMPDIR:-/tmp}/approval-refresh.XXXXXX")
+# The approve command (often long-lived) and anything it leaves running never get the lock's fd.
+rc=0; (exec 9>&-; cd "$wt" && bash -c "$cmd") >"$outf" 2>"$outf.err" </dev/null || rc=$?
+((rc == 0)) || fail "approve command exit $rc: $(exec 9>&-; tail -n 1 "$outf.err" | cut -c1-160)"
 
-snap_after=$(git -C "$wt" status --porcelain "${spec[@]}")
+snap_after=$(exec 9>&-; git -C "$wt" status --porcelain "${spec[@]}")
 if [[ "$snap_after" != "$snap_before" ]]; then
-  moved=$(diff <(echo "$snap_before") <(echo "$snap_after") | grep '^[<>]' | head -n 3 | tr '\n' ';' | cut -c1-200 || true)
+  moved=$(exec 9>&-; diff <(echo "$snap_before") <(echo "$snap_after") | grep '^[<>]' | head -n 3 | tr '\n' ';' | cut -c1-200 || true)
   fail "worktree changed during the run: $moved; nothing outside the approvals paths was touched"
 fi
 
@@ -259,28 +317,28 @@ fi
 # jq --stream, which emits each entry that closed before the cut.
 list=""
 while IFS=: read -r ln _; do
-  cand=$(tail -n "+$ln" "$outf")
-  if jq -cn --stream 'first(inputs)' <<<"$cand" >/dev/null 2>&1; then list=$cand; break; fi
-done < <(grep -n '^\[' "$outf" || true)
+  cand=$(exec 9>&-; tail -n "+$ln" "$outf")
+  if jq -cn --stream 'first(inputs)' <<<"$cand" >/dev/null 2>&1 9>&-; then list=$cand; break; fi
+done < <(exec 9>&-; grep -n '^\[' "$outf" || true)
 [[ -n "$list" ]] || fail "approve command printed no JSON list"
-arr=$(jq -cn 'first(inputs | select(type == "array"))' <<<"$list" 2>/dev/null || true)
+arr=$(exec 9>&-; jq -cn 'first(inputs | select(type == "array"))' <<<"$list" 2>/dev/null || true)
 if [[ -n "$arr" ]]; then
-  entries=$(jq -c '.[]' <<<"$arr")
+  entries=$(exec 9>&-; jq -c '.[]' <<<"$arr")
 else
-  entries=$(jq -cn --stream 'fromstream(1 | truncate_stream(inputs))' <<<"$list" 2>/dev/null || true)
+  entries=$(exec 9>&-; jq -cn --stream 'fromstream(1 | truncate_stream(inputs))' <<<"$list" 2>/dev/null || true)
   truncated=truncated
 fi
-total=$(grep -c . <<<"$entries" || true)
+total=$(exec 9>&-; grep -c . <<<"$entries" || true)
 if [[ -n "$truncated" && "$total" -eq 0 ]]; then fail "the list was cut before its first complete entry"; fi
-bad=$(jq -r 'select((type == "object" and (.name | type) == "string" and (.status | type) == "string") | not) | 1' <<<"$entries" | grep -c . || true)
+bad=$(exec 9>&-; jq -r 'select((type == "object" and (.name | type) == "string" and (.status | type) == "string") | not) | 1' <<<"$entries" | grep -c . || true)
 ((bad == 0)) || fail "unexpected entry shape: $bad of $total entries are not {\"name\": string, \"status\": string}"
-changed=$(jq -r 'select(.status != "unchanged") | 1' <<<"$entries" | grep -c . || true)
+changed=$(exec 9>&-; jq -r 'select(.status != "unchanged") | 1' <<<"$entries" | grep -c . || true)
 
 # What `next:` stages: the approvals paths only, never everything.
 make_next() {
   local msg=$1 q="" pth
-  for pth in "${paths[@]}"; do q+=" $(printf '%q' "$pth")"; done
-  if [[ -n "$(git -C "$wt" status --porcelain -- "${lpaths[@]}")" ]]; then
+  for pth in "${paths[@]}"; do q+=" $(exec 9>&-; printf '%q' "$pth")"; done
+  if [[ -n "$(exec 9>&-; git -C "$wt" status --porcelain -- "${lpaths[@]}")" ]]; then
     next="git --literal-pathspecs -C $wt add --$q && git --literal-pathspecs -C $wt commit -m '$msg' --$q && git -C $wt push origin HEAD:$head"
   elif [[ "$merged" == yes ]]; then
     next="git -C $wt push origin HEAD:$head"
@@ -298,8 +356,8 @@ else
     result=unchanged reason="all $total entries unchanged (only APPROVALS_DIR is set: no approvals file to remove)"
   # Physically (symlinks followed) a regular file inside the worktree, or nothing is deleted.
   else
-  wt_real=$(cd -P "$wt" && pwd -P)
-  adir=$(cd -P "$wt/${approvals%/*}" 2>/dev/null && pwd -P) || adir=""
+  wt_real=$(exec 9>&-; cd -P "$wt" && pwd -P)
+  adir=$(exec 9>&-; cd -P "$wt/${approvals%/*}" 2>/dev/null && pwd -P) || adir=""
   [[ "$approvals" == */* ]] || adir=$wt_real
   if [[ -z "$adir" && ! -e "$wt/$approvals" && ! -L "$wt/$approvals" ]]; then
     result=unchanged reason="all $total entries unchanged; $approvals is already absent"
@@ -308,7 +366,7 @@ else
   elif [[ -L "$adir/${approvals##*/}" || -d "$adir/${approvals##*/}" ]]; then
     fail "APPROVALS_FILE $approvals is a symlink or directory, not a regular file: nothing removed"
   elif [[ -f "$adir/${approvals##*/}" ]]; then
-    rm -f -- "${adir:?}/${approvals##*/}"
+    rm -f -- "${adir:?}/${approvals##*/}" 9>&-
     result=stale-removed reason="all $total entries unchanged: removed $approvals"
     make_next "Remove stale approvals after merging $base"
   else
@@ -319,11 +377,11 @@ fi
 [[ "$result" != refreshed ]] || make_next "Refresh approvals after merging $base"
 [[ "$result" != unchanged ]] || make_next "Refresh approvals after merging $base"
 if [[ -n "$adir_conf" ]]; then
-  stray=$(git -C "$wt" status --porcelain -uall -- ":(literal)$adir_conf" | awk '{ print substr($0, 4) }')
+  stray=$(exec 9>&-; git -C "$wt" status --porcelain -uall -- ":(literal)$adir_conf" | awk '{ print substr($0, 4) }')
   if [[ -n "$stray" ]]; then
-    n=$(grep -c . <<<"$stray")
+    n=$(exec 9>&-; grep -c . <<<"$stray")
     more=""; if ((n > 5)); then more=", ..."; fi
-    names=$(head -n 5 <<<"$stray" | paste -sd, - | sed 's/,/, /g')
+    names=$(exec 9>&-; head -n 5 <<<"$stray" | paste -sd, - | sed 's/,/, /g')
     reason+=" [$adir_conf: $n changed: $names$more]"
   fi
 fi

@@ -254,7 +254,7 @@ inherit fd 9: the fetch and the merge run as `$(exec 9>&-; ...)`. Any new long-l
 ## approval-refresh.sh's lock (#486)
 
 `models/approval-refresh-lock/ApprovalRefreshLock.tla` (about 200 lines) models `take_lock` and
-the lock part of `cleanup` in `skills/orchestrate/scripts/approval-refresh.sh` step by step. The
+the lock part of `cleanup` in `skills/orchestrate/scripts/approval-refresh.sh`, before #502, step by step. The
 lock is `<git-dir>/approval-refresh.lock`, a directory with a `pid` file. A run tries three
 rounds. In each, it mkdirs the lock and writes its pid; with `set -e`, a write into a missing dir
 ends the run. If the mkdir fails, it reads `lock/pid` up to five times, 0.2 s apart, until it is
@@ -319,15 +319,29 @@ different lock.
   device-lock compare start times; this lock does not. The invariant here only restates that
   `kill -0` passes a reused PID; the finding is that consequence, read from the script.
 
-**What would fix it.** The flock that replaced main-sync's lock (#499, `FlockLock.tla`), done the
-way #499 did it. Open a new file, `<git-dir>/approval-refresh.flock`, on a spare fd and take
-`flock(LOCK_EX|LOCK_NB)` on it; the old path cannot be reused, because a leftover
-`approval-refresh.lock` directory makes opening it as a file fail. Keep the fd closed for
-long-lived children. While an `approval-refresh.lock` directory is there, judge it by its
-holder's liveness, as main-sync's `olddir_busy` does: wait while that PID is alive (an older copy
-of the script does not see the flock), and remove it once its holder is gone. The kernel drops
-the flock when its holder dies, so there is no stale verdict, no tombstone and no PID reuse
-problem.
+**The fix (#502).** The flock that replaced main-sync's lock (#499, `FlockLock.tla`), done the
+way #499 did it. A run opens a new file, `<git-dir>/approval-refresh.flock`, on fd 9 and takes
+`flock(LOCK_EX|LOCK_NB)` on it: once by default (a busy lock is refused at once, as before), or
+polled every 0.1 s for `ORCHESTRATE_APPROVAL_REFRESH_WAIT` seconds when that is set; the old path could not be reused, because a leftover `approval-refresh.lock`
+directory makes opening it as a file fail. Every child and `$(...)` run while the lock is held has
+fd 9 closed, the approve command above all, so neither it nor anything it leaves in the background
+keeps the lock. The mkdir, tombstone and stale-reclaim code is gone. Holding the flock, a run
+judges a leftover `approval-refresh.lock` directory by its holder, as main-sync's `olddir_busy`
+does: it waits while that PID is alive (and, when a start file is there, has that start time), or
+while the directory has no pid file and is under 2 minutes old. Otherwise it re-reads the pid and
+start, and only when they are unchanged removes them and the directory.
+
+`models/approval-refresh-lock/ApprovalRefreshFlock.tla` models this, with an older copy that may
+have left its directory alive or dead, with or without its pid. `ApprovalRefreshFlock.cfg` (deaths
+anywhere, every kind of leftover) passes MutualExclusion and NoOrphanHold in 6,947 states, and
+`_pidreuse.cfg` passes too: a reused PID only makes runs wait and then fail. The re-read matters.
+Without it, MutualExclusion fails in 10 states: a run reads no pid, the older copy writes its pid
+and the directory turns 2 minutes old, and the run removes a live holder's lock. Two residuals
+with an older copy remain, as with main-sync: an older copy does not see the flock, so one
+started while a new run holds it gets in (`_mixed.cfg`, 5 states), and one stalled over 2 minutes
+between its mkdir and its pid write has its directory removed under it (`_stall.cfg`, 10 states).
+The lock shipped shortly before the fix, so few older copies exist; the script header says to
+update every copy together.
 
 ## device-lock.sh (#486)
 
