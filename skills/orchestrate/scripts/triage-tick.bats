@@ -283,7 +283,7 @@ host_stub() {
   [ "${lines[0]}" = "verdict act host-hold" ]
   [ "$(snap_line dispatch)" = "dispatch 3 next=#6,#8,#9" ]
   [ "$(snap_line host)" = "host HOLD cause=indexing free_gb=20.0 load=30.1 limit=12.00" ]
-  [ "$(cat "$FX/host-load.args")" = "--top 3" ]
+  [ "$(cat "$FX/host-load.args")" = "--top 3 --lag-admit" ]
   host_stub 4 "$(printf 'verdict\tBACKOFF\tfree memory 2.0 GB < 4 GB\nload\t1.0\t8 CPUs, limit 12.00\nmemory\t2.0\tmin 8, backoff 4\ncause\tlanes\tjava 300%%')"
   run snap
   [ "${lines[0]}" = "verdict act host-hold" ]

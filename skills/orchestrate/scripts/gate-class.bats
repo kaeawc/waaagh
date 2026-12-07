@@ -209,3 +209,119 @@ ENV
   grep -q 'gate_class' "$SCRIPTS/../host-load.md"
   grep -q -- '--class' "$SCRIPTS/../../../README.md"
 }
+
+@test "the push class is one slot across every lane and repo: two pushes serialize (#445)" {
+  gate --class push -- bash -c "$(held a)" &
+  await 'started a'
+  gate --class push -- bash -c "$(held b)" 2>"$T/b.err" &
+  await 'grep -q "waiting (.*class push held by gate pid" "$T/b.err"'
+  run ! started b
+  [ "$(holders class-push)" -eq 1 ]
+  release a
+  await 'started b'
+  release b
+  wait
+  [ "$(tr '\n' ' ' <"$L")" = "a-start a-end b-start b-end " ]
+  [ "$(holders class-push)" -eq 0 ]
+}
+
+# --retry-on-timeout (#445): the command fails 124 (or prints a timeout line) while host-load.sh
+# holds on the 1-minute load. A counter file says how often it ran; $T/plan has one exit code per run.
+# The host-load busy source is a stub: it prints $T/busy (default 4 of 4 CPUs) until $T/calm-after
+# calls have been made, then 1, and records how many gate slots were held at each call.
+retry_cmd() { printf '%s\n' "n=\$(( \$(cat '$T/n' 2>/dev/null || echo 0) + 1 )); echo \$n >'$T/n'; echo run-\$n; exit \$(sed -n \"\${n}p\" '$T/plan')"; }
+busy_stub() {
+  cat >"$T/busy" <<STUB
+#!/bin/sh
+c=\$(( \$(cat '$T/bn' 2>/dev/null || echo 0) + 1 )); echo \$c >'$T/bn'
+find '$ORCHESTRATE_SLOT_DIR' -name holder 2>/dev/null | wc -l | tr -d ' ' >>'$T/held'
+if [ \$c -gt \$(cat '$T/calm-after') ]; then echo 1; else echo 4; fi
+STUB
+  chmod +x "$T/busy"
+  export HOST_LOAD_BUSY_CMD="$T/busy"
+}
+overload() { stub_spectra; export SPECTRA_STUB_LOAD1=40 SPECTRA_STUB_CPUS=4; }
+
+@test "--retry-on-timeout: a timeout over the admit limit releases every slot, waits for ADMIT, then re-runs once and passes" {
+  overload; busy_stub; echo 2 >"$T/calm-after"
+  printf '124\n0\n' >"$T/plan"
+  run gate --retry-on-timeout 1 --class db -- bash -c "$(retry_cmd)"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"gate-slot: test timeout under host load (1-min load 40 >= 6.00 (1.5 x 4 CPUs)); slots released, waiting up to 300s"* ]]
+  [[ "$output" == *"gate-slot: host load is down"*"retry 1/1"* ]]
+  [ "$(cat "$T/n")" -eq 2 ]
+  # Three busy readings (two HOLD, then ADMIT), none of them with a gate or class slot held.
+  [ "$(cat "$T/bn")" -eq 3 ]
+  [ "$(sort -u "$T/held")" = 0 ]
+  [ "$(holders gate)" -eq 0 ]
+  [ "$(holders class-db)" -eq 0 ]
+}
+
+@test "--retry-on-timeout: a second timeout fails with the command's status; without the flag nothing is retried" {
+  overload; busy_stub; echo 0 >"$T/calm-after"
+  printf '124\n124\n0\n' >"$T/plan"
+  run gate --retry-on-timeout 1 -- bash -c "$(retry_cmd)"
+  [ "$status" -eq 124 ]
+  [ "$(cat "$T/n")" -eq 2 ]
+  rm -f "$T/n"
+  run gate -- bash -c "$(retry_cmd)"
+  [ "$status" -eq 124 ]
+  [ "$(cat "$T/n")" -eq 1 ]
+}
+
+@test "--retry-wait: a load that never drops fails with the command's status after the wait, saying so" {
+  overload; busy_stub; echo 1000 >"$T/calm-after"
+  printf '124\n0\n' >"$T/plan"
+  run gate --retry-on-timeout 1 --retry-wait 1 -- bash -c "$(retry_cmd)"
+  [ "$status" -eq 124 ]
+  [[ "$output" == *"host load still over the admit limit after 1s; not retrying, exit 124"* ]]
+  [ "$(cat "$T/n")" -eq 1 ]
+  [ "$(holders gate)" -eq 0 ]
+}
+
+@test "--retry-on-timeout: no retry on a calm host, for another failure, or when host load cannot be read" {
+  stub_spectra; busy_stub; echo 0 >"$T/calm-after"
+  printf '124\n0\n' >"$T/plan"
+  SPECTRA_STUB_LOAD1=1 SPECTRA_STUB_CPUS=4 run gate --retry-on-timeout 1 -- bash -c "$(retry_cmd)"
+  [ "$status" -eq 124 ]
+  [ "$(cat "$T/n")" -eq 1 ]
+  rm -f "$T/n"
+  printf '1\n0\n' >"$T/plan"
+  SPECTRA_STUB_LOAD1=40 SPECTRA_STUB_CPUS=4 run gate --retry-on-timeout 1 -- bash -c "$(retry_cmd)"
+  [ "$status" -eq 1 ]
+  [ "$(cat "$T/n")" -eq 1 ]
+  rm -f "$T/n"
+  printf '124\n0\n' >"$T/plan"
+  SPECTRA_STUB_FAIL=1 run gate --retry-on-timeout 1 -- bash -c "$(retry_cmd)"
+  [ "$status" -eq 124 ]
+  [ "$(cat "$T/n")" -eq 1 ]
+}
+
+@test "--retry-on-timeout covers a Gradle command routed to the heavy slot" {
+  overload; busy_stub; echo 1 >"$T/calm-after"
+  printf '124\n0\n' >"$T/plan"
+  mkdir -p "$T/bin"
+  printf '#!/bin/sh\n%s\n' "$(retry_cmd)" >"$T/bin/gradlew"; chmod +x "$T/bin/gradlew"
+  PATH="$T/bin:$PATH" run gate --retry-on-timeout 1 -- gradlew test
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"retry 1/1"* ]]
+  [ "$(cat "$T/n")" -eq 2 ]
+  [ "$(sort -u "$T/held")" = 0 ]
+  [ "$(holders heavy)" -eq 0 ]
+}
+
+@test "--timeout-pattern: a runner that exits 1 with a timeout line in its last lines is a timeout" {
+  overload; busy_stub; echo 0 >"$T/calm-after"
+  printf '1\n0\n' >"$T/plan"
+  run gate --retry-on-timeout 1 --timeout-pattern 'Test timed out after [0-9]+ms' -- bash -c "echo 'Test timed out after 30000ms' >&2; $(retry_cmd)"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"retry 1/1"* ]]
+  [ "$(cat "$T/n")" -eq 2 ]
+  rm -f "$T/n"
+  printf '1\n0\n' >"$T/plan"
+  run gate --retry-on-timeout 1 --timeout-pattern 'Test timed out after [0-9]+ms' -- bash -c "echo 'assertion failed'; $(retry_cmd)"
+  [ "$status" -eq 1 ]
+  [ "$(cat "$T/n")" -eq 1 ]
+  run gate --retry-on-timeout x -- true
+  [ "$status" -eq 2 ]
+}

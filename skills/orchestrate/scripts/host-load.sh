@@ -6,7 +6,8 @@
 # The admission rules are waaagh's and stay here. Read-only: it never kills or renices.
 #
 # Usage: host-load.sh [--worktree-root DIR] [--top N] [--load-factor F] [--min-free-gb G]
-#                     [--backoff-gb G] [--third-slot-gb G]
+#                     [--backoff-gb G] [--third-slot-gb G] [--lag-admit]
+#                     [--recheck-wait SECONDS]
 #   --worktree-root  where lane worktrees live (default $ORCHESTRATE_WORKTREE_ROOT, else
 #                    ~/worktrees.noindex/<repo> (wt-root.sh, #394), else the legacy
 #                    <main checkout>/.claude/worktrees, when run inside a git checkout)
@@ -30,6 +31,13 @@
 # is fewer worktrees (wt-cleanup.sh) and an owner action, not waiting. "lanes" is a worktree under
 # the root leading it (spectra's cause "roots").
 # Free memory is spectra's available memory; unknown when it could not be read (no memory hold).
+# Lag re-check (#445), opt in with --lag-admit (or HOST_LOAD_LAG_ADMIT=1; the callers that decide
+# whether to start new work pass it): the 1-minute load lags, so a HOLD that rests on load alone
+# (memory is fine) is checked against the host-wide CPU measured over --recheck-wait SECONDS (default
+# $HOST_LOAD_RECHECK_WAIT or 2; at least 1 on macOS, where `top -l 2 -s N` takes it): busy cores from
+# two /proc/stat samples on Linux, the second `top` sample's idle% on macOS. At most
+# $HOST_LOAD_LAG_MAX_BUSY (default 0.6) x CPUs busy: ADMIT, reason "lag-admit ...", the load being a
+# memory of lanes that already finished. Without --lag-admit there is no re-check and no wait.
 # Requires spectra (load); without it, exit 5 and one line naming what is missing (_lib.sh).
 # Exit: 0 ADMIT | 3 HOLD (load or memory below --min-free-gb) | 4 BACKOFF (memory) | 2 usage
 #   | 5 spectra missing, or its load reading failed
@@ -39,7 +47,7 @@ case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esa
 # shellcheck source=_lib.sh
 source "$here/_lib.sh"
 
-root="" top=5 factor=1.5 min_gb=8 backoff_gb=4 third_gb=12
+root="" top=5 factor=1.5 min_gb=8 backoff_gb=4 third_gb=12 recheck=${HOST_LOAD_RECHECK_WAIT:-2} lag=${HOST_LOAD_LAG_ADMIT:-0} lag_max=${HOST_LOAD_LAG_MAX_BUSY:-0.6}
 num() { [[ "$2" =~ ^[0-9]+([.][0-9]+)?$ ]] || { echo "host-load.sh: bad $1: $2" >&2; exit 2; }; }
 while (($#)); do
   case "$1" in
@@ -49,10 +57,14 @@ while (($#)); do
     --min-free-gb) num "$1" "$2"; min_gb=$2; shift 2 ;;
     --backoff-gb) num "$1" "$2"; backoff_gb=$2; shift 2 ;;
     --third-slot-gb) num "$1" "$2"; third_gb=$2; shift 2 ;;
+    --lag-admit) lag=1; shift ;;
+    --recheck-wait) num "$1" "$2"; recheck=$2; shift 2 ;;
     -h | --help) orch_usage; exit 0 ;;
     *) echo "host-load.sh: unknown argument: $1" >&2; exit 2 ;;
   esac
 done
+num --recheck-wait "$recheck"
+num HOST_LOAD_LAG_MAX_BUSY "$lag_max"
 [[ "$top" =~ ^[0-9]+$ ]] || { echo "host-load.sh: bad --top: $top" >&2; exit 2; }
 if [[ -z "$root" ]]; then root=$(orch_worktree_root) || root=""
 elif [[ -d "$root" ]]; then root=$(cd "$root" && pwd -P); fi
@@ -80,6 +92,14 @@ if [[ "$free_gb" != unknown ]] && lt "$free_gb" "$backoff_gb"; then
   verdict=BACKOFF rc=4 reason="free memory ${free_gb} GB < ${backoff_gb} GB: start nothing, let lanes finish"
 elif ! lt "$load1" "$limit"; then
   verdict=HOLD rc=3 reason="1-min load $load1 >= $limit ($factor x $cpus CPUs)"
+  # Load alone holds (memory is fine): with --lag-admit, is the host still busy, or is the load lagging?
+  if [[ "$lag" == 1 ]] && { [[ "$free_gb" == unknown ]] || ! lt "$free_gb" "$min_gb"; }; then
+    busy=$(orch_busy_cores "$cpus" "$recheck" 2>/dev/null) || busy=""
+    max_busy=$(awk -v c="$cpus" -v m="$lag_max" 'BEGIN { printf "%.2f", c * m }')
+    if [[ -n "$busy" ]] && ! lt "$max_busy" "$busy"; then
+      verdict=ADMIT rc=0 reason="lag-admit: 1-min load $load1 >= $limit but $busy of $cpus cores busy now (max $max_busy), free ${free_gb} GB"
+    fi
+  fi
 elif [[ "$free_gb" != unknown ]] && lt "$free_gb" "$min_gb"; then
   verdict=HOLD rc=3 reason="free memory ${free_gb} GB < ${min_gb} GB"
 else

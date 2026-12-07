@@ -82,6 +82,17 @@ A pass after a rerun does not make a check healthy forever: a check that needs r
 one PR is a flaky gate, worth an issue. A green that came only from a rerun still counts as a
 rerun under Main health in `SKILL.md`.
 
+## A single test timeout under host load: infra, retried once
+
+A single test timeout while host load was above the admit limit is infra: a 30 s per-test timeout
+fires when 1-minute load is far over the core count, and the test is not at fault. `gate-slot.sh
+--retry-on-timeout 1 -- CMD` handles it: when CMD exits 124 (or, with `--timeout-pattern REGEX`,
+prints a matching line in its last 20 lines) and `host-load.sh` holds on the 1-minute load at that
+moment, it releases every slot, waits (`--retry-wait`, default 300 s) for `host-load.sh --lag-admit`
+to say ADMIT, takes the slots again and runs CMD once more, logging each step. A second timeout, a
+timeout on a calm host, a load that never drops and any other failure end with CMD's own exit
+status and are triaged as above (#445).
+
 ## Check domains
 
 `<state dir>/check-domains` maps check names to the paths they are about, one line per check:

@@ -91,7 +91,7 @@ verdict() {
   if [[ "$host_gate" == on ]]; then
     local -a hargs
     read -r -a hargs <<<"${ORCHESTRATE_UPDATE_HOST_ARGS:-}"
-    orch_run host-load.sh --top 0 ${hargs[@]+"${hargs[@]}"} >/dev/null 2>&1 </dev/null || hrc=$?
+    orch_run host-load.sh --top 0 --lag-admit ${hargs[@]+"${hargs[@]}"} >/dev/null 2>&1 </dev/null || hrc=$?
     case "$hrc" in
       0) ;;
       3) echo "wait host: host-load.sh says HOLD"; return ;;

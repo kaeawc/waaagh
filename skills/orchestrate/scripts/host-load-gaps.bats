@@ -83,3 +83,72 @@ calls() { cat "$BATS_TEST_TMPDIR/spectra-calls"; }
   [ "$(row devices)" = $'3\t2\t300' ]
   [ "$(row devices-root)" = $'/wt/lane-a\t1\t1' ]
 }
+
+# lag_busy N: a busy-core source that prints N and records its arguments (wait, cpus).
+lag_busy() {
+  printf '#!/bin/sh\necho "$@" >"%s/busy-args"\necho %s\n' "$BATS_TEST_TMPDIR" "$1" >"$BATS_TEST_TMPDIR/busy"
+  chmod +x "$BATS_TEST_TMPDIR/busy"
+  export HOST_LOAD_BUSY_CMD="$BATS_TEST_TMPDIR/busy"
+}
+
+@test "--lag-admit: a load HOLD with at most 0.6 x CPUs busy is ADMIT lag-admit; more busy, low memory or no flag keep the HOLD (#445)" {
+  export SPECTRA_STUB_LOAD1=20   # limit 6.00 on 4 CPUs; 0.6 x 4 = 2.40
+  lag_busy 2.4
+  run "$SCRIPTS/host-load.sh" --top 0 --lag-admit --recheck-wait 3
+  [ "$status" -eq 0 ]
+  [ "$(row verdict)" = $'ADMIT\tlag-admit: 1-min load 20 >= 6.00 but 2.4 of 4 cores busy now (max 2.40), free 32.0 GB' ]
+  [ "$(row load)" = $'20\t4 CPUs, limit 6.00' ]
+  [ "$(cat "$BATS_TEST_TMPDIR/busy-args")" = "3 4" ]
+  lag_busy 2.5
+  run "$SCRIPTS/host-load.sh" --top 0 --lag-admit
+  [ "$status" -eq 3 ]
+  [ "$(row verdict)" = $'HOLD\t1-min load 20 >= 6.00 (1.5 x 4 CPUs)' ]
+  HOST_LOAD_LAG_MAX_BUSY=0.7 run "$SCRIPTS/host-load.sh" --top 0 --lag-admit
+  [ "$status" -eq 0 ]
+  lag_busy 0.5
+  HOST_LOAD_LAG_ADMIT=1 run "$SCRIPTS/host-load.sh" --top 0
+  [ "$status" -eq 0 ]
+  # A memory hold is not a load hold: idle cores do not lift it.
+  SPECTRA_STUB_FREE_GB=7 run "$SCRIPTS/host-load.sh" --top 0 --lag-admit
+  [ "$status" -eq 3 ]
+  SPECTRA_STUB_FREE_GB=7 SPECTRA_STUB_LOAD1=1 run "$SCRIPTS/host-load.sh" --top 0 --lag-admit
+  [ "$status" -eq 3 ]
+  [ "$(row verdict)" = $'HOLD\tfree memory 7.0 GB < 8 GB' ]
+  # Without the flag: the HOLD of main, and no measurement at all.
+  rm -f "$BATS_TEST_TMPDIR/busy-args"
+  run "$SCRIPTS/host-load.sh" --top 0
+  [ "$status" -eq 3 ]
+  [ ! -e "$BATS_TEST_TMPDIR/busy-args" ]
+}
+
+@test "without --lag-admit there is no re-check and no wait, even with a long --recheck-wait" {
+  export SPECTRA_STUB_LOAD1=20
+  lag_busy 0
+  SECONDS=0
+  run "$SCRIPTS/host-load.sh" --top 0 --recheck-wait 5
+  [ "$status" -eq 3 ]
+  [ "$SECONDS" -lt 1 ]
+}
+
+@test "an unreadable busy source keeps the HOLD" {
+  export SPECTRA_STUB_LOAD1=20
+  printf '#!/bin/sh\nexit 1\n' >"$BATS_TEST_TMPDIR/busy"; chmod +x "$BATS_TEST_TMPDIR/busy"
+  HOST_LOAD_BUSY_CMD="$BATS_TEST_TMPDIR/busy" run "$SCRIPTS/host-load.sh" --top 0 --lag-admit
+  [ "$status" -eq 3 ]
+  run "$SCRIPTS/host-load.sh" --top 0 --recheck-wait x
+  [ "$status" -eq 2 ]
+}
+
+@test "busy cores from two /proc/stat samples and from top's second CPU usage line" {
+  source "$SCRIPTS/_lib.sh"
+  # deltas: total 1000, idle 400, iowait 100: 50% busy of 8 CPUs
+  run orch_busy_proc_stat 8 "cpu  100 0 100 800 100 0 0 0 0 0" "cpu  350 0 350 1200 200 0 0 0 0 0"
+  [ "$output" = "4.00" ]
+  run orch_busy_proc_stat 8 "cpu  1 0 1 8 0 0 0 0" "cpu  1 0 1 8 0 0 0 0"
+  [ "$status" -ne 0 ]
+  top_out=$'Processes: 400 total\nCPU usage: 40.00% user, 30.00% sys, 30.00% idle\nCPU usage: 5.00% user, 5.00% sys, 90.00% idle\n'
+  run orch_busy_top 10 <<<"$top_out"
+  [ "$output" = "1.00" ]
+  run orch_busy_top 10 <<<"no cpu line here"
+  [ "$status" -ne 0 ]
+}
