@@ -2,3 +2,8 @@
 scratch/
 coverage/
 coverage.log
+.tools/
+# TLC and Apalache run output
+models/**/*_TTrace_*
+models/**/states/
+models/**/_apalache-out/
