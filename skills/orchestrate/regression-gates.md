@@ -128,3 +128,29 @@ blocked one, and `scripts/approval-refresh.sh` clears it.
 - The printed commit is path-limited (`git commit -m ... -- <approvals paths>`), so anything else already staged in that worktree stays out of it.
 - A run that fails after the base merge (approve command, unexpected shape, a change outside the approvals paths, a kill) restores the approvals paths and moves HEAD back to the PR head with `reset --keep`, never `--hard`: edits anyone else made during the run are left alone, and a HEAD that moved during the run (someone committed) is not reset. A successful run keeps the merge commit and the approvals for you to push.
 - `APPROVALS_FILE` and `APPROVALS_DIR` are literal paths: values with `*`, `?`, `[` or `\`, or starting with `:`, are refused. `APPROVALS_DIR` may not be `.`, absolute, contain `..` or resolve to the worktree root, and the result line lists the files changed inside it (count and up to five names) so you see what you will commit. A worktree with uncommitted changes is refused with the paths named.
+
+## 5. Models are checked in CI
+
+The TLA+ models under `models/` (#478) are a gate, in `.github/workflows/models.yml` (#487):
+
+- **Every configuration is checked.** `models/check-all.sh` runs TLC (a pinned `tla2tools.jar`
+  kept as an asset of a `toolchain-*` pre-release of this repository, checksum checked: upstream's
+  v1.8.0 is rolling) on each `.cfg` and compares the result with `models/expected.tsv`: `pass` for
+  the designs that must hold (the fixes, and the pre-fix design where it is shown to hold),
+  `violation` for the old designs whose counterexample is the evidence. A `violation` row names
+  the invariant it must violate, and a different one (TypeOK included) fails. A configuration
+  that passes when a violation was expected is as much a failure as the reverse. Rows are in tier
+  `ci` (pushes to main, and PRs that touch `models/`, a covered script or the workflow) or `slow`
+  (`--tier all`, the workflow's manual run). A `.cfg` with no row, or a row with no `.cfg`, fails
+  the job.
+- **A model must not go stale.** `models/coverage.tsv` maps each model directory to the scripts it
+  models. `models/stale-guard.sh` fails a PR that changes a covered script while nothing under its
+  model directory changed. Either update the model (and its `expected.tsv` rows), or, when the
+  change cannot affect what the model models (a usage string, a comment, an unrelated function),
+  put a line `model-unaffected: <reason>` in the PR body (it may be indented or a `- ` bullet).
+  An empty reason, or the literal `<reason>`, does not count. The check is its own workflow
+  (`model-guard.yml`) and re-runs when the body is edited. A lane that touches a covered script
+  writes that line, or the model change, in its PR before review.
+- **Review rule, not a CI check.** A new script that takes a lock or mutates shared state should
+  get a `coverage.tsv` row and a model, or a PR line saying why not. Nothing enforces this:
+  `stale-guard.sh` looks only at scripts already listed in `coverage.tsv`.

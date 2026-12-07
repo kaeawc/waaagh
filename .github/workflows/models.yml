@@ -1,0 +1,63 @@
+name: Models
+
+# The TLA+ models under models/ as a gate (#487): every configuration is checked with TLC against
+# the result models/expected.tsv promises (the `ci` tier on every run, all of them by hand). The
+# stale-model guard (a covered script changed without its model) is model-guard.yml.
+on:
+  # Only a change that can affect a model or its check; push to main and a manual run are unfiltered.
+  pull_request:
+    paths:
+      - 'models/**'
+      - 'skills/orchestrate/scripts/main-sync.sh'
+      - 'skills/orchestrate/scripts/approval-refresh.sh'
+      - 'skills/orchestrate/scripts/device-lock.sh'
+      - '.github/workflows/models.yml'
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      tier:
+        description: 'Configurations to check: ci, or all (adds the slow ones, about 4 minutes more)'
+        type: choice
+        options: [ci, all]
+        default: ci
+
+permissions:
+  contents: read
+
+# A newer push to the same PR supersedes the run in flight; pushes to main always run to the end.
+concurrency:
+  group: models-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  models:
+    runs-on: ubuntu-latest
+    # The ci tier measured about 6.5 min with 4 workers on an Apple-silicon laptop; a 4-vCPU runner
+    # (2 SMT cores) is estimated at 1.5 to 2.5x that, 10 to 16 min. The limit is 2x that estimate.
+    # The all tier adds MkdirLock_round2 (about 200 s with 4 workers on the laptop).
+    timeout-minutes: ${{ github.event.inputs.tier == 'all' && 45 || 30 }}
+    env:
+      # Upstream's v1.8.0 is a rolling pre-release: tlaplus rebuilds its tla2tools.jar from master
+      # and replaces the asset, so a checksum of it breaks at the next build. The verified jar is
+      # kept, pinned by its checksum, as an asset of a pre-release of this repository instead. To refresh the
+      # toolchain: upload the new jar to a new `toolchain-*` release here, then bump this URL and
+      # the sha256 (and the pin in docs/formal-verification.md).
+      TLA2TOOLS_URL: https://github.com/kaeawc/waaagh/releases/download/toolchain-tla2tools-1.8.0-20261206/tla2tools.jar
+      TLA2TOOLS_SHA256: 28db9aefb82351b746c3d87cfab58a9c82ae704ebcc9ee7544b79e68462d6f1b
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install TLC (checksum checked)
+        run: |
+          d="$RUNNER_TEMP/tla" && mkdir -p "$d"
+          curl -fsSL -o "$d/tla2tools.jar" "$TLA2TOOLS_URL"
+          echo "$TLA2TOOLS_SHA256  $d/tla2tools.jar" | sha256sum -c -
+          echo "TLA2TOOLS=$d/tla2tools.jar" >>"$GITHUB_ENV"
+      - name: Check the models
+        env:
+          TIER: ${{ github.event.inputs.tier || 'ci' }}
+        run: models/check-all.sh --tier "$TIER" --timeout 900
