@@ -344,6 +344,124 @@ decide_as() {
   decide "cp $T/plain/a $LANE/x"; allowed
 }
 
+@test "find -exec mv/rm/rmdir judges everything below each start point, and the rest of the command (#467)" {
+  mkdir -p "$HOME/.gradle" "$T/out/d" "$LANE/build"
+  # A known lane: a start outside the lane is denied whatever the -exec'd command takes away.
+  decide "find $T/out -name '*.lock' -exec mv {} /tmp/x \;"; denied "find -exec mv $T/out: outside the lane worktree"
+  decide "find $T/out -exec rm {} +"; denied "find -exec rm $T/out/*: outside the lane worktree"
+  decide "find $T/out -type d -execdir rmdir {} \;"; denied "outside the lane worktree"
+  decide "find -L $T/out -okdir /bin/mv {} $T/scratch/ ';'"; denied "find -exec mv $T/out"
+  # The rest of the command is judged as usual: mv's destination is a write.
+  decide "find $LANE -name x -exec mv {} $HOME/.ssh/ \;"; denied "mv $HOME/.ssh/: writes outside the lane worktree"
+  decide "find $LANE -mindepth 1 -name x -exec mv -t $T/scratch {} +"; allowed
+  # A protected root as start is denied from the main checkout too, as rm -r of it is.
+  decide "find $HOME/.gradle -name '*.lock' -exec mv {} $T/scratch/ \;" "$MAIN"; denied "protected path $HOME/.gradle"
+  decide "find ~ -name x -exec rm {} \;" "$MAIN"; denied "protected path $HOME"
+  # Pins: the lane's own tree, and commands that take nothing away.
+  decide "find $LANE -name x -exec rm {} \;"; allowed
+  decide "find . -name '*.o' -exec rm -f {} +"; allowed
+  decide "find build -name x -exec mv {} {}.bak \;"; allowed
+  decide "find $LANE -type f -exec grep x {} +"; allowed
+  decide "find $T/out -type f -exec grep x {} +"; allowed
+  decide "find $HOME/.gradle -name '*.lock' -print" "$MAIN"; allowed
+  decide "find $T/out -name x -exec mv {} $T/scratch/ \;" "$MAIN"; allowed
+  # find yields each start point itself as {} too: a command that can take a directory away takes it,
+  # so the lane worktree as a start is the lane worktree itself, unless -mindepth 1 leaves it out.
+  decide "find $LANE -exec rm -rf {} +"; denied "find -exec rm $LANE: that is the lane worktree itself"
+  decide "find $LANE -maxdepth 0 -exec rm -rf {} +"; denied "that is the lane worktree itself"
+  decide "find $LANE -maxdepth 0 -exec mv {} $T/scratch/gone \;"; denied "that is the lane worktree itself"
+  decide "find $LANE -type d -empty -exec rmdir {} \;"; denied "that is the lane worktree itself"
+  decide "find $LANE -mindepth 1 -exec rm -rf {} +"; allowed
+  decide "find $LANE -name x -exec rm {} \;"; allowed
+  decide "find . -name '*.o' -exec rm -f {} +"; allowed
+  # -execdir/-okdir run in each match's directory: a relative operand there lands where the hook
+  # cannot know (`../.ssh` beside a match below $HOME); {} and ./{} are the match itself.
+  mkdir -p "$HOME/x/y"
+  decide "find $HOME/x/y -maxdepth 0 -execdir mv ../.ssh $T/scratch/s \;" "$MAIN"; asked "find -execdir mv ../.ssh: it runs in each match's directory"
+  decide "find $LANE/build -execdir rm -rf ../.ssh \;"; denied "find -execdir rm ../.ssh: it runs in each match's directory"
+  decide "find $LANE/build -okdir mv ./{} $T/scratch/ \;"; allowed
+  decide "find $LANE/build -execdir rm -f {} +"; allowed
+  # Only find's own expression sets -mindepth, not a word inside another -exec'd command.
+  decide "find $LANE -exec echo -mindepth 1 \; -exec rm -rf {} +"; denied "that is the lane worktree itself"
+  # A {} word that climbs with .. leads where the hook cannot know; other {} words are matches.
+  decide "find $LANE/build -maxdepth 0 -exec rm -rf {}/../../main \;"; denied "a {} word with a .. part"
+  decide "find $HOME/x -exec mv {}/.. $T/scratch/ \;" "$MAIN"; asked "a {} word with a .. part"
+  decide "find $LANE/build -name x -execdir mv {} {}.bak \;"; allowed
+  # rm, rmdir and mv refuse . and ..: such a start is judged by what lies below it only.
+  decide "find . -type d -name __pycache__ -exec rm -rf {} +"; allowed
+  decide "find ./ -exec rm -rf {} +"; allowed
+  decide "find build/.. -name x -exec rm -rf {} +"; allowed
+  decide "find . -exec rm -rf {} +"; allowed
+  # ... but the parent of the lane and a forbidden root are still judged through START/*.
+  printf '%s\n' "$MAIN" >"$ORCHESTRATE_STATE_DIR/lane-forbidden"
+  decide "find $LANE/.. -name x -exec rm -rf {} +"; denied "find -exec rm $LANE/../*"
+  decide_as agent-1 "find $MAIN/. -name x -exec rm -rf {} +"; denied "orchestrator's checkout"
+  # Under -execdir a glued or --opt= value is a relative path too (cwd deep in the lane).
+  mkdir -p "$LANE/a/b/c"
+  decide "find $LANE -mindepth 1 -maxdepth 1 -name main -execdir mv -t../../../home/.ssh {} \;" "$LANE/a/b/c"; denied "it runs in each match's directory"
+  decide "find $LANE -mindepth 1 -maxdepth 1 -name main -execdir mv --target-directory=../../../home/.ssh {} \;" "$LANE/a/b/c"; denied "it runs in each match's directory"
+  decide "find $LANE/build -execdir mv -t $T/scratch {} +"; allowed
+  decide "find $LANE/build -execdir mv -f --suffix=.bak {} {}.old \;"; allowed
+  # GNU find makes {} ./NAME under -execdir: .{} is ../NAME. {} words must start with {} or ./{}.
+  decide "find $LANE -mindepth 1 -maxdepth 1 -name main -execdir rm -rf .{} \;"; denied "{} not at the start of the word"
+  decide "find $LANE/build -execdir mv ./{}.tmp ./{} \;"; allowed
+  # After the command's own --, a word starting with -- is an operand, under -execdir and -exec alike.
+  decide "find $LANE -mindepth 1 -maxdepth 1 -name main -execdir rm -rf -- --a/../../../main \;"; denied "it runs in each match's directory"
+  decide "find $LANE -mindepth 1 -maxdepth 1 -name main -execdir mv -- --a/../../../main $T/scratch/ \;"; denied "it runs in each match's directory"
+  decide "find $LANE/build -exec rm -rf -- --x/../../out {} +"; denied "rm -r --x/../../out: outside the lane worktree"
+  decide "find $LANE/build -execdir rm -rf -- {} +"; allowed
+}
+
+@test "rsync --remove-source-files judges its sources as mv does (#467)" {
+  local src want
+  mkdir -p "$HOME/.ssh" "$HOME/.gradle" "$T/plain/d"
+  : >"$HOME/.gradle/gradle.properties"; : >"$T/plain/f"
+  # Parity with mv, source by source, from the main checkout and a known lane.
+  for cwd in "$MAIN" "$LANE"; do
+    for src in "$HOME/.ssh" "$HOME/.gradle" "$HOME/.gradle/gradle.properties" "$T/plain/d" "$T/plain/f" \
+      "$LANE/x" "$T/scratch/y"; do
+      decide "mv $src $T/scratch/x" "$cwd"; want=$(verdict)
+      decide "rsync -a --remove-source-files $src $T/scratch/x" "$cwd"
+      [ "$(verdict)" = "$want" ] || { echo "$cwd: rsync $src is '$(verdict)', mv is '$want'"; return 1; }
+    done
+  done
+  decide "rsync -a --remove-source-files $HOME/.gradle /tmp/x" "$MAIN"; denied "rsync --remove-source-files source $HOME/.gradle: protected path"
+  decide "rsync -av --remove-source-files $T/plain/d/ $LANE/x"; denied "rsync --remove-source-files source $T/plain/d/: outside the lane worktree"
+  # Pins: without the flag only the destination is judged; a remote source is not this machine's.
+  decide "rsync -a $HOME/.gradle /tmp/x" "$MAIN"; allowed
+  decide "rsync -a $T/plain/d $LANE/x"; allowed
+  decide "rsync -a --remove-source-files host:$HOME/.ssh $LANE/x"; allowed
+  decide "rsync -a --remove-source-files $LANE/out/ $T/scratch/x"; allowed
+}
+
+@test "protected and forbidden roots fold case on a case-insensitive filesystem; lane bounds do not (#467)" {
+  mkdir -p "$HOME/.gradle" "$HOME/.ssh" "$T/forb/src"
+  printf '%s\n' "$T/forb" >"$ORCHESTRATE_STATE_DIR/lane-forbidden"
+  local UP_LANE UP_FORB
+  UP_LANE="${LANE%/*}/LANE" UP_FORB="${T}/FORB"
+  export WAAAGH_LANE_CASEFOLD=yes
+  decide "rm -r $HOME/.GRADLE" "$MAIN"; denied "protected path $HOME/.gradle"
+  decide "mv $HOME/.SSH /tmp/x" "$MAIN"; denied "protected path $HOME/.ssh"
+  decide "rm $HOME/.Ssh" "$MAIN"; denied "protected path $HOME/.ssh"
+  decide "find $HOME/.Gradle -name x -delete" "$MAIN"; denied "protected path $HOME/.gradle"
+  decide_as agent-1 "echo x > $UP_FORB/src/f"; denied "orchestrator's checkout $T/forb"
+  decide_as agent-1 "rm -rf $UP_FORB/src"; denied "orchestrator's checkout $T/forb"
+  # The lane's own bounds stay exact: another case of its name is no lane path.
+  decide "echo x > $UP_LANE/x"; denied "writes outside the lane worktree"
+  decide "rm -rf $UP_LANE/build"; denied "outside the lane worktree"
+  # Correctly-cased and unrelated paths are unaffected.
+  decide "rm -rf $HOME/.gradle/caches/x/y" "$MAIN"; denied "protected path"
+  decide "rm -rf $HOME/.GRADLEX/y" "$MAIN"; allowed
+  decide "rm -f $HOME/.SSH/known_hosts.old" "$MAIN"; allowed
+  decide "echo x > $LANE/x"; allowed
+  # Off: the other case is another path, as before.
+  export WAAAGH_LANE_CASEFOLD=no
+  decide "rm -r $HOME/.GRADLE" "$MAIN"; allowed
+  decide "mv $HOME/.SSH /tmp/x" "$MAIN"; allowed
+  decide_as agent-1 "echo x > $UP_FORB/src/f"; denied "writes outside the lane worktree"
+  decide "rm -r $HOME/.gradle" "$MAIN"; denied "protected path $HOME/.gradle"
+}
+
 @test "lanes.tsv rows: lane-claim's own rows, live statuses, CRLF, relative, ~, nested and top-level files" {
   git -C "$MAIN" worktree add -q "$T/owner" -b owner
   OWN="$T/owner" W="echo x > $HOME/.claude/notes.md" L="$ORCHESTRATE_STATE_DIR/o__r/lanes.tsv"
