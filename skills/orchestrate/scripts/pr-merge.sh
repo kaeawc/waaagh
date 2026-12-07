@@ -281,7 +281,7 @@ if [[ -n "$pbase" ]]; then
         log "refused stacked: $sb base=$pbase"
         echo "stacked base: $sb base=$pbase; merging would strand PR $pr off $dflt. Retarget: gh pr edit $pr --base $tgt$note"
         exit 15 ;;
-      1) ;;
+      1) : ;; # a live base: not refused by this rule
       *) log "refused: stacked base $pbase unreadable"
         echo "unverified: the base $pbase of PR $pr could not be checked (its PRs or branch unreadable); nothing was attempted"; exit 9 ;;
     esac
