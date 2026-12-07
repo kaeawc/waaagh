@@ -166,7 +166,8 @@ SH
     mklock "$dead" "Thu Jan  1 00:00:00 2015"
     for n in 1 2 3; do "$SCRIPTS/main-sync.sh" --repo-dir "$M" --wait 60 >"$BATS_TEST_TMPDIR/out$n" 2>&1 & done
     wait
-    [ "$(tr -d '\n' <"$BATS_TEST_TMPDIR/seq")" = SESESE ]
+    q=$(tr -d '\n' <"$BATS_TEST_TMPDIR/seq")
+    [ "$q" = SESESE ] || { echo "round $round: seq $q"; tail -n 3 "$BATS_TEST_TMPDIR"/out*; false; }
     [ ! -e "$M/.git/main-sync.lock" ]
     [ ! -e "$M/.git/main-sync.lock.reclaim" ]
   done
