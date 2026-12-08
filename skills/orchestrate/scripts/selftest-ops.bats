@@ -149,13 +149,13 @@ JSON
 
 @test "lane-claim refuses a lane whose issue or files another lane or an open PR already has" {
   stub_gh_router
-  echo '[{"number":45,"title":"Fix login crash (#12)","body":"","closingIssuesReferences":[],"files":[{"path":"src/auth/login.ts"}]},
+  echo '[{"number":45,"title":"Fixes #12: login crash","body":"","closingIssuesReferences":[],"files":[{"path":"src/auth/login.ts"}]},
          {"number":46,"title":"Docs","body":"Fixes #30","closingIssuesReferences":[{"number":31}],"files":[{"path":"docs/a.md"}]}]' >"$FX/prs.json"
   lc() { run "$SCRIPTS/lane-claim.sh" "$@" --repo o/r; }
   lc add --worktree wt-a --branch lane/a --issues 20 --files src/cart/,lib/x.ts --agent opus
   [ "$status" -eq 0 ]
   # Same issue as an active lane; a file under a lane's directory; an issue an open PR covers
-  # (closing reference, or "#N" in title or body); a file an open PR touches.
+  # (closing reference, or a closing phrase on #N in title or body); a file an open PR touches.
   lc check --issues 20 --files other.ts
   [ "$status" -eq 3 ]; [[ "$output" == "conflict: lane wt-a has issue 20" ]]
   lc check --issues 99 --files src/cart/total.ts
@@ -168,7 +168,7 @@ JSON
   [[ "$output" == "conflict: PR 46 covers issue 30" ]]
   lc check --issues 1 --files src/auth/
   [[ "$output" == "conflict: PR 45 touches src/auth/" ]]
-  # #12 does not match issue 1 or 123; disjoint work passes and add refuses a conflict.
+  # "#12" does not match issue 1 or 123; disjoint work passes and add refuses a conflict.
   lc check --issues 123 --files src/other.ts
   [ "$status" -eq 0 ]; [ "$output" = ok ]
   lc add --worktree wt-b --branch lane/b --issues 20 --files q.ts
@@ -181,6 +181,32 @@ JSON
   [ "$status" -eq 0 ]
   lc set --worktree nope --status merged
   [ "$status" -eq 3 ]
+}
+
+@test "lane-claim: a passing #N mention warns on stderr; only closing phrases and references conflict (#530)" {
+  stub_gh_router
+  echo '[{"number":529,"title":"Fix the break","body":"Closes #521. The race #520/#523 found; also #5200.","closingIssuesReferences":[{"number":521}],"files":[]},
+         {"number":530,"title":"Part of #600","body":"CLOSES #601, fixes #602\nResolved #603 and RESOLVES #604","closingIssuesReferences":[],"files":[]},
+         {"number":531,"title":"x","body":"","closingIssuesReferences":[{"number":700}],"files":[]}]' >"$FX/prs.json"
+  lc() { run --separate-stderr "$SCRIPTS/lane-claim.sh" "$@" --repo o/r; }
+  lc check --issues 520 --files z.ts
+  [ "$status" -eq 0 ]; [ "$output" = ok ]
+  [ "$stderr" = "warning: PR 529 mentions #520 without closing it" ]
+  lc check --issues 523 --files z.ts
+  [ "$status" -eq 0 ]; [ "$stderr" = "warning: PR 529 mentions #523 without closing it" ]
+  # #5200 is a different issue; #52 is a prefix of #520 and #5200 and matches neither.
+  lc check --issues 52 --files z.ts
+  [ "$status" -eq 0 ]; [ -z "$stderr" ]
+  lc check --issues 5200 --files z.ts
+  [ "$status" -eq 0 ]; [ "$stderr" = "warning: PR 529 mentions #5200 without closing it" ]
+  # A closing reference, and each closing phrase in any case, still conflict and do not warn.
+  for n in 521:529 600:530 601:530 602:530 603:530 604:530 700:531; do
+    lc check --issues "${n%%:*}" --files z.ts
+    [ "$status" -eq 3 ]; [ "$output" = "conflict: PR ${n##*:} covers issue ${n%%:*}" ]; [ -z "$stderr" ]
+  done
+  # add warns the same way and still claims the lane.
+  lc add --worktree wt-a --branch work/520-x --issues 520 --agent opus
+  [ "$status" -eq 0 ]; [[ "$stderr" == *"warning: PR 529 mentions #520 without closing it"* ]]
 }
 
 @test "lane-claim gives no verdict when open PRs cannot be read" {

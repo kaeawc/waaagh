@@ -240,7 +240,7 @@ STUB
 }
 
 @test "lane-claim reads open PRs over REST: body references, #N and files" {
-  echo '[{"number":45,"title":"Fix login crash (#12)","body":"","files":[{"path":"src/auth/login.ts"}],"headRefOid":"a"},
+  echo '[{"number":45,"title":"Fixes #12: login crash","body":"","files":[{"path":"src/auth/login.ts"}],"headRefOid":"a"},
          {"number":46,"title":"Docs","body":"Fixes #31","files":[{"path":"docs/a.md"}],"headRefOid":"b"}]' >"$FX/prs.json"
   touch "$FX/rest-mode"
   lc() { run "$SCRIPTS/lane-claim.sh" "$@" --repo o/r; }
