@@ -129,6 +129,82 @@ author() { (source "$SCRIPTS/_lib.sh" && orch_author); }
   [ "$(gh_calls)" = 4 ]
 }
 
+# orch_default_branch: the `gh api repos/...` default branch, cached per repo, host and hour (#518).
+branch_stub() {
+  cat >"$BATS_TEST_TMPDIR/bin/gh" <<STUB
+#!/usr/bin/env bash
+echo "\$*" >>"$BATS_TEST_TMPDIR/gh-calls"
+[ -f "$BATS_TEST_TMPDIR/gh-fail" ] && { echo 'HTTP 502' >&2; exit 1; }
+printf '{"default_branch":%s}\n' "\$(cat "$BATS_TEST_TMPDIR/branch")"
+STUB
+  chmod +x "$BATS_TEST_TMPDIR/bin/gh"
+  echo '"main"' >"$BATS_TEST_TMPDIR/branch"
+  export ORCHESTRATE_STATE_DIR="$BATS_TEST_TMPDIR/state"
+  unset ORCHESTRATE_DEFAULT_BRANCH_TTL GH_HOST
+}
+dbranch() { (set -o pipefail; source "$SCRIPTS/_lib.sh" && orch_default_branch "${1:-o/r}"); }
+
+@test "orch_default_branch asks gh once within the TTL and again once it expires" {
+  branch_stub
+  ORCHESTRATE_NOW=1000 run dbranch
+  [ "$status" = 0 ]
+  [ "$output" = main ]
+  echo '"trunk"' >"$BATS_TEST_TMPDIR/branch"
+  ORCHESTRATE_NOW=4599 run dbranch
+  [ "$output" = main ]
+  [ "$(gh_calls)" = 1 ]
+  [ "$(cat "$ORCHESTRATE_STATE_DIR/o__r/.default-branch")" = "1000 github.com main" ]
+  ORCHESTRATE_NOW=4600 run dbranch
+  [ "$output" = trunk ]
+  [ "$(gh_calls)" = 2 ]
+}
+
+@test "orch_default_branch with TTL 0 or a non-number always asks gh and writes nothing" {
+  branch_stub
+  ORCHESTRATE_DEFAULT_BRANCH_TTL=0 ORCHESTRATE_NOW=1000 run dbranch
+  ORCHESTRATE_DEFAULT_BRANCH_TTL=0 ORCHESTRATE_NOW=1001 run dbranch
+  [ "$output" = main ]
+  [ "$(gh_calls)" = 2 ]
+  ORCHESTRATE_DEFAULT_BRANCH_TTL=soon ORCHESTRATE_NOW=1002 run dbranch
+  [ "$(gh_calls)" = 3 ]
+  [ ! -e "$ORCHESTRATE_STATE_DIR" ]
+}
+
+@test "orch_default_branch misses the cache for another repo or host" {
+  branch_stub
+  ORCHESTRATE_NOW=1000 run dbranch
+  ORCHESTRATE_NOW=1001 run dbranch o/other
+  [ "$(gh_calls)" = 2 ]
+  GH_HOST=ghe.example.com ORCHESTRATE_NOW=1002 run dbranch
+  [ "$(gh_calls)" = 3 ]
+}
+
+@test "orch_default_branch never caches an empty or null answer" {
+  branch_stub
+  echo null >"$BATS_TEST_TMPDIR/branch"
+  ORCHESTRATE_NOW=1000 run dbranch
+  [ "$output" = null ]
+  [ ! -e "$ORCHESTRATE_STATE_DIR/o__r/.default-branch" ]
+  echo '""' >"$BATS_TEST_TMPDIR/branch"
+  ORCHESTRATE_NOW=1001 run dbranch
+  [ -z "$output" ]
+  [ ! -e "$ORCHESTRATE_STATE_DIR/o__r/.default-branch" ]
+  [ "$(gh_calls)" = 2 ]
+}
+
+@test "orch_default_branch returns nonzero on a gh failure and writes nothing; a failed write is no error" {
+  branch_stub
+  touch "$BATS_TEST_TMPDIR/gh-fail"
+  ORCHESTRATE_NOW=1000 run dbranch
+  [ "$status" != 0 ]
+  [ ! -e "$ORCHESTRATE_STATE_DIR" ]
+  rm "$BATS_TEST_TMPDIR/gh-fail"
+  touch "$ORCHESTRATE_STATE_DIR"
+  ORCHESTRATE_NOW=1001 run dbranch
+  [ "$status" = 0 ]
+  [ "$output" = main ]
+}
+
 @test "orch_iso gives jq's answer on both paths, including inputs printf reads differently (#112)" {
   source "$SCRIPTS/_lib.sh"
   for t in 0 1 86400 1764000000 -1 -2 -86400 0123 08 09 1.5; do
