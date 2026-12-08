@@ -453,6 +453,36 @@ decide_as() {
   decide "find $LANE -name x -exec rm {} \;"; allowed
 }
 
+@test "find -exec: a {} word with a suffix or prefix is read as each start and judged as a literal path (#527)" {
+  mkdir -p "$HOME/.ssh" "$LANE/build" "$LANE/src/a" "$T/out"
+  # hm stands in for a link to $HOME (the test's own temp $HOME, never the real one).
+  ln -s "$HOME" "$LANE/hm"
+  decide "find . -maxdepth 0 -exec rm -rf {}/hm/.ssh \;"; denied "rm -r ./hm/.ssh: protected path"
+  decide "find . -maxdepth 0 -exec grm -rf ./{}/hm/.ssh {} +"; denied "rm -r ./hm/.ssh: protected path"
+  decide "find . -maxdepth 0 -execdir rm -rf {}/hm/.ssh \;"; denied "protected path"
+  decide "find . -maxdepth 0 -exec mv {}/hm/.ssh $LANE/build/ \;"; denied "mv source ./hm/.ssh: protected path"
+  decide "find $LANE -maxdepth 0 -exec cp $LANE/build/x {}/hm/.ssh/ \;"; denied "writes outside the lane worktree"
+  # Under -mindepth N >= 1 the start itself is no match: a name below it (START/MATCH) is read.
+  decide "find . -mindepth 1 -exec rm -rf $T/out/{} \;"; denied "rm -r $T/out/./MATCH: outside the lane worktree"
+  decide "find $LANE/src -mindepth 1 -exec rm -rf {}/build \;"; allowed
+  # Pins: paths that stay in the lane; START itself is taken only by a {} or ./{} word.
+  decide "find $LANE -exec rm -rf {}/build \;"; allowed
+  decide "find $LANE/src -exec mv {} {}.bak \;"; allowed
+  decide "find $LANE/src -name '*.c' -exec cp {} {}.bak \;"; allowed
+  decide "find $LANE/src -execdir rm -rf ./{}/build {} +"; allowed
+  decide "find $LANE -exec rm -rf {}/build {} +"; denied "that is the lane worktree itself"
+  decide "find $LANE -exec rm -rf build \;"; denied "that is the lane worktree itself"
+  # At default depth a {} word is a match below the start too (START/MATCH): ../MATCH.bak.
+  decide "find .. -exec cp x {}.bak \;"; denied "cp ../MATCH.bak: writes outside the lane worktree"
+  decide "find .. -exec sh -c 'cp x \"\$1.bak\"' _ {} \;"; denied "cp $LANE/../MATCH.bak: writes outside the lane worktree"
+  decide "find $LANE/src -exec sh -c 'cp x \"\$1.bak\"' _ {} \;"; allowed
+  # {}/, {}// and {}/. are the match itself: rmdir and rm -d take the start as a bare {} does.
+  decide "find $LANE -maxdepth 0 -exec rmdir {}/ \;"; denied "find -exec rmdir $LANE: that is the lane worktree itself"
+  decide "find $LANE -maxdepth 0 -exec rm -d {}// \;"; denied "that is the lane worktree itself"
+  decide "find $LANE -maxdepth 0 -exec rm --dir ./{}/. \;"; denied "that is the lane worktree itself"
+  decide "find $LANE -exec rm --recursive {} +"; denied "find -exec rm $LANE: that is the lane worktree itself"
+}
+
 @test "find -exec leftovers: option values, install -d, --target prefixes, env and sh -c (#515)" {
   mkdir -p "$HOME/.ssh" "$LANE/build" "$LANE/out"
   : >"$LANE/f"
