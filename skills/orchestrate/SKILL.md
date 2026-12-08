@@ -292,6 +292,10 @@ counts at a later head only when every commit after R that is not on the base is
 made from update-branch (committer GitHub, a clean merge of the base); any other commit, a merge
 made by hand (a conflict resolution) included, holds the PR as `review:stale` until the new head
 is reviewed. The check is local git (`orch_review_covers` in `scripts/_lib.sh`), never the compare API.
+A local clean base merge is reshipped by `scripts/reship.sh`; after a hand resolution,
+`review-ledger.sh delta --pr N` compares the PR's own patch at both heads: `same` reships, `small
+<n>` gets a delta review of the interdiff and the conflict lane's "Kept from each side" list
+(`roles/review.md`), `large` or `unverified` a full review.
 
 **Concept brief** (Fable): the decision, constraints, options considered, what would change the
 answer. Ask for a verdict (ship / fix-first / rethink) with the deciding risk, under 300 words.

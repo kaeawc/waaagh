@@ -56,3 +56,12 @@ has() { grep -qF -- "$2" "$1" || { echo "missing in ${1#"$ROOT"/}: $2"; return 1
   has "$SKILL" "Agent call's \`model\`"
   has "$SKILL" "move it from Sonnet"
 }
+
+@test "#444: the conflict lane must report what it kept from each side; a delta review checks it" {
+  has "$D/roles/conflict-lane.md" "The report must include a **Kept from each side** section"
+  has "$D/roles/conflict-lane.md" "both sides' tests touching that"
+  has "$D/roles/review.md" "## Delta review (after a hand-resolved merge)"
+  has "$D/roles/review.md" "no test from either side touching the"
+  has "$SKILL" "\`review-ledger.sh delta --pr N\`"
+  has "$D/review-rounds.md" "\`review-ledger.sh delta --pr N\`"
+}

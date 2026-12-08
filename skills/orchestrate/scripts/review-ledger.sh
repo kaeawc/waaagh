@@ -19,6 +19,7 @@
 #        review-ledger.sh shipped  [--repo OWNER/REPO]
 #        review-ledger.sh rounds   [--pr N] [--min K] [--repo OWNER/REPO]
 #        review-ledger.sh list     [--pr N] [--repo OWNER/REPO]
+#        review-ledger.sh delta    --pr N [--head SHA] [--repo OWNER/REPO]
 #   record   append a verdict. A non-ship verdict also holds the PR (`hold.sh add --until
 #            review-ship`) unless it is held already; `ship` releases a hold whose condition is
 #            review-ship (`hold.sh release`) and leaves any other hold in place. `ship` is
@@ -59,6 +60,22 @@
 #            --head (ship, fix-first, rethink or incomplete), `-` without one: re-review only the
 #            delta from that head (../review-rounds.md).
 #   list    local only: every row (of one PR with --pr).
+#   delta    after a hand-made base merge (a conflict resolution), how far the PR's own change moved
+#            (#444), between the reviewed head R (the latest verdict, which must be ship recorded
+#            --head) and the current head H (--head, default the PR's head on GitHub), each against
+#            its merge base with origin/BASE (the PR's base branch). `same`: R's change replayed onto
+#            H's merge base (`git merge-tree --write-tree --merge-base`, git 2.40+) is exactly H's
+#            tree; reship. Otherwise a line interdiff per changed file (=== <file>, then `diff` of
+#            the lines each patch adds or removes, a changed line counted once; when those match but
+#            sit elsewhere or in other context, the hunks with positions and context, one per hunk,
+#            at least 1): `small <n>` when n <= ORCHESTRATE_DELTA_SMALL (default 10, base 10) and
+#            the interdiff, for a delta review (roles/review.md); else `large` and the interdiff.
+#            A different set of changed files, a differing binary file, or a change that does not
+#            replay (older git) is `large` and a reason line. Never `small 0`. Git runs at the
+#            repository's top (ORCHESTRATE_GIT_DIR, default .) with literal pathspecs; BASE and the
+#            head are fetched as reship.sh does. Anything unreadable (no ship verdict or no --head
+#            on it, the PR, a fetch, a commit, a merge base, an empty patch for a listed file)
+#            prints `unverified: PR N: <why>` and exits 8, never `same`.
 # The ledger is <state dir>/reviews.tsv, one row per verdict: iso  pr  verdict  head  note
 # [session] (head and note `-` when not given; the session only on repairing and repaired rows).
 # Rows are only appended; never edit the file by hand.
@@ -66,6 +83,7 @@
 #       | 5 a write failed (ledger or hold) | 6 refused: a repair is in flight, or an incomplete
 #       ship verdict (recorded as `incomplete`, which holds the PR)
 #       | 7 settle: a PR's comments could not be read (its repair stays in flight)
+#       | 8 delta: unverified (see delta)
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
 case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esac
@@ -76,7 +94,7 @@ orch_gh_priority normal
 usage() { orch_usage >&2; exit 2; }
 cmd=${1:-}
 case "$cmd" in
-  record | fix | repair | repaired | settle | inflight | latest | blocked | shipped | rounds | list) shift ;;
+  record | fix | repair | repaired | settle | inflight | latest | blocked | shipped | rounds | list | delta) shift ;;
   -h | --help) orch_usage; exit 0 ;;
   *) usage ;;
 esac
@@ -98,6 +116,7 @@ case "$cmd" in
   record | fix | repair | repaired | latest) [[ "$pr" =~ ^[0-9]+$ ]] || usage ;;
   list | settle | inflight) [[ -z "$pr" || "$pr" =~ ^[0-9]+$ ]] || usage ;;
   rounds) [[ (-z "$pr" || "$pr" =~ ^[0-9]+$) && "$min" =~ ^[1-9][0-9]*$ ]] || usage ;;
+  delta) [[ "$pr" =~ ^[0-9]+$ && "$head" =~ ^([0-9a-f]{7,40})?$ ]] || usage ;;
 esac
 if [[ "$cmd" == record ]]; then
   case "$verdict" in
@@ -112,6 +131,8 @@ case "$cmd" in fix) verdict=fixing ;; repair) verdict=repairing ;; repaired) ver
 # Validated only for record: a bad global value must not turn `latest` into "ledger unreadable".
 post=${ORCHESTRATE_REVIEW_POST:-off}
 [[ "$cmd" != record ]] || case "$post" in off | comment) ;; *) echo "review-ledger.sh: ORCHESTRATE_REVIEW_POST must be off or comment" >&2; exit 2 ;; esac
+small=${ORCHESTRATE_DELTA_SMALL:-10}
+[[ "$cmd" != delta || "$small" =~ ^[0-9]{1,9}$ ]] || { echo "review-ledger.sh: ORCHESTRATE_DELTA_SMALL must be a whole number" >&2; exit 2; }
 
 # incomplete_ship FILE -> why a ship verdict's findings file is incomplete, or nothing (#211): it
 # must declare `input-meaning: changed|unchanged`; `changed` needs a callers section with an entry.
@@ -217,7 +238,79 @@ post_review() {
   rm -f "$body"
 }
 
+# dgit ARGS: git at the repository's top, paths unquoted and every pathspec literal (#444).
+dgit() { git -C "$top" -c core.quotePath=false --literal-pathspecs "$@"; }
+# delta_patch FROM TO FILE: FILE's patch FROM..TO, the same whatever the user's diff config.
+delta_patch() { dgit diff --no-color --no-ext-diff --no-textconv --no-renames --binary --src-prefix=a/ --dst-prefix=b/ "$1" "$2" -- "$3"; }
+# delta_body [own]: a one-file patch without its file header (diff --git, index, ---, +++ before
+# the first @@; mode lines stay), so a content line starting `-- ` or `++ ` is kept. With `own`,
+# also without hunk headers and context: only the lines the patch adds or removes.
+delta_body() {
+  awk -v own="${1:-}" '/^diff --git / { h = 1; next } h && /^@@/ { h = 0 } h && /^(index |--- |\+\+\+ )/ { next }
+    own != "" && !h && /^(@@| )/ { next } { print }'
+}
+# delta_count: changed lines in `diff` output, a changed line once (max of its two sides per hunk).
+delta_count() {
+  awk 'function span(s, b) { return split(s, b, ",") == 2 ? b[2] - b[1] + 1 : 1 }
+    /^[0-9]/ { split($0, x, /[acd]/); op = substr($0, length(x[1]) + 1, 1); l = span(x[1]); r = span(x[2])
+      if (op == "a") n += r; else if (op == "d") n += l; else n += (l > r ? l : r) }
+    END { print n + 0 }'
+}
+unverified() { echo "unverified: PR $pr: $*"; exit 8; }
+large() { printf 'large\n%s\n' "$*"; exit 0; }
+
 case "$cmd" in
+  delta)
+    row=$(rows "$pr" | tail -n 1)
+    [[ -n "$row" ]] || unverified "no review verdict recorded"
+    IFS=$'\t' read -r _ _ dv dr _ <<<"$row"
+    [[ "$dv" == ship ]] || unverified "the latest verdict is $dv, not ship"
+    [[ "$dr" != - ]] || unverified "the ship verdict was recorded without --head"
+    info=$("$here/gh-read.sh" --tries 3 --json -- api "repos/$repo/pulls/$pr" 2>/dev/null) || unverified "the PR could not be read"
+    base=$(jq -r '.base.ref // empty' <<<"$info")
+    [[ -n "$head" ]] || head=$(jq -r '.head.sha // empty' <<<"$info")
+    [[ -n "$base" && -n "$head" ]] || unverified "the PR's base or head could not be read"
+    gd=${ORCHESTRATE_GIT_DIR:-.}
+    top=$(git -C "$gd" rev-parse --show-toplevel 2>/dev/null) || unverified "$gd is not in a git work tree"
+    dgit fetch -q origin "+refs/heads/$base:refs/remotes/origin/$base" </dev/null >/dev/null 2>&1 || unverified "origin/$base could not be fetched into $top"
+    dgit cat-file -e "$head^{commit}" 2>/dev/null || dgit fetch -q origin "refs/pull/$pr/head" </dev/null >/dev/null 2>&1 || true
+    r=$(dgit rev-parse -q --verify "$dr^{commit}" 2>/dev/null) || unverified "the reviewed head ${dr:0:9} is not in $top"
+    h=$(dgit rev-parse -q --verify "$head^{commit}" 2>/dev/null) || unverified "the head ${head:0:9} is not in $top"
+    if [[ "$r" == "$h" ]]; then echo same; exit 0; fi
+    mr=$(dgit merge-base "$r" "refs/remotes/origin/$base" 2>/dev/null) || unverified "${r:0:9} has no merge base with origin/$base"
+    mh=$(dgit merge-base "$h" "refs/remotes/origin/$base" 2>/dev/null) || unverified "${h:0:9} has no merge base with origin/$base"
+    # same: the reviewed change (mr..r) replayed onto the new base (mh) is exactly the new head's
+    # tree. A conflict, a different tree or a git older than 2.40 (no --merge-base) is never same.
+    tree=$(dgit merge-tree --write-tree --merge-base "$mr" "$mh" "$r" 2>/dev/null) || tree=""
+    if [[ -n "$tree" && "${tree%%$'\n'*}" == "$(dgit rev-parse "$h^{tree}")" ]]; then echo same; exit 0; fi
+    # The changed files of each side, NUL-separated and compared as hex: any name, any bytes.
+    fr=$(dgit diff -z --name-only --no-renames "$mr" "$r" | od -An -tx1 | tr -d ' \n') || unverified "git diff ${mr:0:9}..${r:0:9} failed"
+    fh=$(dgit diff -z --name-only --no-renames "$mh" "$h" | od -An -tx1 | tr -d ' \n') || unverified "git diff ${mh:0:9}..${h:0:9} failed"
+    [[ "$fr" == "$fh" ]] || large "the PR changes a different set of files at ${r:0:9} and ${h:0:9}"
+    n=0 inter=""
+    while IFS= read -r -d '' f; do
+      pa=$(delta_patch "$mr" "$r" "$f") || unverified "git diff of $f failed"
+      pb=$(delta_patch "$mh" "$h" "$f") || unverified "git diff of $f failed"
+      [[ -n "$pa" && -n "$pb" ]] || unverified "$f is listed as changed but its patch is empty"
+      ba=$(delta_body <<<"$pa") bb=$(delta_body <<<"$pb")
+      [[ "$ba" != "$bb" ]] || continue
+      if grep -qE '^(GIT binary patch|Binary files )' <<<"$pa$pb"; then large "binary file $f differs"; fi
+      d=$(diff <(delta_body own <<<"$pa") <(delta_body own <<<"$pb")) || true
+      if [[ -n "$d" ]]; then
+        n=$((n + $(delta_count <<<"$d"))) inter+="=== $f"$'\n'"$d"$'\n'
+      else
+        # The same lines in another place or context: the hunks with their positions and context,
+        # counted as every line the patch adds or removes (they all moved; at least 1), never 0, and
+        # those lines are shown too, so a moved block is read, not just its new position.
+        d=$(diff <(printf '%s\n' "$ba") <(printf '%s\n' "$bb")) || true
+        o=$(delta_body own <<<"$pb")
+        m=$(grep -c '^[-+]' <<<"$o") || m=1
+        n=$((n + m)) inter+="=== $f (same lines, other place or context)"$'\n'"$d"$'\n'"--- the lines that moved:"$'\n'"$o"$'\n'
+      fi
+    done < <(dgit diff -z --name-only --no-renames "$mr" "$r")
+    [[ -n "$inter" ]] || large "every file's patch is the same, but the reviewed change does not replay onto ${mh:0:9} to ${h:0:9}'s tree (git merge-tree --merge-base needs git 2.40+)"
+    if ((n <= 10#$small)); then printf 'small %s\n%s' "$n" "$inter"; else printf 'large\n%s' "$inter"; fi
+    ;;
   latest)
     # One awk: rows' filter and the last row (#112); no ledger, no row.
     row=""

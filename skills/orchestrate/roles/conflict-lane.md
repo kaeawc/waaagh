@@ -22,5 +22,8 @@ Resolution:
 - Verification: no markers remain; the suites for the conflicted files by explicit list; the
   repo's format, typecheck and lint gates.
 
-Report (under 200 words): per file, how each hunk was resolved and what each side contributed;
-verification output; anything incompatible; the model as run.
+Report (under 250 words): per file, how each hunk was resolved; verification output; anything
+incompatible; the model as run. The report must include a **Kept from each side** section, the
+list a delta review checks (`review.md`): per conflicted file, the behaviours kept from the PR
+and the behaviours kept from `{{BASE}}`, and a line confirming that both sides' tests touching that
+file still exist (name them), or naming any that do not.

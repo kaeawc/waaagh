@@ -72,6 +72,16 @@ is a blocker finding with `regression: yes`. A focused brief ("check X, Y, Z") d
 section to the changed lines. A `ship` verdict without the section, when the meaning changed, is
 incomplete: the ledger records it as `incomplete` and the PR stays held.
 
+## Delta review (after a hand-resolved merge)
+
+When the coordinator sends a delta review (`review-ledger.sh delta` printed `small <n>` for a PR
+reviewed `ship` before a conflict resolution), your prompt gives the interdiff and the conflict
+lane's **Kept from each side** list. Review only that: each listed behaviour from both sides is
+present at the new head, the interdiff matches the list, and no test from either side touching the
+conflicted files was removed or weakened (compare the test files at the reviewed head, on the
+base branch and at the new head). A missing behaviour or test is a blocker with
+`regression: yes`.
+
 ## Verdict
 
 Write the findings to the findings path in your prompt, then reply in under 250 words with a
