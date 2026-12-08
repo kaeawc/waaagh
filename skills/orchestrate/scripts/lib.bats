@@ -29,7 +29,8 @@ gh_calls() { if [ -f "$BATS_TEST_TMPDIR/gh-calls" ]; then wc -l <"$BATS_TEST_TMP
 }
 
 @test "orch_repo reads a single github.com remote from git, with no gh call, in every URL form" {
-  for url in https://github.com/o/r.git https://github.com/o/r git@github.com:o/r.git ssh://git@github.com/o/r.git; do
+  for url in https://github.com/o/r.git https://github.com/o/r git@github.com:o/r.git ssh://git@github.com/o/r.git \
+    https://github.com/o/r/ ssh://git@github.com:22/o/r.git https://x-access-token:T@github.com/o/r.git; do
     git -C "$CO" remote remove origin 2>/dev/null || true
     git -C "$CO" remote add origin "$url"
     run repo_in

@@ -68,10 +68,10 @@ hrc=0; hold=$(orch_hold_of "$repo" "$pr") || hrc=$?
 ((hrc != 2)) || { echo "reship.sh: the hold file could not be read" >&2; exit 4; }
 [[ "$hold" != *"until:review-ship "* ]] || refuse "a review-ship hold asks for a fresh review ($hold)"
 
-git -C "$d" fetch -q origin "+refs/heads/$base:refs/remotes/origin/$base" </dev/null >/dev/null 2>&1 ||
+orch_git_net -C "$d" fetch -q origin "+refs/heads/$base:refs/remotes/origin/$base" </dev/null >/dev/null 2>&1 ||
   { echo "reship.sh: origin/$base could not be fetched into $d; nothing recorded" >&2; exit 4; }
 git -C "$d" cat-file -e "$head^{commit}" 2>/dev/null ||
-  git -C "$d" fetch -q origin "refs/pull/$pr/head" </dev/null >/dev/null 2>&1 || true
+  orch_git_net -C "$d" fetch -q origin "refs/pull/$pr/head" </dev/null >/dev/null 2>&1 || true
 r=$(git -C "$d" rev-parse -q --verify "$reviewed^{commit}" 2>/dev/null) || refuse "${reviewed:0:9} is not in $d"
 h=$(git -C "$d" rev-parse -q --verify "$head^{commit}" 2>/dev/null) || refuse "${head:0:9} is not in $d"
 if [[ "$r" == "$h" ]]; then echo "covered #$pr ${h:0:9}: same head"; exit 0; fi

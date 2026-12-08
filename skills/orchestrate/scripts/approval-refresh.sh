@@ -277,7 +277,7 @@ if [[ "$dry" == yes ]]; then
   exit 0
 fi
 
-git -C "$repo_dir" fetch -q origin "$head" "$base" 2>/dev/null || fail "git fetch origin $head $base failed"
+orch_git_net -C "$repo_dir" fetch -q origin "$head" "$base" 2>/dev/null || fail "git fetch origin $head $base failed"
 tip=$(git -C "$repo_dir" rev-parse "origin/$head")
 [[ "$tip" == "$psha" ]] || fail "origin/$head is ${tip:0:9}, not the PR head ${psha:0:9}: the PR moved, rerun"
 if [[ -n "$wt" ]]; then

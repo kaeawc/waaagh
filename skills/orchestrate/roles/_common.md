@@ -23,7 +23,8 @@
    and name the rest in your report; never kill one you did not start.
 6. Use `git -C <worktree>` for every git command. Never loop git commands over a shell variable
    holding a list: the shell may be zsh, where `$var` does not word-split, and the command will
-   run in the wrong checkout. Never edit a running shell script in place; write it beside and `mv`.
+   run in the wrong checkout. Run multi-step shell as `bash -c '...'` or a bash script, never as a
+   zsh one-liner, and quote every list expansion (#442). Never edit a running shell script in place; write it beside and `mv`.
    Work only in the checkout or worktree your prompt names. `{{FORBIDDEN}}` is the orchestrator's
    own checkout: you may start there, but never edit, check out, pull, commit, stash or build in it;
    your first write is in your own worktree (the lane-safety hook refuses the rest, #218). Never touch another lane's worktree,

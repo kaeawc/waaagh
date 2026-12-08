@@ -93,6 +93,31 @@ to say ADMIT, takes the slots again and runs CMD once more, logging each step. A
 timeout on a calm host, a load that never drops and any other failure end with CMD's own exit
 status and are triaged as above (#445).
 
+## A git network op timed out: look for an auth prompt or an agent approval first
+
+A `git fetch`, `push` or `ls-remote` that hangs is usually waiting for a person, not a slow network:
+an ssh passphrase, a host-key question, or an ssh agent asking for an approval (a 1Password
+`IdentityAgent` certificate-signing prompt). Do not retry it as it is. The scripts run git through
+`orch_git_net` (`_lib.sh`):
+- ssh prompts are refused (`GIT_TERMINAL_PROMPT=0`, ssh `-o BatchMode=yes` when neither
+  `GIT_SSH_COMMAND` nor `GIT_SSH` is set; a set one is used as given) and the reason follows git's
+  stderr as `orch_git_net: prompt-refused: <line>`;
+- BatchMode does not stop an agent's approval prompt, so every call also has a time limit,
+  `ORCHESTRATE_GIT_NET_TIMEOUT` seconds (default 90, 0 = none), ending with exit 124 and
+  `orch_git_net: timed-out after Ns: an ssh agent or credential helper may be waiting for an approval`.
+  A push that runs a pre-push hook gets `ORCHESTRATE_GIT_NET_HOOK_TIMEOUT` instead (default 1800 s, 0 = none) unless that variable is set.
+
+Approve or unlock the agent, fix the credential, or point the repo at HTTPS in
+`<state dir>/git-net.env`. That file is data, never sourced: `KEY=value` lines (blank lines and `#`
+comments skipped, one pair of surrounding quotes dropped, no expansion) of `GIT_CONFIG_KEY_<n>` and
+`GIT_CONFIG_VALUE_<n>` pairs whose key is `url.<base>.insteadOf` or `url.<base>.pushInsteadOf`; any
+other line or key is warned about and ignored, so the file cannot run a command (it may come from a
+state store other machines write to). To change the ssh command, set `GIT_SSH_COMMAND` in the
+caller's environment instead. An HTTPS override: `GIT_CONFIG_COUNT=1`,
+`GIT_CONFIG_KEY_0=url.https://github.com/.insteadOf`, `GIT_CONFIG_VALUE_0=git@github.com:`. A bare
+`git` command run by hand has no such guard: set `GIT_TERMINAL_PROMPT=0` and
+`GIT_SSH_COMMAND='ssh -o BatchMode=yes'`, and bound it with a timeout (#442).
+
 ## Check domains
 
 `<state dir>/check-domains` maps check names to the paths they are about, one line per check:

@@ -54,7 +54,9 @@ if [[ "${1:-}" == --refresh ]]; then
   # Out of every worktree first: a refresh working inside one would keep that tree "busy".
   cd "$common" || exit 0
   if [[ "${ORCHESTRATE_WT_REPORT_FETCH:-1}" != 0 ]]; then
-    GIT_TERMINAL_PROMPT=0 git -C "$dir" fetch -q origin </dev/null >/dev/null 2>&1 || true
+    # shellcheck source=_lib.sh
+    source "$here/_lib.sh" || exit 0
+    orch_git_net -C "$dir" fetch -q origin </dev/null >/dev/null 2>&1 || true
   fi
   # --pr-closed when the repository can be told (one gh read per otherwise-removable tree), else
   # the local proofs only. Through orch_run, so a test can stub wt-cleanup.sh (#233).

@@ -92,8 +92,7 @@ orch_repo() {
   local urls slug
   if urls=$(git config --get-regexp '^remote\..*\.url$' 2>/dev/null) && [[ -n "$urls" && "$urls" != *$'\n'* ]] &&
     ! git config --get-regexp '^remote\..*\.gh-resolved$' >/dev/null 2>&1; then
-    slug=$(sed -nE 's#^[^ ]+ (https://|ssh://)?(git@)?github\.com[:/]([^/]+/[^/]+)$#\3#p' <<<"$urls")
-    slug=${slug%.git}
+    _orch_url_slug_into slug "${urls#* }"
     if [[ "$slug" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then echo "$slug"; return; fi
   fi
   gh repo view --json nameWithOwner | jq -r .nameWithOwner
@@ -167,6 +166,120 @@ orch_state_dir_into() {
   orch_state_root_into _orch_sdr
   printf -v "$1" '%s' "$_orch_sdr/${2//\//__}"
   if [[ ! -d "$_orch_sdr/${2//\//__}" ]]; then mkdir -p "$_orch_sdr/${2//\//__}" || true; fi
+}
+
+# orch_git_net GIT-ARGS...: `git GIT-ARGS` for a network operation (fetch, push, pull, ls-remote)
+# that must never wait for a person (#442).
+# - GIT_TERMINAL_PROMPT=0 always. When neither GIT_SSH_COMMAND nor GIT_SSH is set, GIT_SSH_COMMAND
+#   becomes core.sshCommand (else `ssh`) plus ` -o BatchMode=yes`; a set one is used exactly as given.
+# - A time limit: ORCHESTRATE_GIT_NET_TIMEOUT seconds (default 90; 0 = none), through orch_timeout,
+#   which stops git with everything it started. BatchMode does not stop an ssh agent that waits for
+#   an approval (a 1Password IdentityAgent prompt); the limit does. On timeout it prints
+#   `orch_git_net: timed-out after Ns: ...` on stderr and returns 124. A push that will run a
+#   pre-push hook gets ORCHESTRATE_GIT_NET_HOOK_TIMEOUT instead (default 1800; 0 = none) unless
+#   ORCHESTRATE_GIT_NET_TIMEOUT is set: a gate can take longer than any network wait.
+# - The optional per-repo <state root>/OWNER__REPO/git-net.env (the repo is ORCHESTRATE_REPO, else
+#   read from origin's URL of `-C DIR` or the cwd, with no gh call) is data, never sourced:
+#   `KEY=value` lines (an optional `export `, blank lines and # comments skipped, one pair of
+#   surrounding quotes dropped, no expansion) of GIT_CONFIG_KEY_<n>/GIT_CONFIG_VALUE_<n> pairs whose
+#   key is url.<base>.insteadOf or url.<base>.pushInsteadOf (an HTTPS remote override); any other
+#   line or key gets one warning on stderr and is ignored, so the file cannot run a command. Its
+#   values reach git, never the caller.
+# stdout passes through unbuffered; stderr streams live and, when git failed on an auth or prompt
+# refusal, one more line follows it: `orch_git_net: prompt-refused: <first such stderr line>`.
+# Exit: git's own status, or 124 on the time limit. No temp file outlives the call: stderr is kept
+# in an unlinked one.
+orch_git_net() {
+  local dir="" slug="" envf="" url
+  if [[ "${1:-}" == -C && $# -ge 2 ]]; then dir=$2; fi
+  slug=${ORCHESTRATE_REPO:-}
+  if [[ -z "$slug" ]]; then
+    url=$(git ${dir:+-C "$dir"} config --get remote.origin.url 2>/dev/null) || url=""
+    _orch_url_slug_into slug "$url"
+  fi
+  if [[ "$slug" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+    orch_state_root_into envf
+    envf="$envf/${slug//\//__}/git-net.env"
+  fi
+  # A subshell: the env file's values and the fds stay here; no caller `set -eu` can cancel git.
+  (
+    set +eu
+    secs=${ORCHESTRATE_GIT_NET_TIMEOUT:-90}
+    [[ "$secs" =~ ^[0-9]+$ ]] || secs=90
+    if [[ -n "$envf" && -f "$envf" ]]; then _orch_git_net_env <"$envf"; fi
+    export GIT_TERMINAL_PROMPT=0
+    if [[ -z "${GIT_SSH_COMMAND:-}${GIT_SSH:-}" ]]; then
+      sshc=$(git ${dir:+-C "$dir"} config --get core.sshCommand 2>/dev/null) || sshc=ssh
+      export GIT_SSH_COMMAND="$sshc -o BatchMode=yes"
+    fi
+    sub=$1
+    [[ -z "$dir" ]] || sub=${3:-}
+    if [[ "$sub" == push && " $* " != *" --no-verify "* && -z "${ORCHESTRATE_GIT_NET_TIMEOUT:-}" ]]; then
+      hook=$(git ${dir:+-C "$dir"} rev-parse --git-path hooks/pre-push 2>/dev/null)
+      [[ -z "$hook" || "$hook" == /* ]] || hook="${dir:-.}/$hook"
+      [[ ! -x "$hook" ]] || secs=${ORCHESTRATE_GIT_NET_HOOK_TIMEOUT:-1800}
+    fi
+    err=$(mktemp "${TMPDIR:-/tmp}/orch-git-net.XXXXXX") || { echo "orch_git_net: mktemp failed" >&2; exit 1; }
+    # fd 3 writes and fd 4 reads the stderr copy; the name goes at once, so a kill leaves nothing.
+    # shellcheck disable=SC2094  # one write and one read descriptor on purpose
+    exec 3>"$err" 4<"$err" 5>&1
+    rm -f "$err"
+    # git's stderr goes through tee (live, to stderr and the copy); its stdout straight to fd 5.
+    {
+      if ((secs > 0)); then orch_timeout "$secs" git "$@"; else git "$@"; fi
+    } 2>&1 1>&5 5>&- 3>&- 4>&- | tee /dev/fd/3 >&2
+    rc=${PIPESTATUS[0]}
+    if ((rc == 124 && secs > 0)); then
+      echo "orch_git_net: timed-out after ${secs}s: an ssh agent or credential helper may be waiting for an approval (see failure-triage.md)" >&2
+    elif ((rc != 0)); then
+      line=$(grep -m1 -iE 'terminal prompts disabled|could not read (Username|Password)|Host key verification failed|Permission denied \(|BatchMode|Authentication failed|no tty present' <&4)
+      [[ -z "$line" ]] || echo "orch_git_net: prompt-refused: $line" >&2
+    fi
+    exit "$rc"
+  )
+}
+# _orch_git_net_env < FILE: export the url.<base>.insteadOf and url.<base>.pushInsteadOf pairs of a
+# git-net.env (see orch_git_net) as GIT_CONFIG_KEY_<n>/GIT_CONFIG_VALUE_<n>, after any the caller
+# set; warn once per other line or key. Never evaluates a value, and admits no key that runs a
+# command (core.sshCommand, GIT_SSH_COMMAND, a credential helper): the file may come from a state
+# store that other machines write to.
+_orch_git_net_env() {
+  local l k v n=0 i c=${GIT_CONFIG_COUNT:-0} keys=() vals=()
+  [[ "$c" =~ ^[0-9]+$ ]] || c=0
+  while IFS= read -r l || [[ -n "$l" ]]; do
+    n=$((n + 1))
+    l=${l%$'\r'}
+    l=${l#"${l%%[![:space:]]*}"}
+    [[ -n "$l" && "$l" != \#* ]] || continue
+    l=${l#export }
+    k=${l%%=*} v=${l#*=}
+    if [[ "$l" != *=* || ! "$k" =~ ^GIT_CONFIG_(COUNT|(KEY|VALUE)_[0-9]+)$ ]]; then
+      echo "orch_git_net: git-net.env line $n ignored: only GIT_CONFIG_COUNT, GIT_CONFIG_KEY_<n> and GIT_CONFIG_VALUE_<n> are read" >&2
+      continue
+    fi
+    if [[ ${#v} -ge 2 && ( "$v" == \"*\" || "$v" == \'*\' ) ]]; then v=${v:1:${#v}-2}; fi
+    case "$k" in
+      GIT_CONFIG_KEY_*) keys[10#${k##*_}]=$v ;;
+      GIT_CONFIG_VALUE_*) vals[10#${k##*_}]=$v ;;
+      *) : ;; # the count is recomputed from the pairs kept
+    esac
+  done
+  for i in "${!keys[@]}"; do
+    if [[ "${keys[i]}" =~ ^[Uu][Rr][Ll]\..+\.([Pp][Uu][Ss][Hh])?[Ii][Nn][Ss][Tt][Ee][Aa][Dd][Oo][Ff]$ && -n "${vals[i]+set}" ]]; then
+      export "GIT_CONFIG_KEY_$c=${keys[i]}" "GIT_CONFIG_VALUE_$c=${vals[i]}"
+      c=$((c + 1))
+    else
+      echo "orch_git_net: git-net.env key ${keys[i]} ignored: only url.<base>.insteadOf and url.<base>.pushInsteadOf, each with its value, are read" >&2
+    fi
+  done
+  ((c == 0)) || export GIT_CONFIG_COUNT=$c
+}
+# _orch_url_slug_into VAR URL: VAR=OWNER/REPO of a github.com remote URL (https with or without
+# credentials, ssh:// with or without a port, scp-like git@), a trailing / or .git dropped; else "".
+_orch_url_slug_into() {
+  local _orch_u=${2%/} _orch_s="" _orch_re='^(https://([^@/]*@)?|ssh://([^@/]*@)?|git@)?github\.com(:[0-9]+)?[:/]([^/]+)/([^/]+)$'
+  if [[ "$_orch_u" =~ $_orch_re ]]; then _orch_s="${BASH_REMATCH[5]}/${BASH_REMATCH[6]}"; _orch_s=${_orch_s%.git}; fi
+  printf -v "$1" '%s' "$_orch_s"
 }
 
 # orch_conf_get FILE KEY: the value of the last `KEY=value` line in a per-repo config file (the
@@ -337,9 +450,9 @@ orch_review_covers() {
   local d=$1 pr=$2 r=$3 h=$4 base=$5 c ps cn ce after
   [[ "$r" != "$h" ]] || return 0
   [[ -n "$base" ]] || { echo "cannot verify: no base branch"; return 1; }
-  git -C "$d" fetch -q origin "+refs/heads/$base:refs/remotes/origin/$base" </dev/null >/dev/null 2>&1 || true
+  orch_git_net -C "$d" fetch -q origin "+refs/heads/$base:refs/remotes/origin/$base" </dev/null >/dev/null 2>&1 || true
   git -C "$d" cat-file -e "$h^{commit}" 2>/dev/null ||
-    git -C "$d" fetch -q origin "refs/pull/$pr/head" </dev/null >/dev/null 2>&1 || true
+    orch_git_net -C "$d" fetch -q origin "refs/pull/$pr/head" </dev/null >/dev/null 2>&1 || true
   r=$(git -C "$d" rev-parse -q --verify "$r^{commit}" 2>/dev/null) || { echo "cannot verify: ${3:0:9} is not in $d"; return 1; }
   h=$(git -C "$d" rev-parse -q --verify "$h^{commit}" 2>/dev/null) || { echo "cannot verify: ${4:0:9} is not in $d"; return 1; }
   [[ "$r" != "$h" ]] || return 0
