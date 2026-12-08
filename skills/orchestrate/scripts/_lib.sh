@@ -48,10 +48,26 @@ orch_timeout() {
   shift
   "$@" &
   pid=$!
-  { sleep "$secs"; _orch_kill_tree "$pid"; } >/dev/null 2>&1 &
+  # The watchdog runs its sleep as a child it waits on, with a TERM trap that kills and reaps that
+  # sleep: `kill "$wd"` below would otherwise leave the sleep orphaned for the full SECONDS (#476).
+  # A TERM between `sleep &` and `s=$!` finds `s` empty but `$!` already the sleep's PID; before
+  # the sleep starts, the subshell's `$!` is still the parent's, the command's PID, which is never
+  # signalled from here. Once the sleep is reaped the trap only exits, so it never signals a PID
+  # that may have been reused. The parent stops the watchdog with its whole tree: on bash 3.2 a
+  # TERM landing just before `wait` blocks is not run until the wait ends, which would otherwise
+  # stall the caller for the full SECONDS.
+  {
+    s=""
+    trap '[ -n "$s" ] || s=$!; [ "$s" = "$pid" ] || { kill "$s" || :; wait "$s"; } 2>/dev/null; exit 0' TERM
+    sleep "$secs" &
+    s=$!
+    wait "$s"
+    trap 'exit 0' TERM
+    _orch_kill_tree "$pid"
+  } >/dev/null 2>&1 &
   wd=$!
   wait "$pid" 2>/dev/null || rc=$?
-  kill "$wd" 2>/dev/null || true
+  _orch_kill_tree "$wd"
   wait "$wd" 2>/dev/null || true
   if ((rc == 143)); then return 124; fi
   return "$rc"
