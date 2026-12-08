@@ -593,11 +593,15 @@ decide_as() {
   decide "find . -name '*.json' -exec sh -c 'jq . \"\$1\" > \"\$1.tmp\" && mv \"\$1.tmp\" \"\$1\"' _ {} \;"; allowed
   decide "find $LANE/. -name x -exec sh -c 'cp \"\$1\" \"\$1.bak\"' _ {} \;"; allowed
   # Round 2: a long script is counted without a quadratic bash 3.2 substitution: decided fast.
-  local long="" t0 i
-  for i in $(seq 200); do long+="echo \"\$1\" aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; "; done
+  # Under bashcov (xtrace) every hook line is traced, and since #527 each start is judged twice:
+  # half the script and twice the bound there keep the check (a quadratic count still blows it)
+  # inside the hook's own deadline on a loaded runner (#548).
+  local long="" t0 i n=200 cap=4
+  if [[ ":${SHELLOPTS:-}:" == *:xtrace:* ]]; then n=100 cap=8; fi
+  for i in $(seq "$n"); do long+="echo \"\$1\" aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; "; done
   t0=$SECONDS
   decide "find . -exec sh -c '$long' _ {} \;"; allowed
-  ((SECONDS - t0 < 4)) || { echo "a ${#long}-byte script took $((SECONDS - t0))s"; return 1; }
+  ((SECONDS - t0 < cap)) || { echo "a ${#long}-byte script took $((SECONDS - t0))s"; return 1; }
   # F4: the script follows the shell's options, `--` and -o OPT included, alone and under find.
   decide "bash -c -- 'rm -rf ~/.ssh'"; denied "rm -r ~/.ssh: protected path"
   decide "bash -O extglob -c 'rm -rf ~/.ssh'"; denied "rm -r ~/.ssh: protected path"
