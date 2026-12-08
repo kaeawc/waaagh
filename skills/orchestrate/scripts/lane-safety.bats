@@ -453,6 +453,145 @@ decide_as() {
   decide "find $LANE -name x -exec rm {} \;"; allowed
 }
 
+@test "find -exec leftovers: option values, install -d, --target prefixes, env and sh -c (#515)" {
+  mkdir -p "$HOME/.ssh" "$LANE/build" "$LANE/out"
+  : >"$LANE/f"
+  # The separate value of a BSD install option, or of a shortened GNU long option, is no path under
+  # -execdir, as it is no path alone.
+  decide "install -B .bak $LANE/build/x $LANE/out/"; allowed
+  decide "find $LANE/build -execdir install -B .bak {} $LANE/out/ \;"; allowed
+  decide "find $LANE/build -execdir install -f uchg -h sha256 -N db -T t -l h -M log -o root {} $LANE/out/ \;"; allowed
+  decide "find $LANE/build -execdir cp --suf .bak {} $LANE/out/ \;"; allowed
+  decide "find $LANE/build -execdir install --mo 644 --own root {} $LANE/out/ \;"; allowed
+  decide "find $LANE/build -execdir install --mode=644 {} $LANE/out/ \;"; allowed
+  decide "find $LANE/build -execdir install -B ../x {} ../out/ \;"; denied "find -execdir install ../out/: it runs in each match's directory"
+  # install -d (--directory, or a prefix) makes every operand a directory: each one is judged.
+  decide "install -d $HOME/.ssh/x $LANE/y"; denied "install -d $HOME/.ssh/x: writes outside the lane worktree"
+  decide "install -dm 755 $LANE/a $HOME/.ssh/b"; denied "install -d $HOME/.ssh/b: writes outside the lane worktree"
+  decide "install --dir $HOME/.ssh/x $LANE/y"; denied "install -d $HOME/.ssh/x"
+  decide "install -d -D $HOME/.ssh/x $LANE/y"; denied "install -d $HOME/.ssh/x"
+  decide "install -d $LANE/a $LANE/b"; allowed
+  decide "find $LANE/build -exec install -d $HOME/.ssh/x {} \;"; denied "install -d $HOME/.ssh/x"
+  decide "find $HOME/.ssh -exec install -d {}/x \;"; denied "install -d $HOME/.ssh/x: writes outside the lane worktree"
+  decide "find $LANE/build -execdir install -d -T ../x {} \;"; denied "find -execdir install ../x: it runs in each match's directory"
+  decide "find $LANE/build -exec install -d {}/x $LANE/out/y \;"; allowed
+  # A prefix of --target-directory is the target directory, alone and under find.
+  decide "cp --target $HOME/.ssh $LANE/f"; denied "cp $HOME/.ssh: writes outside the lane worktree"
+  decide "cp --targ=$HOME/.ssh $LANE/f"; denied "cp $HOME/.ssh: writes outside the lane worktree"
+  decide "mv --target-dir $HOME/.ssh $LANE/f"; denied "mv $HOME/.ssh: writes outside the lane worktree"
+  decide "ln -s --target $HOME/.ssh $LANE/f"; denied "outside the lane worktree"
+  decide "find $HOME/.ssh -exec cp --target {} $LANE/f \;"; denied "cp $HOME/.ssh: writes outside the lane worktree"
+  decide "cp --target $LANE/out $LANE/f"; allowed
+  # A prefix of several options is no option: the tool refuses it and runs nothing.
+  decide "cp --s $LANE/f $LANE/out/"; allowed
+  # env: its options and assignments are skipped; the command it runs is the -exec'd command.
+  decide "find $LANE -exec env cp {} $HOME/.ssh/ \;"; denied "cp $HOME/.ssh/: writes outside the lane worktree"
+  decide "find $LANE -exec /usr/bin/env -i -u X FOO=1 cp {} $HOME/.ssh/ \;"; denied "cp $HOME/.ssh/"
+  decide "find $LANE -exec env --unset X -- rm -rf {} +"; denied "that is the lane worktree itself"
+  decide "find $LANE -exec env -iu X rm -rf {} +"; denied "that is the lane worktree itself"
+  decide "find $LANE -exec env FOO=1 cp {} $LANE/out/ \;"; allowed
+  decide "find $LANE -exec env - --unset=X --debug -uY cp {} $HOME/.ssh/ \;"; denied "cp $HOME/.ssh/"
+  decide "find $LANE -exec env -S 'cp x y' \;"; asked "find -exec env -S: the hook cannot judge"
+  decide "find $LANE -exec env -iC /tmp cp {} x \;"; asked "find -exec env -iC"
+  decide "find $LANE -exec env --chdir=/tmp cp {} x \;"; asked "find -exec env --chdir=/tmp"
+  # sh -c SCRIPT: judged as alone, a match ({}, or $N holding {}) read as each start point.
+  decide "find $LANE -exec sh -c 'cp \"\$1\" ~/.ssh/' _ {} \;"; denied "cp ~/.ssh/: writes outside the lane worktree"
+  decide "find $LANE -exec bash -c 'cp {} ~/.ssh/' \;"; denied "cp ~/.ssh/"
+  decide "find $LANE -exec env FOO=1 zsh -ec 'cp \"\$2\" ~/.ssh' _ x {} \;"; denied "cp ~/.ssh"
+  decide "find $HOME/.ssh -exec sh -c 'cp $LANE/f \"\${1}\"' _ {} \;"; denied "cp $HOME/.ssh: writes outside the lane worktree"
+  decide "find $HOME/.ssh -exec dash -c 'cp $LANE/f \"\$0\"' {} \;"; denied "cp $HOME/.ssh"
+  decide "find $HOME/.ssh -exec sh -c 'cp $LANE/f \"\$@\"' _ {} +"; denied "cp $HOME/.ssh"
+  decide "find $LANE -exec sh -c 'rm -rf \"\$1\"' _ {} \;"; denied "rm -r $LANE: that is the lane worktree itself"
+  decide "find $HOME -mindepth 1 -exec sh -c 'rm -rf \"\$1\"' _ {} +" "$MAIN"; denied "find -exec sh -c $HOME/*: protected path"
+  decide "find $LANE/build -execdir sh -c 'cp \"\$1\" ../../x' _ {} \;"; denied "cp ../../x: the working directory is unknown after find -execdir"
+  decide "find $LANE/build -exec sh -c 'cp \"\$1\" {}/../../x' _ {} \;"; denied "outside the lane worktree"
+  decide "find $LANE/build -exec sh -c 'cp \"\$1\" ~/.ssh' _ {}/../x \;"; denied "a {} word with a .. part"
+  decide "find $LANE/build -execdir sh -c 'cp \"\$1\" ~/.ssh' _ .{} \;"; denied "{} not at the start of the word"
+  decide "find $LANE -exec sh -c 'rm -rf ~/.ssh' \;"; denied "protected path"
+  # What the hook cannot follow is asked, never allowed in silence.
+  decide "find $HOME/.ssh -exec sh -c 'for f; do cp $LANE/f \"\$f\"; done' sh {} +"; asked "find -exec sh -c: it passes a match on through an expansion"
+  decide "find $LANE -exec sh -c 'mv \"\$1\" \"\${1%.c}.o\"' _ {} \;"; asked "an expansion the hook cannot follow"
+  decide "find $LANE -exec sh -c 'shift; cp x \"\$1\"' _ a {} \;"; asked "shift or set renumbers"
+  decide "find $LANE -exec sh -c 'set -- x; cp x \"\$1\"' _ {} \;"; asked "shift or set renumbers"
+  decide "find $LANE -exec sh -c 'cp \"\$@\" $LANE/out/' _ {} {}.b +"; asked "\$@ holds several arguments"
+  mkdir -p "$T/a b"
+  decide "find '$T/a b' -exec sh -c 'cp x {}' \;"; asked "cannot spell out the start $T/a b plainly"
+  decide "find '$T/a b' -exec sh -c 'cp x \"\$1\"' _ {} \;"; asked "cannot spell out the start $T/a b plainly"
+  decide "find \$X -exec sh -c 'cp x \"\$1\"' _ {} \;"; asked "cannot spell out the start \$X"
+  decide "cd \$X && find . -exec sh -c 'cp x \"\$1\"' _ {} \;"; asked "cannot spell out the start ."
+  decide "find $LANE -exec sh -c 'cp x \"\$1\"' _ {}\\\$x \;"; asked "cannot spell out the match"
+  # Review of #515. F1: GNU install's -D and -T are flags: a -t after them is still the target.
+  decide "install -D -t $HOME/.ssh $LANE/f"; denied "install $HOME/.ssh: writes outside the lane worktree"
+  decide "install -Dt $HOME/.ssh $LANE/f"; denied "install $HOME/.ssh: writes outside the lane worktree"
+  decide "install -T -t $HOME/.ssh $LANE/f"; denied "install $HOME/.ssh"
+  decide "install -D --target-directory $HOME/.ssh $LANE/f"; denied "install $HOME/.ssh"
+  decide "find $LANE -exec install -D -t $HOME/.ssh {} \;"; denied "install $HOME/.ssh"
+  decide "find $LANE/build -execdir install -Dt $HOME/.ssh {} +"; denied "install $HOME/.ssh"
+  decide "install -D $LANE/f $LANE/out/g"; allowed
+  # F2: a malformed -exec sh never stops the hook before its decision.
+  decide "find $LANE -exec sh + \; ; rm -rf ~/.ssh"; denied "rm -r ~/.ssh: protected path"
+  decide "find $LANE -exec env sh + + ; rm -rf ~/.ssh"; denied "rm -r ~/.ssh: protected path"
+  # F3: find yields a start of . or .. itself, and a script can climb from it.
+  decide "find . -maxdepth 0 -exec sh -c 'rm -rf \"\$1\"/../other' _ {} \;"; denied "rm -r $LANE/./../other: outside the lane worktree"
+  decide "find $LANE/build/.. -exec sh -c 'cp x \"\$1\"/../y' _ {} \;"; denied "/../y: writes outside the lane worktree"
+  decide "find . -maxdepth 0 -exec sh -c 'cd \"\$1\"; cd ..; rm -rf other' _ {} \;"; denied "rm -r other"
+  decide "find . -type d -name build -exec sh -c 'rm -rf \"\$1\"' _ {} +"; allowed
+  # Round 2: a start of . is itself too, whatever the script spells; only a whole rm/rmdir/mv/unlink
+  # operand that is the match is read below it (those refuse .).
+  mkdir -p "$T/other"
+  ln -s "$HOME" "$LANE/hm"
+  decide "find . -maxdepth 0 -exec sh -c 'rm -rf \"\$1\"/.\\./other' _ {} \;"; denied "rm -r $LANE/./../other: outside the lane worktree"
+  decide "find . -maxdepth 0 -exec sh -c 'rm -rf \"\$1\"/\".\"./other' _ {} \;"; denied "rm -r $LANE/./../other"
+  decide "find . -maxdepth 0 -exec sh -c 'cp x \"\$1\"/.\\./y' _ {} \;"; denied "/../y: writes outside the lane worktree"
+  decide "find . -maxdepth 0 -exec sh -c 'rm -rf -- \"\$1\"/.?/other' _ {} \;"; denied "glob match $LANE/./../other"
+  decide "find . -maxdepth 0 -exec sh -c 'rm -rf -- \"\$1\"/.[.]/other' _ {} \;"; denied "glob match $LANE/./../other"
+  decide "rm -rf ./.?/other"; denied "glob match ./../other"
+  decide "find . -maxdepth 0 -exec sh -c 'rm -rf \"\$1\"/hm/.ssh' _ {} \;"; denied "rm -r $LANE/./hm/.ssh: protected path"
+  decide "find . -maxdepth 0 -exec sh -c 'cp x \"\$1\"/hm/.ssh/' _ {} \;"; denied "outside the lane worktree"
+  decide "find . -exec sh -c 'rm -rf \"\${1}\"; mv {} $LANE/out; if true; then rmdir \"\$1\"; fi' _ {} \;"; allowed
+  decide "find . -exec sh -c 'cd \"\$1\" && make' _ {} \;"; allowed
+  # Round 3: the exemption is for an argument that is the match itself; {}/hm/.ssh is judged as is.
+  decide "find . -maxdepth 0 -exec sh -c 'rm -rf \"\$1\"' _ {}/hm/.ssh \;"; denied "rm -r $LANE/./hm/.ssh: protected path"
+  decide "find . -maxdepth 0 -exec sh -c 'rm -rf \"\$1\"' _ ./{}/hm/.ssh \;"; denied "protected path"
+  decide "find . -maxdepth 0 -exec sh -c 'rm -rf \"\$0\"' {}/hm/.ssh \;"; denied "protected path"
+  decide "find . -maxdepth 0 -exec sh -c 'rm -rf \$@' _ {}/hm/.ssh \;"; denied "protected path"
+  decide "find . -exec sh -c 'rm -rf \"\$1\"' _ ./{} +"; allowed
+  rm "$LANE/hm"
+  # Round 3: a start of . keeps its last part: "$1.bak" is ./..bak in the lane, not <lane>.bak.
+  decide "find . -name '*.kt' -exec sh -c 'cp \"\$1\" \"\$1.bak\"' _ {} \;"; allowed
+  decide "find . -name '*.kt' -exec sh -c 'wc -l \"\$1\" > \"\$1.n\"' _ {} \;"; allowed
+  decide "find . -name '*.json' -exec sh -c 'jq . \"\$1\" > \"\$1.tmp\" && mv \"\$1.tmp\" \"\$1\"' _ {} \;"; allowed
+  decide "find $LANE/. -name x -exec sh -c 'cp \"\$1\" \"\$1.bak\"' _ {} \;"; allowed
+  # Round 2: a long script is counted without a quadratic bash 3.2 substitution: decided fast.
+  local long="" t0 i
+  for i in $(seq 200); do long+="echo \"\$1\" aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; "; done
+  t0=$SECONDS
+  decide "find . -exec sh -c '$long' _ {} \;"; allowed
+  ((SECONDS - t0 < 4)) || { echo "a ${#long}-byte script took $((SECONDS - t0))s"; return 1; }
+  # F4: the script follows the shell's options, `--` and -o OPT included, alone and under find.
+  decide "bash -c -- 'rm -rf ~/.ssh'"; denied "rm -r ~/.ssh: protected path"
+  decide "bash -O extglob -c 'rm -rf ~/.ssh'"; denied "rm -r ~/.ssh: protected path"
+  decide "find $HOME/.ssh -exec sh -c -- 'rm -rf \"\$1\"' _ {} \;"; denied "protected path $HOME/.ssh"
+  decide "find $LANE -exec sh -co errexit 'cp x ~/.ssh' \;"; denied "cp ~/.ssh: writes outside the lane worktree"
+  decide "bash script.sh -c 'rm -rf ~/.ssh'"; allowed
+  # F5: env applies NAME=VALUE words after its --.
+  decide "find $LANE -exec env -- FOO=1 cp {} $HOME/.ssh/ \;"; denied "cp $HOME/.ssh/: writes outside the lane worktree"
+  decide "find $LANE -exec env -i -- FOO=1 rm -rf $HOME/.ssh \;"; denied "protected path $HOME/.ssh"
+  # Cost: too many start points times script commands is asked, not left to time out.
+  local big="" starts="" i
+  for i in $(seq 100); do big+="cp \"\$1\" $LANE/out/$i; "; done
+  for i in $(seq 20); do starts+="$LANE/d$i "; done
+  decide "find $starts -exec sh -c '$big' _ {} \;"; asked "20 start points times a script of 101 commands is too much to judge in time"
+  # Pins: destinations inside the lane, and what sh -c alone allows.
+  decide "find $LANE -exec sh -c 'cp \"\$1\" '$LANE'/out/' _ {} \;"; allowed
+  decide "find $LANE/build -execdir sh -c 'set -e; cp \"\$1\" \"\$1.bak\" \"\$HOME/../lane/out\"; echo \$#' _ {} \;"; allowed
+  decide "find $LANE -mindepth 1 -exec sh -c 'rm -rf \"\$1\"' _ {} \;"; allowed
+  decide "find . -name x -exec bash -c 'rm -f \"\$0\"' {} \;"; allowed
+  decide "find $LANE -exec sh -c 'cp \"\$1\" $LANE/out/ && echo \"\$2\"' _ {} lit \;"; allowed
+  decide "find $LANE -exec sh x.sh {} \;"; allowed
+  decide "find $LANE -exec sh -c 'cp \"\$1\" ~/.ssh/' _ {} \;" "$MAIN"; allowed
+}
+
 @test "rsync --remove-source-files judges its sources as mv does (#467)" {
   local src want
   mkdir -p "$HOME/.ssh" "$HOME/.gradle" "$T/plain/d"

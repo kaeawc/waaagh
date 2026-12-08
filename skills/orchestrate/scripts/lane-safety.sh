@@ -11,7 +11,18 @@
 #   -r/-d, rmdir, mv) and no -mindepth N>=1 is given; the rest of that command, its {} words left
 #   out, as run alone; cp, ln and install run that way are judged as run alone too, a {} destination
 #   read as each start point (#468); under -execdir/-okdir a relative path (operand, --opt=VALUE,
-#   glued -tDIR) and a {} word not starting with {} or ./{} are refused (#389, #467). On a case-insensitive filesystem the protected and forbidden roots match in any case
+#   glued -tDIR) and a {} word not starting with {} or ./{} are refused (#389, #467), an option's
+#   separate value (BSD install -B/-f/-h/-N/-T..., a GNU long option or any unique prefix of one,
+#   `--suf .bak`) being no path (#515). `env [-i] [-u N] [--] [V=x] CMD` there is CMD (env -S/-C
+#   asked); `sh -c SCRIPT` (bash, zsh, dash, ksh; SCRIPT after the shell's options, as alone) is
+#   SCRIPT judged as alone, {} and the $N/$@ holding {} read as each start (START/MATCH under
+#   -mindepth >= 1; a start of . or .. as itself, but as START/MATCH where it is a whole rm, rmdir,
+#   mv or unlink operand, which those refuse), and as rm -r
+#   START/* when it deletes or moves; a match passed on through another expansion, shift or set, or
+#   too many starts times commands to judge in time, is asked (#515). install -d makes every operand
+#   a directory, each judged; a prefix of --target-directory (`--target`) is it; GNU install's -D
+#   and -T are flags before an option word (`-D -t DIR`, `-Dt DIR`) (#515).
+#   On a case-insensitive filesystem the protected and forbidden roots match in any case
 #   (`rm -r ~/.GRADLE`, #467): WAAAGH_LANE_CASEFOLD=yes|no, default yes when $OSTYPE is macOS or a
 #   Windows shell; lane, temp and allowed-root bounds stay exact;
 #   pkill, killall, xargs kill, kill fed by pgrep/pidof/lsof/ps; adb kill-server, adb emu kill
@@ -29,7 +40,8 @@
 #   asked outside a lane); ln (also gln,
 #   busybox/toybox ln, cp -s/-l, #389) whose link or target (a symlink's relative target
 #   from the link's directory) is out of them (#384). A glob in any path part is expanded and every
-#   match judged; over 100 matches in one command is too many to judge (#384). A brace expansion
+#   match judged (`.?` and `.[.]` match `..`, as bash 3.2 globs them, #515); over 100 matches in one
+#   command is too many to judge (#384). A brace expansion
 #   ({a,b}, {1..3}) is judged word by word, a glob in a cd target by its one match; a glob with
 #   more than 2 globbed path parts, unquoted zsh glob syntax (( ), ^, **/, # after a glob character,
 #   ~ past the start), a brace around an unknown variable or beside a quoted brace or comma, and a
@@ -445,6 +457,9 @@ glob_list() {
   (
     if [[ "$1" != /* ]]; then cd "$2" 2>/dev/null || exit 0; fi
     shopt -s nullglob; set +f
+    # bash 3.2 (macOS /bin/sh, which find -exec sh runs) globs `.?` and `.[.]` to `..`; bash 5.2
+    # skips . and .. unless told not to (#515 review).
+    shopt -u globskipdots 2>/dev/null || :
     IFS="" n=0
     # shellcheck disable=SC2086
     for m in $1; do
@@ -1025,12 +1040,42 @@ real_ok() {
 # symlink target resolves against the link's directory, a hard link's or ln -r's against BASE) is
 # judged as a write too, so a link created and used in one command (`ln -s <checkout> nl && echo x
 # > nl/f`) cannot lead out of bounds.
+# long_opt TOOL WORD: sets lo to WORD with a GNU long option of cp, mv, ln or install spelled out
+# (#515): getopt_long takes any prefix of one option (`--targ` is --target-directory, `--mo` is
+# --mode), an exact name first. A word that is no such option, or a prefix of several, stays as it
+# is (the tool refuses the ambiguous one and runs nothing).
+lo=""
+long_opt() {
+  local nm=${2#--} v="" o hit="" nhit=0 names
+  lo=$2
+  [[ "$2" == --?* ]] || return 0
+  if [[ "$nm" == *=* ]]; then v="=${nm#*=}" nm=${nm%%=*}; fi
+  case "$1" in
+    cp) names="archive attributes-only backup copy-contents debug dereference force interactive link no-clobber
+      no-dereference no-preserve no-target-directory one-file-system parents preserve recursive reflink
+      remove-destination sparse strip-trailing-slashes suffix symbolic-link target-directory update verbose
+      context keep-directory-symlink help version" ;;
+    mv) names="backup context debug exchange force interactive no-clobber no-copy no-target-directory
+      strip-trailing-slashes suffix target-directory update verbose help version" ;;
+    ln) names="backup directory force interactive logical no-dereference no-target-directory physical relative
+      symbolic suffix target-directory verbose help version" ;;
+    install) names="backup compare debug directory group mode owner preserve-timestamps preserve-context context
+      strip strip-program suffix target-directory no-target-directory verbose help version" ;;
+    *) return 0 ;;
+  esac
+  for o in $names; do
+    if [[ "$o" == "$nm" ]]; then lo="--$o$v"; return 0; fi
+    [[ "$o" != "$nm"* ]] || { hit=$o; nhit=$((nhit + 1)); }
+  done
+  ((nhit != 1)) || lo="--$hit$v"
+}
 check_ln() {
   local base=$1 sym=no rel=no tdir="" notdir=no ends=no ops=() t srcs=() links=() k L ld tw s o ch v x rc
   shift
   while (($#)); do
     t=$1; shift
     if [[ $ends == no ]]; then
+      long_opt ln "$t"; t=$lo
       case "$t" in
         --) ends=yes; continue ;;
         --symbolic) sym=yes; continue ;;
@@ -1496,6 +1541,203 @@ record_vars() {
   done
 }
 
+# sh_cidx WORD...: sets shc to the index of the script among a shell's arguments when it runs
+# `-c SCRIPT`, else -1 (#515): its options come first (clusters, -o/+o OPT and -O/+O OPT taking the
+# next word, --rcfile/--init-file FILE), up to `--` or `-`; the script is the first word after them.
+shc=-1
+sh_cidx() {
+  local k=0 w o ch c=no skip=0
+  shc=-1
+  while (($#)); do
+    w=$1; shift
+    if ((skip > 0)); then skip=$((skip - 1)) k=$((k + 1)); continue; fi
+    case "$w" in
+      -- | -) k=$((k + 1)); [[ $c == no ]] || shc=$k; return 0 ;;
+      --rcfile | --init-file) skip=1 ;;
+      --*) : ;;
+      [-+]?*)
+        o=${w#?}
+        while [[ -n "$o" ]]; do
+          ch=${o:0:1} o=${o:1}
+          case "$ch" in
+            c) [[ "$w" != +* ]] || continue; c=yes ;;
+            [oO]) skip=$((skip + 1)) ;;
+          esac
+        done ;;
+      *) [[ $c == no ]] || shc=$k; return 0 ;;
+    esac
+    k=$((k + 1))
+  done
+}
+# find_sh I: find -exec/-execdir/-ok/-okdir running `sh -c SCRIPT [NAME [ARG...]]` (bash, zsh, dash,
+# ksh; command word at a[I], #515), called from analyze_simple's find (dynamic scope: a n j starts
+# mind base depth xdel xl). SCRIPT is judged as `sh -c SCRIPT` alone is (analyze), with each
+# reference to a match read as each start point: {} in SCRIPT, and $N, ${N}, $@ and $* when that
+# argument holds {} ({}.bak is read the same way). Under -mindepth N >= 1 find does not yield the
+# start itself: a name below it, START/MATCH, is read instead. A start of . or .. (or X/., X/..) is
+# read as itself too, as find yields it (`"$1"/../x`, `"$1"/.\./x` and `"$1"/link/x` lead from it),
+# except where the match is a whole operand of rm, rmdir, mv or unlink (`rm -rf "$1"`): those refuse
+# . and .., so there it is START/MATCH (find -exec rm's rule judges such a start by its contents;
+# sh_whole marks those operands; only $N whose argument is {} or ./{} itself). Such a start keeps
+# its last part (<dir>/.), as the shell's "$1.bak" is ./..bak. A script that names a match and runs rm, unlink, rmdir, mv or rsync is judged as rm -r START/* too
+# (find -exec rm's rule). Under -execdir and -okdir the cwd is lost: it is each match's directory.
+# What the hook cannot follow is asked: a match passed on through another expansion ($f of a for
+# loop, ${1%.c}, $(...)), shift or set, $@ over several arguments, a start it cannot spell out
+# plainly, or more start points times script commands than sh_max (each is a judging pass).
+sh_max=600
+find_sh() {
+  local k hw=() hp=() hm=() ht hs hsd hS text matchy=no anym=no why="" hlost=$cwd_lost
+  local hxw=${a[$1]##*/} ren='(^|[^A-Za-z0-9_-])(shift|getopts)($|[^A-Za-z0-9_-])'
+  local res='(^|[;&|({[:space:]])set[[:space:]]+(--|[^-+[:space:]])'
+  local rtk='(^|[^A-Za-z0-9_.-])g?(rm|unlink|rmdir|mv|rsync)($|[^A-Za-z0-9_.-])'
+  local htx="" hrefs="" hdot=no hl
+  for ((k = $1 + 1; k < n; k++)); do
+    ht=${a[k]//$'\021\022'/'{}'}
+    case "$ht" in
+      ';') break ;;
+      +) ((${#hw[@]} == 0)) || [[ "${hw[${#hw[@]}-1]}" != '{}' ]] || break ;;
+    esac
+    hw+=("$ht")
+  done
+  ((${#hw[@]})) || return 0
+  sh_cidx "${hw[@]}"
+  ((shc >= 0 && shc < ${#hw[@]})) || return 0
+  unmark "${hw[shc]}"; text=$um
+  ((shc + 1 >= ${#hw[@]})) || hp=("${hw[@]:shc+1}")
+  [[ "$text" != *'{}'* ]] || matchy=yes
+  for ((k = 0; k < ${#hp[@]}; k++)); do
+    hm[k]=no
+    [[ "${hp[k]}" == *'{}'* ]] || continue
+    hm[k]=yes matchy=yes
+    ((k == 0)) || anym=yes
+    ht="/${hp[k]%/}/"
+    if [[ "$ht" == */../* ]]; then
+      glob_refuse "find ${a[j]} $hxw ${hp[k]}" "a {} word with a .. part leads from each match to where the hook cannot know; name the path"
+    elif [[ "${a[j]}" == -execdir || "${a[j]}" == -okdir ]] && [[ "${hp[k]}" != '{}'* && "${hp[k]}" != './{}'* ]]; then
+      glob_refuse "find ${a[j]} $hxw ${hp[k]}" "{} not at the start of the word means different paths to different finds; use {} or ./{}"
+    fi
+  done
+  if [[ $matchy == yes ]]; then
+    if [[ "$text" =~ $ren || "$text" =~ $res ]]; then why="shift or set renumbers the arguments that hold the matches"; fi
+    [[ ! "$text" =~ $rtk ]] || { xdel=yes xl="${xl:+$xl/}$hxw -c"; }
+    # Each start is a judging pass of the whole script (two for a start of . or ..), each command
+    # of it costing about what two starts do.
+    # One external count: a bash 3.2 pattern substitution over a long script is quadratic.
+    k=$(printf '%s' "$text" | tr -cd ';&|\n' | wc -c) k=$((k + 0))
+    if ((${#starts[@]} * (k + 3) > sh_max)); then
+      why="${#starts[@]} start points times a script of $((k + 1)) commands is too much to judge in time"
+    fi
+  fi
+  case "${a[j]}" in -execdir | -okdir) cwd_lost="find ${a[j]}" ;; esac
+  if [[ $matchy == no ]]; then analyze "$text" "$base" $((depth + 1)); cwd_lost=$hlost; return 0; fi
+  for hs in "${starts[@]}"; do
+    [[ -z "$why" ]] || break
+    hsd=$hs
+    while [[ "$hsd" == */ && "$hsd" != / ]]; do hsd=${hsd%/}; done
+    hl=""
+    case "$hsd" in
+      . | ..) hl=$hsd hsd=. ;;
+      */. | */..) hl=${hsd##*/} hsd=${hsd%/*} hsd=${hsd:-/} ;;
+    esac
+    cwd_lost=$hlost
+    if lost_rel "$hs" || ! hS=$(expand "$hsd" "$base"); then why="the hook cannot spell out the start $hs"; break; fi
+    # A start of . or .. keeps its last part: the shell's "$1.bak" is ./..bak, not <dir>.bak (#515).
+    if [[ -n "$hl" ]]; then hS="${hS%/}/$hl" hsd=""; fi
+    case "${a[j]}" in -execdir | -okdir) cwd_lost="find ${a[j]}" ;; esac
+    if ((mind > 0)); then find_sh_pass "${hS%/}/MATCH" "$text" || break
+    elif [[ -n "$hsd" ]]; then find_sh_pass "$hS" "$text" || break
+    else
+      # A start of . or ..: itself, but START/MATCH as a whole rm/rmdir/mv/unlink operand.
+      if [[ $hdot == no ]]; then
+        hdot=yes hrefs="{}$US\"{}\"$US'{}'"
+        for ((k = 0; k < ${#hp[@]}; k++)); do
+          # Only an argument that is the match itself: {}/x is judged from the start itself.
+          [[ "${hp[k]}" == '{}' || "${hp[k]}" == './{}' ]] || continue
+          hrefs+="$US\"\${$k}\"$US\${$k}"
+          ((k > 9)) || hrefs+="$US\"\$$k\"$US\$$k"
+          if [[ $anym == yes && $k == 1 && ${#hp[@]} == 2 ]]; then
+            hrefs+="$US\"\$@\"$US\$@$US\"\${@}\"$US\"\$*\"$US\$*"
+          fi
+        done
+        # It fails closed: no rewritten script, no pass.
+        if ! htx=$(sh_whole "$hrefs" "$text") || [[ -z "$htx" && -n "$text" ]]; then
+          why="the hook could not read the script for the start $hs"; break
+        fi
+      fi
+      find_sh_pass "$hS" "$htx" "${hS%/}/MATCH" || break
+    fi
+  done
+  cwd_lost=$hlost
+  [[ -z "$why" ]] || ask "find ${a[j]} $hxw -c: $why; name the paths, or run the command on each match yourself"
+}
+# sh_whole REFS TEXT: prints TEXT with each word that is one of REFS (US-separated) and a whole
+# operand of rm, rmdir, mv or unlink (the command word first in its list, after then, do, else, {,
+# !, command, exec, nohup or time) spelled XMATCHX515 (find_sh). One awk call: no bash pattern
+# substitution over a long script.
+sh_whole() {
+  printf '%s' "$2" | awk -v refs="$1" '
+    BEGIN { n = split(refs, R, "\037"); for (i = 1; i <= n; i++) isref[R[i]] = 1; RS = "\001" }
+    {
+      s = $0; out = ""
+      while (length(s) > 0) {
+        if (match(s, /[;&|\n]/)) { seg = substr(s, 1, RSTART - 1); sep = substr(s, RSTART, 1); s = substr(s, RSTART + 1) }
+        else { seg = s; sep = ""; s = "" }
+        if (seg ~ /^[ \t]*((then|do|else|\{|!|command|exec|nohup|time)[ \t]+)*([^ \t]*\/)?g?(rm|rmdir|mv|unlink)([ \t]|$)/) {
+          r = ""; t = seg
+          while (match(t, /[^ \t]+/)) {
+            w = substr(t, RSTART, RLENGTH)
+            r = r substr(t, 1, RSTART - 1) ((w in isref) ? "XMATCHX515" : w)
+            t = substr(t, RSTART + RLENGTH)
+          }
+          seg = r t
+        }
+        out = out seg sep
+      }
+      printf "%s", out
+    }'
+}
+# find_sh_pass S TEXT [M]: one judging pass of find_sh's script TEXT (dynamic scope: hp hm anym base
+# depth), each match read as S, and XMATCHX515 (sh_whole) as M; returns 1 with why set when the hook
+# cannot follow a match.
+find_sh_pass() {
+  local hS=$1 ht=$2 hv k
+  [[ "$hS" =~ ^[A-Za-z0-9_./@%+:,=-]+$ ]] || { why="the hook cannot spell out the start $hs plainly"; return 1; }
+  [[ -z "${3:-}" ]] || ht=${ht//XMATCHX515/$3}
+  ht=${ht//'{}'/$hS}
+  # ${N} first, then $N ($10 is ${1}0 to the shell too); a match argument is spelled out, any
+  # other is left to analyze, as alone.
+  for ((k = ${#hp[@]} - 1; k >= 0; k--)); do
+    [[ ${hm[k]} == yes ]] || continue
+    hv=${hp[k]}
+    [[ "$hv" != './{}'* ]] || hv=${hv#./}
+    unmark "${hv//'{}'/$hS}"; hv=$um
+    [[ "$hv" =~ ^[A-Za-z0-9_./@%+:,=-]+$ ]] || { why="the hook cannot spell out the match $hv plainly"; return 1; }
+    ht=${ht//"\${$k}"/$hv}
+    ((k > 9)) || ht=${ht//"\$$k"/$hv}
+    if [[ $anym == yes ]] && ((k == 1)); then
+      if ((${#hp[@]} == 2)); then
+        ht=${ht//'${@}'/$hv} ht=${ht//'${*}'/$hv} ht=${ht//'$@'/$hv} ht=${ht//'$*'/$hv}
+      else
+        case "$ht" in *'$@'* | *'$*'* | *'${@}'* | *'${*}'*) why="\$@ holds several arguments"; return 1 ;; esac
+      fi
+    fi
+  done
+  # Any other expansion may carry a match where the hook cannot follow it: what is left once the
+  # ones analyze judges (or that hold no match) are taken out must hold no $ or backquote.
+  hv=$ht
+  for k in '$HOME' '${HOME}' '$PWD' '${PWD}' '$TMPDIR' '${TMPDIR}' '$#' '${#}' '$?' '$$' '$!' '$-'; do
+    hv=${hv//"$k"/}
+  done
+  for ((k = 0; k < ${#hp[@]}; k++)); do
+    [[ ${hm[k]} == no ]] || continue
+    hv=${hv//"\${$k}"/}
+    ((k > 9)) || hv=${hv//"\$$k"/}
+  done
+  [[ $anym == yes ]] || { hv=${hv//'$@'/} hv=${hv//'$*'/} hv=${hv//'${@}'/} hv=${hv//'${*}'/}; }
+  case "$hv" in *'$'* | *'`'*) why="it passes a match on through an expansion the hook cannot follow (a for loop's variable, \${1%...}, \$(...))"; return 1 ;; esac
+  analyze "$ht" "$base" $((depth + 1))
+}
+
 analyze_simple() {
   local term=$1 base=$2 depth=$3; shift 3
   local args=() t i via_xargs=no silenced=no nredir=0 only_err=no kill_quiet=no kill_literal=no filered=no stop_named=no
@@ -1802,8 +2044,8 @@ analyze_simple() {
       # the -t / --target-directory value) writes into the matches, so it is judged once per start
       # point with {} read as that start (`find ~/.ssh -exec cp f {} \;` writes below ~/.ssh).
       local xw xl="" k xa xself="" mind=0 xlost xp xv xend
-      local xk xc xt xno xlo xsk xgt xdi xs xr o ch
-      local -a xb
+      local xk xc xt xno xlo xsk xgt xdi xs xr o ch xi xo xdir
+      local -a xb xam
       # -mindepth among find's own expression only, not inside an -exec'd command (`-exec echo
       # -mindepth 1 \;`): each -exec... runs to its `;`, or a `+` right after {}.
       local inx=no
@@ -1820,18 +2062,55 @@ analyze_simple() {
       done
       for ((j = 0; j < n; j++)); do
         case "${a[j]}" in -exec | -execdir | -ok | -okdir) ;; *) continue ;; esac
-        xw=${a[j+1]:-} xw=${xw##*/}
+        xi=$((j + 1)) xw=${a[j+1]:-} xw=${xw##*/}
+        # env [-i] [-u NAME] [NAME=VALUE]... CMD runs CMD (#515): CMD is judged as the -exec'd command.
+        # env -S (a command line in one string) and -C (another directory) are asked.
+        if [[ "$xw" == env ]]; then
+          xi=$((xi + 1)) xo=""
+          while ((xi < n)); do
+            t=${a[xi]}
+            case "$t" in
+              --)
+                # env still applies NAME=VALUE words after its `--`.
+                xi=$((xi + 1))
+                while ((xi < n)) && [[ "${a[xi]}" == *=* ]]; do xi=$((xi + 1)); done
+                break ;;
+              --[cs]*) xo=$t; break ;;
+              --[ua]*=* | -) ;;
+              --[ua]*) xi=$((xi + 1)) ;;
+              --*) : ;;
+              -*)
+                o=${t#-}
+                while [[ -n "$o" ]]; do
+                  ch=${o:0:1} o=${o:1}
+                  case "$ch" in
+                    [SC]) xo=$t; break 2 ;;
+                    [uaPLU]) [[ -n "$o" ]] || xi=$((xi + 1)); o="" ;;
+                  esac
+                done ;;
+              *=*) : ;;
+              *) break ;;
+            esac
+            xi=$((xi + 1))
+          done
+          if [[ -n "$xo" ]]; then
+            ask "find ${a[j]} env $xo: the hook cannot judge the command env runs from a string or another directory; run it directly"
+            continue
+          fi
+          xw=${a[xi]:-} xw=${xw##*/}
+        fi
         case "$xw" in
           rm | grm | unlink | gunlink | mv | gmv | rmdir | grmdir) xk=take ;;
           cp | gcp | ln | gln | install | ginstall) xk="write" ;;
+          sh | bash | zsh | dash | ksh) find_sh "$xi"; continue ;;
           *) continue ;;
         esac
-        xa=() xend=no xc=${xw#g} xt="" xno=0 xlo=-1 xsk=""
+        xa=() xend=no xc=${xw#g} xt="" xno=0 xlo=-1 xsk="" xdir=no xam=()
         if [[ $xk == take ]]; then
           xdel=yes xl="${xl:+$xl/}$xc"
           case "$xw" in rmdir | grmdir) xself=rec ;; mv | gmv) [[ $xself == rec ]] || xself="mv" ;; esac
         fi
-        for ((k = j + 1; k < n; k++)); do
+        for ((k = xi; k < n; k++)); do
           # A quoted {} arrives marked (MK): '{}' is \021\022.
           t=${a[k]//$'\021\022'/'{}'}
           case "$t" in
@@ -1839,18 +2118,24 @@ analyze_simple() {
             +) [[ "${xa[${#xa[@]}-1]:-}" != '{}' ]] || break ;;
           esac
           xa+=("$t")
-          ((k > j + 1)) || continue
+          ((k > xi)) || continue
           # cp, ln, install: track the operands and the -t directory to find the destination. The
-          # separate value of -S (and install's -m -o -g, --suffix/--mode/--owner/--group) is no path.
+          # separate value of an option that takes one is no path (-S; install's -m -o -g and BSD's
+          # -B -f -h -l -M -N; --suffix --mode --owner --group --strip-program --sparse --no-preserve
+          # or a prefix of one, #515). install -d makes every operand a directory (xdir); the value of
+          # its -D, -S or -T, a flag to GNU install, is one too (xam).
           xgt=""
+          if [[ $xend == no ]]; then long_opt "$xc" "$t"; else lo=$t; fi
           if [[ -n "$xsk" ]]; then
+            [[ $xsk != amb ]] || xam+=("$t")
             [[ $xsk == tdir ]] || { xsk=""; continue; }
             xsk="" xt=$((${#xa[@]} - 1))
           elif [[ $xk == write && $xend == no && "$t" == -?* && "$t" != -- ]]; then
-            case "$t" in
+            case "$lo" in
               --target-directory=*) xt=$((${#xa[@]} - 1)) ;;
               --target-directory) xsk=tdir ;;
-              --suffix | --mode | --owner | --group) xsk="val" ;;
+              --suffix | --mode | --owner | --group | --strip-program | --sparse | --no-preserve) xsk="val" ;;
+              --directory) [[ $xc != install ]] || xdir=yes ;;
               --*) : ;;
               *)
                 o=${t#-}
@@ -1858,7 +2143,13 @@ analyze_simple() {
                   ch=${o:0:1} o=${o:1}
                   case "$xc:$ch" in
                     *:t) if [[ -n "$o" ]]; then xgt=$o xt=$((${#xa[@]} - 1)); else xsk=tdir; fi; o="" ;;
-                    *:S | install:[mog]) [[ -n "$o" ]] || xsk="val"; o="" ;;
+                    install:S) if [[ -n "$o" ]]; then xam+=("$o"); else xsk=amb; fi; o="" ;;
+                    # A value to BSD install, a flag to GNU's: as run alone (above).
+                    install:[DT])
+                      if [[ -n "$o" ]]; then xam+=("$o")
+                      elif [[ "${a[k+1]:-}" != -* ]]; then xsk=amb; fi ;;
+                    *:S | install:[BfghlMmNo]) [[ -n "$o" ]] || xsk="val"; o="" ;;
+                    install:d) xdir=yes ;;
                   esac
                 done ;;
             esac
@@ -1889,9 +2180,11 @@ analyze_simple() {
           xv=""
           if [[ $xend == yes ]]; then
             case "${a[j]}" in -execdir | -okdir) xv=$t ;; esac
-          else case "${a[j]}:$t" in
+          else case "${a[j]}:$lo" in
             -execdir:--suffix=* | -okdir:--suffix=* | -execdir:--backup=* | -okdir:--backup=*)
               [[ "${t#*=}" != */* ]] || xv=${t#*=} ;;
+            -execdir:--mode=* | -okdir:--mode=* | -execdir:--owner=* | -okdir:--owner=* | -execdir:--group=* | \
+              -okdir:--group=* | -execdir:--sparse=* | -okdir:--sparse=* | -execdir:--no-preserve=* | -okdir:--no-preserve=*) : ;;
             -execdir:--*=* | -okdir:--*=*) xv=${t#*=} ;;
             -execdir:--* | -okdir:--*) ;;
             -execdir:-* | -okdir:-*)
@@ -1921,10 +2214,32 @@ analyze_simple() {
               -execdir | -okdir) glob_refuse "find ${a[j]} $xw" "ln with one operand links into each match's directory, which the hook cannot know; name the link path" ;;
             esac
           fi
+          # install -d: the -D/-S/-T value is a directory too, relative to each match's under -execdir.
+          if [[ $xdir == yes ]]; then
+            case "${a[j]}" in
+              -execdir | -okdir)
+                xlost=$cwd_lost cwd_lost="find ${a[j]}"
+                for t in ${xam[@]+"${xam[@]}"}; do
+                  [[ "$t" == *'{}'* || "$t" == -* ]] || ! lost_rel "$t" ||
+                    glob_refuse "find ${a[j]} $xw $t" "it runs in each match's directory, which the hook cannot know; use an absolute path"
+                done
+                cwd_lost=$xlost ;;
+            esac
+          fi
         fi
         # The words holding {} (refused above when they climb with ..) are left out; a {} destination
-        # is read as each start point in turn.
-        if ((xdi >= 0)); then
+        # is read as each start point in turn, and so is every {} word of install -d (#515).
+        if [[ $xdir == yes ]]; then
+          for xs in "${starts[@]}"; do
+            xb=("${xa[@]}") xs=${xs%/} xs=${xs:-/}
+            for ((k = ${#xb[@]} - 1; k > 0; k--)); do
+              xr=${xb[k]}
+              [[ "$xr" != './{}'* ]] || xr=${xr#./}
+              xb[k]=${xr//'{}'/$xs}
+            done
+            analyze_simple ";" "$base" "$depth" "${xb[@]}"
+          done
+        elif ((xdi >= 0)); then
           for xs in "${starts[@]}"; do
             xb=("${xa[@]}") xr=${xa[xdi]}
             [[ "$xr" != './{}'* ]] || xr=${xr#./}
@@ -2056,9 +2371,9 @@ analyze_simple() {
       [[ " ${a[*]:-} " != *" worktree remove "* && " ${a[*]:-} " != *" clean "* ]] || destructive=yes
       ((n == 0)) || check_git "$base" "${a[@]}" ;;
     bash | sh | zsh | dash | ksh)
-      for ((j = 0; j < n; j++)); do
-        if [[ "${a[j]}" == -*c* && "${a[j]}" != --* ]]; then analyze "${a[j+1]:-}" "$base" $((depth + 1)); break; fi
-      done ;;
+      # The script after the shell's options, `--` included (sh_cidx, #515).
+      sh_cidx ${a[@]+"${a[@]}"}
+      ((shc < 0 || shc >= n)) || analyze "${a[shc]}" "$base" $((depth + 1)) ;;
     eval)
       # eval runs in this shell: a cd in it moves the cwd the rest of the command sees (#385).
       local cds=$cd_count
@@ -2070,10 +2385,14 @@ analyze_simple() {
       for t in "${a[@]:-}"; do [[ "$t" == -* ]] || check_write "$t" "$base" "$c"; done ;;
     cp | mv | install | rsync)
       # The destination is the last operand, or the -t directory (cp, mv, install: `-t DIR`, `-tDIR`,
-      # inside a cluster as in `-ft DIR`, --target-directory); options that take a value (-S, and
-      # install's -m -o -g) are skipped wherever they stand (#389). rsync has no -t DIR (it keeps
-      # times). cp -s and cp -l make links instead of copies: judged as ln (#389).
-      local last="" tdir="" srcs=() lk="" notdir=no ends=no w o ch rsrm=no
+      # inside a cluster as in `-ft DIR`, --target-directory or any prefix of it, `--target`, #515);
+      # options that take a value (-S; install's -m -o -g and BSD's -B -D -f -h -l -M -N -T; GNU's
+      # --suffix --mode --owner --group --strip-program --sparse --no-preserve, or a prefix of one)
+      # are skipped wherever they stand (#389). install -d (--directory) makes every operand a
+      # directory: each is judged, and so is the value of -D, -S or -T, which GNU install reads as a
+      # flag (#515). rsync has no -t DIR (it keeps times). cp -s and cp -l make links instead of
+      # copies: judged as ln (#389).
+      local last="" tdir="" srcs=() lk="" notdir=no ends=no w o ch rsrm=no idir=no amb=()
       for ((j = 0; j < n; j++)); do
         w=${a[j]}
         if [[ $ends == no && "$w" == -?* ]]; then
@@ -2084,6 +2403,7 @@ analyze_simple() {
             esac
             continue
           fi
+          long_opt "$c" "$w"; w=$lo
           case "$w" in
             --) ends=yes ;;
             --target-directory=*) tdir=${w#*=} ;;
@@ -2091,15 +2411,25 @@ analyze_simple() {
             --no-target-directory) notdir=yes ;;
             --symbolic-link) [[ $c != cp ]] || lk=sym ;;
             --link) [[ $c != cp || $lk == sym ]] || lk=hard ;;
-            --suffix | --mode | --owner | --group) ((j += 1)) ;;
-            --*) ;;
+            --directory) [[ $c != install ]] || idir=yes ;;
+            --suffix | --mode | --owner | --group | --strip-program | --sparse | --no-preserve) ((j += 1)) ;;
+            --*) : ;;
             *)
               o=${w#-}
               while [[ -n "$o" ]]; do
                 ch=${o:0:1} o=${o:1}
                 case "$c$ch" in
                   *t) if [[ -n "$o" ]]; then tdir=$o; else tdir=${a[j+1]:-}; ((j += 1)); fi; o="" ;;
-                  *S | install[mog]) [[ -n "$o" ]] || ((j += 1)); o="" ;;
+                  installS)
+                    if [[ -n "$o" ]]; then amb+=("$o"); else amb+=("${a[j+1]:-}"); ((j += 1)); fi; o="" ;;
+                  # A value to BSD install, a flag to GNU's: the rest of the cluster is both
+                  # (`install -Dt DIR` is -D -t DIR to GNU); a next word starting with - is an
+                  # option (`-D -t DIR`), any other the value.
+                  install[DT])
+                    if [[ -n "$o" ]]; then amb+=("$o")
+                    elif [[ "${a[j+1]:-}" != -* ]]; then amb+=("${a[j+1]:-}"); ((j += 1)); fi ;;
+                  *S | install[BfghlMmNo]) [[ -n "$o" ]] || ((j += 1)); o="" ;;
+                  installd) idir=yes ;;
                   *T) notdir=yes ;;
                   cps) lk=sym ;;
                   cpl) [[ $lk == sym ]] || lk=hard ;;
@@ -2111,7 +2441,11 @@ analyze_simple() {
         [[ -z "$last" ]] || srcs+=("$last")
         last=$w
       done
-      if [[ -n "$lk" && -n "$last" ]]; then
+      if [[ $idir == yes ]]; then
+        for t in ${srcs[@]+"${srcs[@]}"} "$last" "$tdir" ${amb[@]+"${amb[@]}"}; do
+          [[ -z "$t" || "$t" == -* ]] || check_write "$t" "$base" "install -d"
+        done
+      elif [[ -n "$lk" && -n "$last" ]]; then
         local lna=()
         [[ $lk != sym ]] || lna+=(-s)
         [[ $notdir == no ]] || lna+=(-T)
