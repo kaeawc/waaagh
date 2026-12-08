@@ -93,32 +93,56 @@ approvals=$(orch_conf_get "$conf" APPROVALS_FILE)
 adir_conf=$(orch_conf_get "$conf" APPROVALS_DIR)
 adir_conf=${adir_conf%/}
 
-truncated="" wt="" outf="" reset_to="" merge_sha="" succeeded=no rolled=no note=""
+truncated="" wt="" outf="" reset_to="" merge_sha="" succeeded=no rolled=no note="" afp="" afp_at=""
 paths=() lpaths=()
+# approvals_fp: what the approvals paths hold, as `git status` sees them, plus the content hash of
+# every changed regular file. Taken when only this run could have written them (just after the base
+# merge, again just after the approve command exits); a different value at rollback means another
+# writer changed them since. A write by someone else while the approve command runs cannot be told
+# apart from the command's own, and is restored as before.
+approvals_fp() {
+  (exec 9>&-; cd "$wt" 2>/dev/null || exit 0
+    git status --porcelain -uall -- "${lpaths[@]}" 2>&1
+    git -c core.quotePath=false status --porcelain -z -uall -- "${lpaths[@]}" 2>/dev/null |
+      while IFS= read -r -d '' e; do
+        f=${e:3}
+        if [[ ${#e} -gt 3 && -f "$f" && ! -L "$f" && "$f" != *$'\n'* ]]; then printf '%s\n' "$f"; fi
+      done | git hash-object --no-filters --stdin-paths 2>&1) || true
+}
 # rollback: a run that fails after the base merge takes its own work back, and nothing else. The
-# approvals paths are restored (their partial writes go); HEAD goes back to the pre-merge commit only
-# while it is still exactly the run's own merge commit (or already the pre-merge commit): a commit made
-# during the run stays on the branch. Never `reset --hard`: edits another writer made outside the
-# approvals paths are kept (`reset --keep` refuses to overwrite them). Sets $note for the failure line.
+# approvals paths are restored (their partial writes go), unless another writer changed them since
+# the run last wrote them (approvals_fp): then they are left as they are, the run's own writes there
+# included, and the failure line says so. HEAD goes back to the pre-merge commit only while it is
+# still exactly the run's own merge commit (or already the pre-merge commit): a commit made during
+# the run stays on the branch. Never `reset --hard`: edits another writer made outside the approvals
+# paths are kept (`reset --keep` refuses to overwrite them). TERM, INT and HUP are ignored from here
+# on (the run is ending anyway; the git commands below inherit that), so a signal cannot stop the
+# rollback partway. Sets $note for the failure line.
 rollback() {
   [[ -n "$reset_to" && "$succeeded" != yes && "$rolled" != yes ]] || return 0
+  trap '' TERM INT HUP
   rolled=yes
-  local cur pth
+  local cur pth ap="approvals paths restored"
   cur=$(exec 9>&-; git -C "$wt" rev-parse HEAD 2>/dev/null) || return 0
-  for pth in "${lpaths[@]}"; do
-    wg checkout -q HEAD -- "$pth" >/dev/null 2>&1 || true
-  done
-  wg clean -fdq -- "${lpaths[@]}" >/dev/null 2>&1 || true
+  if [[ -n "$afp_at" && "$(approvals_fp)" != "$afp" ]]; then
+    ap="approvals paths not restored: they changed after $afp_at (another writer?), so the run's own writes there stay too"
+  else
+    for pth in "${lpaths[@]}"; do
+      wg checkout -q HEAD -- "$pth" >/dev/null 2>&1 || true
+    done
+    wg clean -fdq -- "${lpaths[@]}" >/dev/null 2>&1 || true
+  fi
   if [[ "$cur" == "$reset_to" ]]; then
-    note="approvals paths restored"
+    note=$ap
   elif [[ "$cur" == "$merge_sha" ]]; then
     if wg reset -q --keep "$reset_to" >/dev/null 2>&1; then
       note="worktree restored to the PR head ${reset_to:0:9}; edits outside the approvals paths were left untouched"
+      [[ "$ap" == "approvals paths restored" ]] || note+="; $ap"
     else
-      note="could not move HEAD back (it would overwrite local edits): the merge commit stays, approvals paths restored"
+      note="could not move HEAD back (a local edit touches a file the base merge changed): the merge commit ${merge_sha:0:9} stays and every rerun fails until it is pushed (git -C $wt push origin HEAD:$head) or reset (git -C $wt reset --keep $reset_to, after stashing the local edits, not committing them: a commit made now would be reset away too); $ap"
     fi
   else
-    note="HEAD moved during the run (${cur:0:9}): left alone, approvals paths restored"
+    note="HEAD moved during the run (${cur:0:9}): left alone, $ap"
   fi
 }
 cleanup() {
@@ -289,6 +313,8 @@ if ! out=$(exec 9>&-; git -C "$wt" merge --no-edit "origin/$base" 2>&1); then
 fi
 merge_sha=$(exec 9>&-; git -C "$wt" rev-parse HEAD)
 merged=no; [[ "$merge_sha" == "$before" ]] || merged=yes
+# What the approvals paths hold now, while only this run has touched the worktree (see rollback).
+afp=$(approvals_fp) afp_at="the base merge"
 
 # APPROVALS_DIR must be a real directory strictly inside the worktree.
 if [[ -n "$adir_conf" ]]; then
@@ -303,7 +329,9 @@ spec=(-- .); for pth in "${paths[@]}"; do spec+=(":(exclude,literal)$pth"); done
 snap_before=$(exec 9>&-; git -C "$wt" status --porcelain "${spec[@]}")
 outf=$(exec 9>&-; mktemp "${TMPDIR:-/tmp}/approval-refresh.XXXXXX")
 # The approve command (often long-lived) and anything it leaves running never get the lock's fd.
+afp_at=""   # while the command runs, its writes and another writer's look the same
 rc=0; (exec 9>&-; cd "$wt" && bash -c "$cmd") >"$outf" 2>"$outf.err" </dev/null || rc=$?
+afp=$(approvals_fp) afp_at="the approve command exited"
 ((rc == 0)) || fail "approve command exit $rc: $(exec 9>&-; tail -n 1 "$outf.err" | cut -c1-160)"
 
 snap_after=$(exec 9>&-; git -C "$wt" status --porcelain "${spec[@]}")
@@ -367,6 +395,7 @@ else
     fail "APPROVALS_FILE $approvals is a symlink or directory, not a regular file: nothing removed"
   elif [[ -f "$adir/${approvals##*/}" ]]; then
     rm -f -- "${adir:?}/${approvals##*/}" 9>&-
+    afp=$(approvals_fp)   # the run's own removal
     result=stale-removed reason="all $total entries unchanged: removed $approvals"
     make_next "Remove stale approvals after merging $base"
   else

@@ -573,6 +573,62 @@ GD_REL=.git/worktrees/approval-refresh-7
   [ "$(git -C "$WT" log -1 --format=%s)" = "orchestrator commit mid-run" ]
 }
 
+# git_hook GLOB ACTION: a git first on PATH that runs the shell ACTION once, before the real git, at
+# the first call whose arguments match GLOB once $T/armed exists (the approve command creates it).
+git_hook() {
+  local real; real=$(type -P git)
+  cat >"$T/bin/git" <<EOF
+#!/usr/bin/env bash
+if [[ -e "$T/armed" && ! -e "$T/fired" && "\$*" == $1 ]]; then : >"$T/fired"; $2; fi
+exec "$real" "\$@"
+EOF
+  chmod +x "$T/bin/git"
+}
+
+@test "an ordinary failure restores the approvals paths and moves HEAD back" {
+  printf 'APPROVE_CMD=true\nAPPROVALS_FILE=approvals/list.json\nAPPROVALS_DIR=approvals\n' >"$STATE/approval-refresh.env"
+  ar --cmd 'echo partial >approvals/list.json; echo new >approvals/new.png; exit 3'
+  [ "$status" -eq 1 ]
+  [[ "${lines[0]}" == "failed #7: approve command exit 3: "*"[worktree restored to the PR head"* ]]
+  [ "$(cat "$WT/approvals/list.json")" = "{}" ]
+  [ ! -e "$WT/approvals/new.png" ]
+  [ -z "$(git -C "$WT" status --porcelain)" ]
+  [ "$(git -C "$WT" rev-parse HEAD)" = "$(cat "$T/sha")" ]
+}
+
+@test "an approvals edit another writer makes after the approve command survives a failure" {
+  # The edit lands between the approve command's exit and the failure (at the snapshot after it).
+  git_hook "*'status --porcelain -- . :(exclude'*" "echo OTHER-WRITER >>'$WT/approvals/list.json'"
+  ar --cmd "touch '$T/armed'; echo partial >approvals/list.json; echo '[\"x\"]'"
+  [ "$status" -eq 1 ]
+  [ -e "$T/fired" ]
+  [[ "${lines[0]}" == "failed #7: unexpected entry shape"* ]]
+  [[ "${lines[0]}" == *"approvals paths not restored: they changed after the approve command exited (another writer?)"* ]]
+  grep -q OTHER-WRITER "$WT/approvals/list.json"
+  [ "$(git -C "$WT" rev-parse HEAD)" = "$(cat "$T/sha")" ]
+}
+
+@test "reset --keep refused: the failure line names the merge commit and says to push or reset it" {
+  # b.txt came in with the base merge; a lane edits it mid-run, so reset --keep refuses.
+  ar --cmd 'echo LANE-WORK >>b.txt; echo "[]"'
+  [ "$status" -eq 1 ]
+  m=$(git -C "$WT" rev-parse HEAD)
+  [ "$m" != "$(cat "$T/sha")" ]
+  [[ "${lines[0]}" == *"the merge commit ${m:0:9} stays and every rerun fails until it is pushed (git -C $WT push origin HEAD:feat) or reset (git -C $WT reset --keep $(cat "$T/sha"), after stashing the local edits, not committing them: a commit made now would be reset away too)"* ]]
+  grep -q LANE-WORK "$WT/b.txt"
+}
+
+@test "a TERM during the rollback does not stop it partway" {
+  # The rollback's first restore sends TERM to the script, then is slow.
+  git_hook "*'checkout -q HEAD -- '*" 'kill -TERM $PPID; sleep 0.5'
+  ar --cmd "touch '$T/armed'; echo partial >approvals/list.json; exit 3"
+  [ -e "$T/fired" ]
+  [ "$status" -eq 1 ]
+  [[ "${lines[0]}" == "failed #7: approve command exit 3: "*"[worktree restored to the PR head"* ]]
+  [ "$(git -C "$WT" rev-parse HEAD)" = "$(cat "$T/sha")" ]
+  [ -z "$(git -C "$WT" status --porcelain)" ]
+}
+
 @test "glob and magic values for APPROVALS_FILE or APPROVALS_DIR are refused" {
   for v in '*' ':/' ':(top)x' 'a?b' 'dir[1]'; do
     printf 'APPROVALS_DIR=%s\n' "$v" >"$STATE/approval-refresh.env"
