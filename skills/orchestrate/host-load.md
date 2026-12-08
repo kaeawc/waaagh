@@ -314,8 +314,9 @@ verify the same tree need its artifacts once, not once each:
 - **The first lane builds, under a lock**, into a staging dir, and renames it into place after
   writing the `.done` marker. Later lanes wait (bounded, `--wait`; exit 75) for the marker, then
   reuse the read-only artifacts without running the build. A failed build, a missing `--artifact`
-  or a killed builder leaves no marker, so the next lane rebuilds. A lock whose holder died, or
-  older than `ORCHESTRATE_SHARED_BUILD_MAX_AGE` (2 h), is broken.
+  or a killed builder leaves no marker, so the next lane rebuilds. The lock is a flock held for the
+  whole build (#523): a lock whose holder died is broken, a live builder's never is, so a hung
+  build holds its key until it is killed and waiters exit 75 at `--wait`.
 - **Opt-in per class.** `--class` (or `ORCHESTRATE_LANE_CLASS`) names the lane's class; the
   classes in `ORCHESTRATE_BUILD_SHARE` (default `verify device`) share. Implementation lanes
   (`impl`, the default) build into their private lane dir as above, since their trees differ

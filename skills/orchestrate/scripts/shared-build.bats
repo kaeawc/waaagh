@@ -2,8 +2,10 @@
 # Shared builds per commit (#215): verification and device lanes on one tree fingerprint build once
 # (shared-build.sh); the first lane builds under a lock and marks the build complete, the others
 # reuse it read-only or as a copy, a failed build leaves no marker, and old shared builds are pruned
-# to a cap (also through wt-cleanup.sh's build rows). The build tool is a stub that counts its runs;
-# waits run on a fake clock.
+# to a cap (also through wt-cleanup.sh's build rows). The build lock (#523) is a flock on <key>.flock
+# and the <key>.lock directory under it: only the flock holder breaks a dead holder's lock, a live
+# holder's is never broken, and the build runs without the flock's fd. The build tool is a stub that
+# counts its runs; waits run on a fake clock.
 # Run: bats shared-build.bats
 
 setup() {
@@ -18,13 +20,30 @@ setup() {
   mkdir -p "$BIN"
   printf '%s\n' '#!/usr/bin/env bash' \
     'echo run >>"$COUNT"' \
-    'if [[ -n "${GO:-}" ]]; then touch "$GO.started"; for _ in $(seq 1 200); do [[ -e "$GO" ]] && break; sleep 0.05; done; fi' \
+    'if [[ -n "${GO:-}" ]]; then echo $$ >"$GO.started"; for _ in $(seq 1 200); do [[ -e "$GO" ]] && break; sleep 0.05; done; fi' \
     '[[ "${FAIL:-}" != 1 ]] || { mkdir -p out; echo half >out/app.apk; exit 3; }' \
     'mkdir -p out/sub; echo "apk $(git rev-parse HEAD)" >out/app.apk; echo lib >out/sub/lib.so' \
     'if [[ -n "${ORCHESTRATE_SHARED_BUILD_OUT:-}" ]]; then echo direct >"$ORCHESTRATE_SHARED_BUILD_OUT/direct.txt"; fi' \
     'echo built' >"$BIN/mkapk"
   chmod +x "$BIN/mkapk"
-  export PATH="$BIN:$PATH"
+  # sed and perl pass through to the real ones, with two test hooks: SED_LIE (a file) answers the
+  # first `sed -n 1p .../owner` with its content, a pid read before the lock changed hands (#523);
+  # PERL_GATE_PID makes the first non-blocking flock try wait (marking $T/gated) until that pid exits.
+  printf '%s\n' '#!/usr/bin/env bash' \
+    'if [[ -n "${SED_LIE:-}" && "$1 $2" == "-n 1p" && "${3:-}" == */owner ]] && mkdir "$SED_LIE.used" 2>/dev/null; then cat "$SED_LIE"; exit 0; fi' \
+    "exec $(command -v sed) \"\$@\"" >"$BIN/sed"
+  printf '%s\n' '#!/usr/bin/env bash' \
+    'if [[ -n "${PERL_GATE_PID:-}" && "$*" == *LOCK_NB* ]] && mkdir "$T/gated" 2>/dev/null; then' \
+    '  for _ in $(seq 1 200); do kill -0 "$PERL_GATE_PID" 2>/dev/null || break; sleep 0.05; done' \
+    'fi' \
+    "exec $(command -v perl) \"\$@\"" >"$BIN/perl"
+  # PS_SWAP (a file): the first ps of pid 1 also overwrites the lock's owner with it, a change
+  # between the judgement and the re-read (an older copy taking the lock).
+  printf '%s\n' '#!/usr/bin/env bash' \
+    'if [[ -n "${PS_SWAP:-}" && "${@: -1}" == 1 ]] && mkdir "$PS_SWAP.used" 2>/dev/null; then cat "$PS_SWAP" >"$PS_LOCK/owner"; fi' \
+    "exec $(command -v ps) \"\$@\"" >"$BIN/ps"
+  chmod +x "$BIN/sed" "$BIN/perl" "$BIN/ps"
+  export PATH="$BIN:$PATH" T
   S="$T/src"
   git init -q "$S"
   printf 'out/\n' >"$S/.gitignore"
@@ -37,6 +56,8 @@ setup() {
 
 teardown() {
   if [[ -n "${hold_pid:-}" ]]; then kill "$hold_pid" 2>/dev/null || true; fi
+  touch "$T/unflock" "$T/go"
+  if [[ -n "${flock_pid:-}" ]]; then kill "$flock_pid" 2>/dev/null || true; fi
   chmod -R u+w "$T/build" 2>/dev/null || true
 }
 
@@ -44,6 +65,27 @@ sb() { "$SCRIPTS/shared-build.sh" "$@"; }
 runs() { if [[ -f "$COUNT" ]]; then wc -l <"$COUNT" | tr -d ' '; else echo 0; fi; }
 row() { printf '%s\n' "$output" | awk -F'\t' '$1 == "shared-build"' | tail -n 1; }
 fp() { "$SCRIPTS/fingerprint.sh" --dir "$1" --fingerprint-only; }
+# shared: the shared root's entries but the per-key flock files.
+shared() { ls -A "$T/build/shared" | grep -v '\.flock$' || true; }
+# wait_for PATH: up to 10 s for PATH to exist.
+wait_for() {
+  local i
+  for ((i = 0; i < 200; i++)); do [ -e "$1" ] && return 0; sleep 0.05; done
+  echo "timed out waiting for $1" >&2
+  return 1
+}
+lstart() { ps -o lstart= -p "$1" | sed 's/^ *//; s/ *$//; s/  */ /g'; }
+# hold_flock FILE: a live process (flock_pid) that holds the flock on FILE until $T/unflock exists:
+# another lane that holds it while it judges a lock or builds.
+hold_flock() {
+  perl -MFcntl=:flock -e 'open(my $f, ">>", $ARGV[0]) or die; flock($f, LOCK_EX) or die;
+    open(my $m, ">", $ARGV[1]) or die; close $m;
+    for (1 .. 600) { last if -e $ARGV[2]; select(undef, undef, undef, 0.05) }' "$1" "$T/flocked" "$T/unflock" 3>&- &
+  flock_pid=$!
+  wait_for "$T/flocked"
+}
+# age_min PATH MINUTES: set PATH's mtime MINUTES minutes in the past.
+age_min() { perl -e '$t = time - 60 * $ARGV[1]; utime($t, $t, $ARGV[0]) or exit 1' "$1" "$2"; }
 
 @test "two verify lanes on one commit build once; the second reuses the read-only artifacts" {
   run sb --class verify --name apk --dir "$T/a" --artifact out/app.apk --artifact out/sub -- mkapk
@@ -126,12 +168,12 @@ fp() { "$SCRIPTS/fingerprint.sh" --dir "$1" --fingerprint-only; }
   FAIL=1 run --separate-stderr sb --class verify --name apk --dir "$T/a" --artifact out/app.apk -- mkapk
   [ "$status" -eq 3 ]
   [[ "$stderr" == *"no completion marker, the next lane rebuilds"* ]]
-  [ -z "$(ls -A "$T/build/shared")" ]
+  [ -z "$(shared)" ]
   # CMD succeeds but an artifact is missing: exit 1, still no marker.
   run --separate-stderr sb --class verify --name apk --dir "$T/b" --artifact out/missing.apk -- mkapk
   [ "$status" -eq 1 ]
   [[ "$stderr" == *"--artifact out/missing.apk is missing"* ]]
-  [ -z "$(ls -A "$T/build/shared")" ]
+  [ -z "$(shared)" ]
   run sb --class verify --name apk --dir "$T/b" --status
   [ "$status" -eq 1 ]
   [[ "$output" == $'shared-build\tmissing\t'* ]]
@@ -172,7 +214,7 @@ fp() { "$SCRIPTS/fingerprint.sh" --dir "$1" --fingerprint-only; }
   [ "$(runs)" = 1 ]
 }
 
-@test "the wait is bounded on the fake clock; a dead or overdue lock holder is broken" {
+@test "the wait is bounded on the fake clock; a live holder is never broken, however long; a dead one is" {
   F=$(fp "$T/a")
   mkdir -p "$T/build/shared/$F--apk.lock"
   sleep 300 & hold_pid=$!
@@ -181,12 +223,13 @@ fp() { "$SCRIPTS/fingerprint.sh" --dir "$1" --fingerprint-only; }
   [ "$status" -eq 75 ]
   [[ "$stderr" == *"still being built by lane-x after 30s"* ]]
   [ "$(runs)" = 0 ]
-  # The same live holder, but past the build age limit on the fake clock: broken, and built.
-  ORCHESTRATE_NOW=9000 run --separate-stderr sb --class verify --name apk --dir "$T/a" -- mkapk
-  [ "$status" -eq 0 ]
-  [[ "$stderr" == *"breaking the stale build lock"* ]]
-  [ "$(runs)" = 1 ]
-  [ ! -e "$T/build/shared/$F--apk.lock" ]
+  # The same live holder hours later on the fake clock (an older copy's lock, line 2 its epoch):
+  # still not broken (#523).
+  ORCHESTRATE_NOW=90000 run --separate-stderr sb --class verify --name apk --dir "$T/a" --wait 0 -- mkapk
+  [ "$status" -eq 75 ]
+  [ "$(printf '%s\n' "$stderr" | grep -c "breaking the stale build lock" || true)" -eq 0 ]
+  [ "$(runs)" = 0 ]
+  [ "$(sed -n 1p "$T/build/shared/$F--apk.lock/owner")" = "$hold_pid" ]
   # A holder whose PID is gone: broken at once.
   sleep 0 & dead=$!
   wait "$dead"
@@ -200,7 +243,164 @@ fp() { "$SCRIPTS/fingerprint.sh" --dir "$1" --fingerprint-only; }
   printf '%s\n1000\nlane-z\n' "$hold_pid" >"$T/build/shared/$F--two.lock/owner"
   run sb --class verify --name two --dir "$T/b" --wait 0 -- mkapk
   [[ "$(row)" == *$'\treused\t'* ]]
+  [ "$(runs)" = 1 ]
+}
+
+@test "a dead holder's lock is broken, but only by the lane that holds the flock (#523)" {
+  F=$(fp "$T/a") L="$T/build/shared/$(fp "$T/a")--apk.lock"
+  sleep 0 & dead=$!
+  wait "$dead"
+  mkdir -p "$L"
+  printf '%s\n%s\nlane-x\n' "$dead" "Thu Jan 1 00:00:00 2026" >"$L/owner"
+  # Another lane holds the flock (it is judging this lock, or has broken it and builds): hands off.
+  hold_flock "$T/build/shared/$F--apk.flock"
+  run --separate-stderr sb --class verify --name apk --dir "$T/a" --wait 0 -- mkapk
+  [ "$status" -eq 75 ]
+  [[ "$stderr" == *"still being built by lane-x"* ]]
+  [ "$(runs)" = 0 ]
+  [ "$(sed -n 1p "$L/owner")" = "$dead" ]
+  touch "$T/unflock"
+  wait "$flock_pid"
+  # The flock is free: this lane judges the lock, breaks it and builds.
+  run --separate-stderr sb --class verify --name apk --dir "$T/a" --wait 0 -- mkapk
+  [ "$status" -eq 0 ]
+  [[ "$stderr" == *"breaking the stale build lock of $F--apk (holder $dead)"* ]]
+  [[ "$(row)" == *$'\tbuilt\t'* ]]
+  [ "$(runs)" = 1 ]
+  [ ! -e "$L" ]
+}
+
+@test "a lock whose pid is alive with another start time (a reused pid) is broken (#523)" {
+  F=$(fp "$T/a") L="$T/build/shared/$(fp "$T/a")--apk.lock"
+  mkdir -p "$L"
+  printf '%s\n%s\nlane-x\n' "$$" "Thu Jan 1 00:00:00 2026" >"$L/owner"
+  run --separate-stderr sb --class verify --name apk --dir "$T/a" --wait 0 -- mkapk
+  [ "$status" -eq 0 ]
+  [[ "$stderr" == *"breaking the stale build lock of $F--apk (holder $$)"* ]]
+  [[ "$(row)" == *$'\tbuilt\t'* ]]
+  [ "$(runs)" = 1 ]
+  [ ! -e "$L" ]
+}
+
+@test "a pid-less lock is broken once over a minute old, and only by the flock holder (#523)" {
+  F=$(fp "$T/a") L="$T/build/shared/$(fp "$T/a")--apk.lock"
+  # A run killed between its mkdir and its owner write: young, it is still held.
+  mkdir -p "$L"
+  run sb --class verify --name apk --dir "$T/a" --wait 0 -- mkapk
+  [ "$status" -eq 75 ]
+  [ -d "$L" ]
+  age_min "$L" 2
+  hold_flock "$T/build/shared/$F--apk.flock"
+  run sb --class verify --name apk --dir "$T/a" --wait 0 -- mkapk
+  [ "$status" -eq 75 ]
+  [ -d "$L" ]
+  [ "$(runs)" = 0 ]
+  touch "$T/unflock"
+  wait "$flock_pid"
+  run --separate-stderr sb --class verify --name apk --dir "$T/a" --wait 0 -- mkapk
+  [ "$status" -eq 0 ]
+  [[ "$stderr" == *"breaking the stale build lock of $F--apk (holder unknown)"* ]]
+  [[ "$(row)" == *$'\tbuilt\t'* ]]
+  [ ! -e "$L" ]
+}
+
+@test "a lock is left alone when it changes before the removal, holds other files, or the flock file cannot be opened (#523)" {
+  F=$(fp "$T/a") L="$T/build/shared/$(fp "$T/a")--apk.lock"
+  mkdir -p "$L"
+  # Judged dead (pid 1 runs with another start time; kill -0 may be refused, ps still sees it), but
+  # an older copy's owner lands before the re-read: not removed.
+  printf '1\n%s\nlane-x\n' "Thu Jan 1 00:00:00 2026" >"$L/owner"
+  printf '%s\n1000\nlane-old\n' "$$" >"$T/swap"
+  PS_SWAP="$T/swap" PS_LOCK="$L" run --separate-stderr sb --class verify --name apk --dir "$T/a" --wait 0 -- mkapk
+  [ "$status" -eq 75 ]
+  [[ "$stderr" == *"still being built by lane-old"* ]]
+  [ "$(sed -n 1p "$L/owner")" = "$$" ]
+  # Pid 1 with another start time and nothing else changing: broken.
+  printf '1\n%s\nlane-x\n' "Thu Jan 1 00:00:00 2026" >"$L/owner"
+  run --separate-stderr sb --class verify --name apk --dir "$T/a" --wait 0 -- mkapk
+  [ "$status" -eq 0 ]
+  [[ "$stderr" == *"breaking the stale build lock of $F--apk (holder 1)"* ]]
+  # A dead holder's lock with something else in it is left in place.
+  sleep 0 & dead=$!
+  wait "$dead"
+  L2="$T/build/shared/$F--two.lock"
+  mkdir -p "$L2"
+  printf '%s\n%s\nlane-y\n' "$dead" "Thu Jan 1 00:00:00 2026" >"$L2/owner"
+  touch "$L2/other"
+  run sb --class verify --name two --dir "$T/a" --wait 0 -- mkapk
+  [ "$status" -eq 75 ]
+  [ -f "$L2/other" ]
+  [ "$(runs)" = 1 ]
+  # The flock file cannot be opened: exit 1, nothing built.
+  mkdir "$T/build/shared/$F--three.flock"
+  run --separate-stderr sb --class verify --name three --dir "$T/a" -- mkapk
+  [ "$status" -eq 1 ]
+  [ "$stderr" = "shared-build.sh: cannot open $T/build/shared/$F--three.flock" ]
+  [ "$(runs)" = 1 ]
+}
+
+@test "a live third lane's lock is never removed, even when the waiter read an earlier holder's pid (#523)" {
+  F=$(fp "$T/a") L="$T/build/shared/$(fp "$T/a")--apk.lock"
+  # P3 holds the flock and the lock; the waiter's read of the owner returns P1, a holder that has
+  # since released and exited (race B: the read, then the change of hands, then the verdict).
+  mkdir -p "$L"
+  hold_flock "$T/build/shared/$F--apk.flock"
+  printf '%s\n%s\nlane-3\n' "$flock_pid" "$(lstart "$flock_pid")" >"$L/owner"
+  sleep 0 & p1=$!
+  wait "$p1"
+  echo "$p1" >"$T/p1"
+  SED_LIE="$T/p1" run --separate-stderr sb --class verify --name apk --dir "$T/a" --wait 0 -- mkapk
+  [ "$status" -eq 75 ]
+  [[ "$stderr" == *"still being built by lane-3"* ]]
+  [ "$(runs)" = 0 ]
+  [ "$(sed -n 1p "$L/owner")" = "$flock_pid" ]
+  [ "$(sed -n 3p "$L/owner")" = lane-3 ]
+}
+
+@test "a killed lane's build, still running, does not keep the lock from the next lane (#523)" {
+  export GO="$T/go"
+  F=$(fp "$T/a")
+  # The script itself in the background (not the sb function), so $! is its pid.
+  "$SCRIPTS/shared-build.sh" --class verify --name apk --dir "$T/a" -- mkapk >/dev/null 2>&1 3>&- &
+  a=$!
+  wait_for "$GO.started"
+  build=$(cat "$GO.started")
+  kill -9 "$a"
+  wait "$a" || true
+  # Its build is an orphan that still runs (it waits for $GO); the flock must be free all the same.
+  kill -0 "$build"
+  unset GO
+  run --separate-stderr sb --class verify --name apk --dir "$T/b" --wait 5 -- mkapk
+  [ "$status" -eq 0 ]
+  [[ "$stderr" == *"breaking the stale build lock of $F--apk (holder $a)"* ]]
+  [[ "$(row)" == *$'\tbuilt\t'* ]]
   [ "$(runs)" = 2 ]
+  [ ! -e "$T/build/shared/$F--apk.lock" ]
+  kill -0 "$build"
+  touch "$T/go"
+  for _ in $(seq 1 200); do kill -0 "$build" 2>/dev/null || break; sleep 0.05; done
+}
+
+@test "pin: a lane that takes the lock after the build it waited on finished reuses it (#523)" {
+  export GO="$T/go"
+  F=$(fp "$T/a")
+  "$SCRIPTS/shared-build.sh" --class verify --name apk --dir "$T/a" -- mkapk >"$T/a.out" 2>&1 3>&- &
+  a=$!
+  wait_for "$GO.started"
+  unset GO
+  # Lane b finds no build yet, and its first flock try waits for lane a to exit (marking $T/gated):
+  # it takes the lock after the build is complete, and the re-check under the lock reuses it.
+  PERL_GATE_PID=$a "$SCRIPTS/shared-build.sh" --class verify --name apk --dir "$T/b" -- mkapk >"$T/b.out" 2>"$T/b.err" 3>&- &
+  b=$!
+  wait_for "$T/gated"
+  touch "$T/go"
+  wait "$a"
+  wait "$b"
+  [[ "$(cat "$T/a.out")" == *$'\tbuilt\t'* ]]
+  [ "$(awk -F'\t' '$1 == "shared-build"' "$T/b.out")" = "$(printf 'shared-build\treused\t%s' "$T/build/shared/$F--apk")" ]
+  [ ! -s "$T/b.err" ]
+  [ "$(runs)" = 1 ]
+  [ ! -e "$T/build/shared/$F--apk.lock" ]
 }
 
 @test "shared builds are pruned to the keep count and size cap; partial builds go too" {
