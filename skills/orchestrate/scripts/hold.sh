@@ -44,7 +44,10 @@
 # and is over 10 minutes old, after re-reading pid and start just before the removal; only the flock
 # holder ever judges or removes it, so two waiters never both break it (models/hold-lock). An older
 # copy does not see the flock, and one that holds holds.lock over 10 minutes (its check --release
-# holds it across slow gh reads) is taken for dead: update every copy together. Waits 5 s for the lock.
+# holds it across slow gh reads) is taken for dead: update every copy together. A run frees the lock
+# (its own, or a dead holder's) by renaming holds.lock to a tombstone, holds.lock.dead.*, then
+# removing that, so a run killed mid-release leaves no pid-less holds.lock to wait out (#531); the
+# next flock holder removes the tombstone, which older copies ignore. Waits 5 s for the lock.
 # Exit: 0 ok | 2 usage | 3 not held (release) or stale holds found (stale) | 4 the hold file is
 #       locked by another writer | 5 a write failed, or the lock could not be taken
 set -euo pipefail
@@ -159,19 +162,33 @@ lock_busy() {
   elif [[ "$p" =~ ^[0-9]+$ ]] && owner_alive "$p" "$s"; then
     return 0
   fi
-  # Remove it only while it is still the lock judged.
+  # Remove it only while it is still the lock judged, and holds nothing else (else leave it, and wait).
   read_owner
   [[ "$o_pid" == "$p" && "$o_start" == "$s" ]] || return 0
+  [[ -z "$(find "$lockd" -mindepth 1 -maxdepth 1 ! -name pid ! -name start 2>/dev/null)" ]] || return 0
   echo "hold.sh: removing $lockd, a lock whose holder is gone${p:+ (pid $p)}" >&2
-  rm -f "$lockd/pid" "$lockd/start"
-  rmdir "$lockd" 2>/dev/null || return 0   # something else in it: leave it, and wait
+  bury || return 0
   return 1
 }
+# bury (with the flock held): rename $lockd to a tombstone, $lockd.dead.<pid>.<random>, in one
+# step, then remove the tombstone. A run killed between the two leaves a tombstone, which no run
+# waits on, never a pid-less $lockd that blocks every run for 10 minutes (#531); the next flock
+# holder sweeps it (sweep). Test-only: with ORCHESTRATE_HOLD_TEST_PAUSE=DIR, between the two it
+# marks DIR/buried and waits (10 s at most) for DIR/go.
+bury() {
+  local t="$lockd.dead.$$.$RANDOM" d=${ORCHESTRATE_HOLD_TEST_PAUSE:-} i
+  mv "$lockd" "$t" 2>/dev/null || return 1
+  if [[ -n "$d" ]]; then touch "$d/buried"; for ((i = 0; i < 100; i++)); do [[ -e "$d/go" ]] && break; sleep 0.1 9>&-; done; fi
+  rm -rf "$t"
+}
+# sweep (on taking the flock): remove the tombstones of runs killed mid-bury. Every run holds the
+# flock while it buries, so a tombstone the flock holder sees is no live run's.
+sweep() {
+  local t
+  for t in "$lockd".dead.*; do [[ ! -d "$t" ]] || rm -rf "$t"; done
+}
 unlock() {
-  if [[ "$locked" == yes ]] && own_lock; then
-    rm -f "$lockd/pid" "$lockd/start"
-    rmdir "$lockd" 2>/dev/null || true
-  fi
+  if [[ "$locked" == yes ]] && own_lock; then bury || true; fi
   locked=no
   exec 9>&-   # the kernel drops the flock
 }
@@ -184,14 +201,14 @@ lock() {
     if [[ "$flocked" == no ]]; then
       rc=0; flock_try || rc=$?
       ((rc <= 1)) || { echo "error: could not lock $flockf (perl flock exit $rc)" >&2; exit 5; }
-      ((rc == 1)) || flocked=yes
+      ((rc == 1)) || { flocked=yes; sweep; }
     fi
     if [[ "$flocked" == yes ]]; then
       if mkdir "$lockd" 2>/dev/null; then
         locked=yes
         # start first: a run killed before its pid write leaves a pid-less lock, judged by age.
         { printf '%s\n' "$mystart" >"$lockd/start" && printf '%s\n' "$$" >"$lockd/pid"; } 2>/dev/null && own_lock && return 0
-        rm -f "$lockd/pid" "$lockd/start"; rmdir "$lockd" 2>/dev/null || true; echo "error: could not write the owner of $lockd" >&2; exit 5
+        bury || true; echo "error: could not write the owner of $lockd" >&2; exit 5
       fi
       lock_busy || continue
     fi

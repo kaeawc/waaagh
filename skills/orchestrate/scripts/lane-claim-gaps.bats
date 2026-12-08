@@ -179,3 +179,66 @@ add() { "$SCRIPTS/lane-claim.sh" add --worktree "$1" --branch "work/$2-x" --issu
   [ "$output" = "lane-claim.sh: cannot open $STATE/.lanes.flock" ]
   [ "$(cut -f6 "$STATE/lanes.tsv")" = active ]
 }
+
+# tombs: how many tombstones (.lanes.lock.dead.*) are left in the state dir.
+tombs() { find "$STATE" -maxdepth 1 -name '.lanes.lock.dead.*' | wc -l | tr -d ' '; }
+
+@test "a run killed between the rename and the removal of its release blocks nobody (#531)" {
+  stub_gh_prs
+  mkdir "$BATS_TEST_TMPDIR/p"
+  ORCHESTRATE_LANE_CLAIM_TEST_PAUSE="$BATS_TEST_TMPDIR/p" "$SCRIPTS/lane-claim.sh" add --worktree wt-a --branch work/1-x --issues 1 --files a.ts --repo o/r >/dev/null 2>&1 3>&- &
+  a=$!
+  wait_for "$BATS_TEST_TMPDIR/p/buried"
+  kill -9 "$a"
+  wait "$a" || true
+  # Killed mid-release: .lanes.lock is gone already, only its tombstone is left.
+  [ ! -e "$STATE/.lanes.lock" ]
+  [ "$(tombs)" -eq 1 ]
+  # One round, no wait: the next add takes the lock at once (not exit 4 for 10 minutes), and
+  # sweeps the tombstone.
+  ORCHESTRATE_LANE_CLAIM_WAIT=0 run add wt-b 2 b.ts
+  [ "$status" -eq 0 ]
+  [ "$output" = "ok: lane wt-b claimed issues 2 files b.ts" ]
+  [ "$(tombs)" -eq 0 ]
+  [ ! -e "$STATE/.lanes.lock" ]
+  [ "$(cut -f1 "$STATE/lanes.tsv" | tr '\n' ' ')" = "wt-a wt-b " ]
+}
+
+@test "a run killed between the rename and the removal of a dead holder's lock blocks nobody (#531)" {
+  stub_gh_prs
+  mkdir "$BATS_TEST_TMPDIR/p"
+  sh -c 'exit 0' &
+  dead=$!
+  wait "$dead"
+  mkdir "$STATE/.lanes.lock"
+  echo "$dead" >"$STATE/.lanes.lock/pid"
+  echo "Thu Jan 1 00:00:00 2026" >"$STATE/.lanes.lock/start"
+  ORCHESTRATE_LANE_CLAIM_TEST_PAUSE="$BATS_TEST_TMPDIR/p" "$SCRIPTS/lane-claim.sh" add --worktree wt-a --branch work/1-x --issues 1 --files a.ts --repo o/r >/dev/null 2>&1 3>&- &
+  a=$!
+  wait_for "$BATS_TEST_TMPDIR/p/buried"
+  kill -9 "$a"
+  wait "$a" || true
+  [ ! -e "$STATE/.lanes.lock" ]
+  [ "$(tombs)" -eq 1 ]
+  ORCHESTRATE_LANE_CLAIM_WAIT=0 run add wt-b 2 b.ts
+  [ "$status" -eq 0 ]
+  [ "$(tombs)" -eq 0 ]
+  [ "$(cut -f1 "$STATE/lanes.tsv")" = wt-b ]
+}
+
+@test "a live run mid-release keeps the flock: its tombstone is not swept, and the next run waits (#531)" {
+  stub_gh_prs
+  mkdir "$BATS_TEST_TMPDIR/p"
+  ORCHESTRATE_LANE_CLAIM_TEST_PAUSE="$BATS_TEST_TMPDIR/p" "$SCRIPTS/lane-claim.sh" add --worktree wt-a --branch work/1-x --issues 1 --files a.ts --repo o/r >/dev/null 2>&1 3>&- &
+  a=$!
+  wait_for "$BATS_TEST_TMPDIR/p/buried"
+  ORCHESTRATE_LANE_CLAIM_WAIT=1 run add wt-b 2 b.ts
+  [ "$status" -eq 4 ]
+  [ "$output" = "lane-claim.sh: lanes.tsv is locked" ]
+  [ "$(tombs)" -eq 1 ]
+  touch "$BATS_TEST_TMPDIR/p/go"
+  wait "$a"
+  [ "$(tombs)" -eq 0 ]
+  [ ! -e "$STATE/.lanes.lock" ]
+  [ "$(cut -f1 "$STATE/lanes.tsv")" = wt-a ]
+}

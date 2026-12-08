@@ -40,24 +40,27 @@ models/device-lock/DeviceLock_sharedname.cfg	violation	ci	NoForeignRelease	two a
 models/device-lock/DeviceLock_flock.cfg	pass	ci	-	the fix of #503: all six properties hold
 models/device-lock/DeviceLock_flock_pidreuse.cfg	pass	ci	-	the fix of #503 with PID reuse
 models/device-lock/DeviceLock_flock_mixed.cfg	violation	ci	MutualExclusion	documented residual: an old copy and the fix together
-models/lane-claim-lock/LaneClaimLock.cfg	pass	ci	-	#520: the flock guards the stale break; deaths, a dead run's lock with or without its pid: MutualExclusion, NoLiveBreak and DeadHolderReclaimable hold (12,626 states)
+models/lane-claim-lock/LaneClaimLock.cfg	pass	ci	-	#520, #531: the flock guards the stale break, removal by tombstone; deaths, a dead run's lock with or without its pid: MutualExclusion, NoLiveBreak, DeadHolderReclaimable, NoStrandedLock and NoLiveSweep hold (14,333 states)
 models/lane-claim-lock/LaneClaimLock_nodeath.cfg	pass	ci	-	#507, #520: nobody killed, no holder over 10 min: safety holds
 models/lane-claim-lock/LaneClaimLock_stall.cfg	pass	ci	-	#520: a live holder over 5 (and 10) min is never broken: only the flock holder judges, and a live pid is busy
-models/lane-claim-lock/LaneClaimLock_noflock.cfg	violation	ci	NoLiveBreak	#520 evidence: the same break with the dir alone, two waiters both break the dead lock (14 states)
-models/hold-lock/HoldLock.cfg	pass	ci	-	#521, #522: every role and leftover lock, deaths: MutualExclusion holds (686,951 states)
+models/lane-claim-lock/LaneClaimLock_noflock.cfg	violation	ci	NoLiveBreak	#520 evidence: the same break with the dir alone, two waiters both break the dead lock (15 states)
+models/lane-claim-lock/LaneClaimLock_twostep.cfg	violation	ci	NoStrandedLock	#531 evidence: the release before #531 (rm -f pid start, then rmdir); a kill between them strands a pid-less lock (7 states)
+models/hold-lock/HoldLock.cfg	pass	ci	-	#521, #522, #531: every role and leftover lock, deaths: MutualExclusion holds (786,830 states)
 models/hold-lock/HoldLock_release.cfg	pass	ci	-	the fix of #521: check --release releases only the row it judged, under the lock
-models/hold-lock/HoldLock_wedge.cfg	pass	ci	-	the fix of #522: a dead holder's lock is broken, never waited on to exit 4
-models/hold-lock/HoldLock_break.cfg	pass	ci	-	#522: the stale break under the flock, deaths and three waiters: no live lock removed, MutualExclusion holds (467,302 states)
-models/hold-lock/HoldLock_noflock.cfg	violation	ci	NoLiveBreak	#522 evidence: the same break with the dir alone, two waiters both break the dead lock (14 states)
+models/hold-lock/HoldLock_wedge.cfg	pass	ci	-	the fix of #522: a dead holder's lock is broken, never waited on to exit 4; #531: a kill mid-removal strands no lock, no live tombstone swept
+models/hold-lock/HoldLock_break.cfg	pass	ci	-	#522, #531: the stale break under the flock, removal by tombstone, deaths and three waiters: no live lock removed, MutualExclusion, NoStrandedLock and NoLiveSweep hold (538,117 states)
+models/hold-lock/HoldLock_noflock.cfg	violation	ci	NoLiveBreak	#522 evidence: the same break with the dir alone, two waiters both break the dead lock (15 states)
+models/hold-lock/HoldLock_twostep.cfg	violation	ci	NoStrandedLock	#531 evidence: the release before #531 (rm -f pid start, then rmdir); a kill between them strands a pid-less lock (7 states)
 models/shared-build-lock/SharedBuildLock.cfg	pass	ci	-	#523: the flock guards the stale break; deaths, a dead run's lock with or without its pid: MutualExclusion, NoLiveBreak and DeadHolderReclaimable hold (12,626 states)
 models/shared-build-lock/SharedBuildLock_nodeath.cfg	pass	ci	-	#523: nobody killed: a waiter never judges while a live holder has the flock, so race B is gone
 models/shared-build-lock/SharedBuildLock_noflock.cfg	violation	ci	NoLiveBreak	#523 evidence: the same break with the dir alone, two waiters both break the dead lock (14 states)
-models/slots-lock/SlotsLock.cfg	pass	ci	-	#524: the flock guards the pool lock's break; deaths, a dead wrapper's lock (with or without its pid) and slot: SlotExclusion, PoolLockExclusion and NoLiveBreak hold (242,002 distinct states, about 3 s with 1 worker)
+models/slots-lock/SlotsLock.cfg	pass	ci	-	#524, #531: the flock guards the pool lock's break, removal by tombstone; deaths, a dead wrapper's lock (with or without its pid) and slot: SlotExclusion, PoolLockExclusion, NoLiveBreak, NoStrandedLock and NoLiveSweep hold (277,054 distinct states, about 3 s with 1 worker)
 models/slots-lock/SlotsLock_clean.cfg	pass	ci	-	#524: nothing left at the start, deaths: a killed wrapper's slot is swept by one flock holder only
 models/slots-lock/SlotsLock_nodeath.cfg	pass	ci	-	#524: nobody killed: a waiter never judges while the holder has the flock, so the pool lock is exclusive
 models/slots-lock/SlotsLock_nodeath_slot.cfg	pass	ci	-	#507: nobody killed, nothing left: the slot stays exclusive
 models/slots-lock/SlotsLock_deadslot.cfg	pass	ci	-	#507: only a killed wrapper's slot at the start, nobody else killed: the slot stays exclusive
-models/slots-lock/SlotsLock_noflock.cfg	violation	ci	SlotExclusion	#524 evidence: the same lock with the dir alone; two waiters both break the dead wrapper's lock and both sweep its slot (32 states)
+models/slots-lock/SlotsLock_noflock.cfg	violation	ci	SlotExclusion	#524 evidence: the same lock with the dir alone; two waiters both break the dead wrapper's lock and both sweep its slot (35 states)
+models/slots-lock/SlotsLock_twostep.cfg	violation	ci	NoStrandedLock	#531 evidence: the pool lock's release before #531 (rm -f pid start, then rmdir); a kill between them strands a pid-less lock (11 states)
 models/merge-sensitive-lock/MergeSensitiveLock.cfg	pass	ci	-	#525: the guard flock; deaths, a kept or at-less lock left: MutualExclusion and NoLiveBreak hold (104,678 states)
 models/merge-sensitive-lock/MergeSensitiveLock_nodeath.cfg	pass	ci	-	#507, #525: nobody killed, 3 runs; a lock is never read between its pr and at writes (2,687 states)
 models/merge-sensitive-lock/MergeSensitiveLock_noguard.cfg	violation	ci	MutualExclusion	#525 evidence: the script before #525, 2 runs; a lock read before its at write counts as expired (16 states)

@@ -35,7 +35,10 @@
 # just before the removal; only the flock holder judges or removes it, so two waiters never both
 # break it, and a live holder's lock is never broken, however long it holds it (a REST read with
 # --files can take minutes). Every child run while the lock is held gets fd 9 closed, so a gh read
-# left running by a killed holder never keeps the lock (models/lane-claim-lock). An older copy
+# left running by a killed holder never keeps the lock (models/lane-claim-lock). A run frees the
+# lock (its own, or a dead holder's) by renaming .lanes.lock to a tombstone, .lanes.lock.dead.*,
+# then removing that, so a run killed mid-release leaves no pid-less .lanes.lock to wait out (#531);
+# the next flock holder removes the tombstone, which older copies ignore. An older copy
 # does not see the flock and can overlap a new run between the new run's mkdir and its pid write;
 # it cannot break a new holder's lock (its rmdir fails on the non-empty dir), but nor can it clear
 # a dead new holder's, so it exits 4 until a new copy runs: update every copy together. Waits $ORCHESTRATE_LANE_CLAIM_WAIT seconds (default 30) for the lock, then exit 4.
@@ -111,21 +114,35 @@ lock_busy() {
   elif [[ "$p" =~ ^[0-9]+$ ]] && owner_alive "$p" "$s"; then
     return 0
   fi
-  # Remove it only while it is still the lock judged.
+  # Remove it only while it is still the lock judged, and holds nothing else (else leave it, and wait).
   read_owner
   [[ "$o_pid" == "$p" && "$o_start" == "$s" ]] || return 0
+  [[ -z "$(exec 9>&-; find "$lock" -mindepth 1 -maxdepth 1 ! -name pid ! -name start 2>/dev/null)" ]] || return 0
   echo "lane-claim.sh: removing $lock, a lock whose holder is gone${p:+ (pid $p)}" >&2
-  rm -f "$lock/pid" "$lock/start" 9>&-
-  rmdir "$lock" 9>&- 2>/dev/null || return 0   # something else in it: leave it, and wait
+  bury || return 0
   return 1
+}
+# bury (with the flock held): rename $lock to a tombstone, $lock.dead.<pid>.<random>, in one step,
+# then remove the tombstone. A run killed between the two leaves a tombstone, which no run waits
+# on, never a pid-less $lock that blocks every run for 10 minutes (#531); the next flock holder
+# sweeps it (sweep). Test-only: with ORCHESTRATE_LANE_CLAIM_TEST_PAUSE=DIR, between the two it
+# marks DIR/buried and waits (10 s at most) for DIR/go.
+bury() {
+  local t="$lock.dead.$$.$RANDOM" d=${ORCHESTRATE_LANE_CLAIM_TEST_PAUSE:-} i
+  mv "$lock" "$t" 9>&- 2>/dev/null || return 1
+  if [[ -n "$d" ]]; then touch "$d/buried" 9>&-; for ((i = 0; i < 100; i++)); do [[ -e "$d/go" ]] && break; sleep 0.1 9>&-; done; fi
+  rm -rf "$t" 9>&-
+}
+# sweep (on taking the flock): remove the tombstones of runs killed mid-bury. Every run holds the
+# flock while it buries, so a tombstone the flock holder sees is no live run's.
+sweep() {
+  local t
+  for t in "$lock".dead.*; do [[ ! -d "$t" ]] || rm -rf "$t" 9>&-; done
 }
 # unlock (the EXIT trap): remove the directory while it is still this run's; the kernel drops the
 # flock when fd 9 closes.
 unlock() {
-  if [[ "$locked" == yes ]] && own_lock; then
-    rm -f "$lock/pid" "$lock/start" 9>&-
-    rmdir "$lock" 9>&- 2>/dev/null || true
-  fi
+  if [[ "$locked" == yes ]] && own_lock; then bury || true; fi
   locked=no
   exec 9>&-
 }
@@ -145,7 +162,7 @@ with_lock() { # serialize writers
     if [[ "$flocked" == no ]]; then
       rc=0; flock_try || rc=$?
       ((rc <= 1)) || { echo "lane-claim.sh: cannot lock $flockf (perl flock exit $rc)" >&2; exit 4; }
-      ((rc == 1)) || flocked=yes
+      ((rc == 1)) || { flocked=yes; sweep; }
     fi
     if [[ "$flocked" == yes ]]; then
       if take_dir; then
@@ -155,7 +172,7 @@ with_lock() { # serialize writers
           "$@"
           return
         fi
-        rm -f "$lock/pid" "$lock/start" 9>&-; rmdir "$lock" 9>&- 2>/dev/null || true
+        bury || true # one step, as a release: a kill here leaves a tombstone, not a pid-less lock
         echo "lane-claim.sh: could not write the owner of $lock" >&2; exit 4
       fi
     fi
