@@ -31,8 +31,9 @@ start with a `- ` or `* ` bullet; the key is case-sensitive. An empty reason, or
 Every script under `skills/orchestrate/scripts/` that takes a lock has a row in `coverage.tsv` or
 a reason here. None of the six of #507 reused a modelled protocol (none took a flock, none
 compared a start time or a token on its lock), so each has its own small model; `gh-budget.sh`
-has none, for the reason below. `hold.sh` (#522) and `shared-build.sh` (#523) have since taken the
-flock protocol of `device-lock.sh`, and their models were updated with it.
+has none, for the reason below. `hold.sh` (#522), `shared-build.sh` (#523) and `_slots.sh`'s
+pool lock (#524) have since taken the flock protocol of `device-lock.sh`, and their models were
+updated with it.
 
 | Script | Lock | Model |
 |---|---|---|
@@ -42,7 +43,7 @@ flock protocol of `device-lock.sh`, and their models were updated with it.
 | `lane-claim.sh` | `.lanes.flock` (flock), then `.lanes.lock` (mkdir, owner pid and start) | `lane-claim-lock/` |
 | `hold.sh` | `holds.flock` (flock), then `holds.lock` (mkdir, owner pid and start) | `hold-lock/` |
 | `shared-build.sh` | `<key>.flock` (flock), then `<key>.lock` (mkdir, owner pid and start) | `shared-build-lock/` |
-| `_slots.sh` | `POOL/.lock` and the slot dirs | `slots-lock/` |
+| `_slots.sh` | `POOL/.lock.flock` (flock, fd 8), then `POOL/.lock` (mkdir, pid and start), and the slot dirs | `slots-lock/` |
 | `pr-merge.sh` | `locks/sensitive-*` | `merge-sensitive-lock/` |
 | `gh-budget.sh` | `gh-budget/lock` | none: best effort by design (below) |
 
@@ -220,8 +221,8 @@ Ghost that died before the model starts, and age as a flag that may turn on for 
 (or, with `Stall`, any). None models PID reuse. Run them with
 `models/mkdir-lock/check.sh models/<dir>/<config>`. The `violation` rows are the scripts as they
 are on main: known bugs found by #507, recorded and not fixed here (hold-lock's two are fixed:
-#521, #522). Times and state counts are
-with `TLC_WORKERS=1`; every configuration takes a few seconds or less except `SlotsLock.cfg`.
+#521, #522; slots-lock's three: #524). Times and state counts are
+with `TLC_WORKERS=1`; every configuration takes a few seconds or less.
 
 ### lane-claim-lock
 
@@ -311,19 +312,29 @@ another older copy as before. Every configuration takes a second or less with on
 
 ### slots-lock
 
-`SlotsLock.tla`: `_slots.sh` with a one-slot pool (an exclusive class, boot or heavy). It covers
-`slot_lock`, the pool lock `POOL/.lock` with a pid file, which is broken when the pid fails
-`kill -0` or the dir is over 1 min old (moved to a tombstone, no compare). It also covers
-`slot_try`'s sweep and claim (`mkdir`, then the holder file linked in) under that lock,
-`slot_unlock`, `slot_release` (no pool lock), and a waiter's exit at its deadline.
+`SlotsLock.tla`: `_slots.sh` with a one-slot pool (an exclusive class, boot or heavy), as fixed by
+#524. It covers `slot_lock`: a kernel flock on `POOL/.lock.flock` (fd 8; fd 9 is the flock of
+`shared-build.sh`, `hold.sh` and `main-sync.sh`), kept across its rounds once held, and under it
+the directory `POOL/.lock` with this process's start and pid. Only the flock holder judges the
+directory: a pid that lives is busy, a pid-less dir is busy until over 1 min old; otherwise it
+re-reads pid and start and, only if unchanged, removes the files and `rmdir`s the dir. It also
+covers `slot_try`'s sweep and claim (`mkdir`, then the holder file linked in) under that lock,
+`slot_unlock` (the dir while it is its own, then fd 8 closed, so the command never holds the
+flock), `slot_release` (no pool lock), and a waiter's exit at its deadline. The sweep's verdict and
+its `mv` are still separate steps: they are safe because every process that makes or moves a slot
+dir holds the flock, and `slot_release` removes only its own live claim, which no sweep judges
+stale. Not modelled: older copies (no flock; a lock with a pid and no start, which the new code
+breaks by age, over 1 min, as the old code did). With `Flock = FALSE` the flock excludes nobody:
+the directory alone (evidence).
 
 | Configuration | Question | Result |
 |---|---|---|
-| `SlotsLock.cfg` | deaths, a dead wrapper's lock and slot at the start | SlotExclusion violated, 26 states (45 to 65 s with one worker, measured on two laptops): two processes hold the pool lock, both judge the dead slot stale, and the second sweeps the first's new claim |
-| `SlotsLock_clean.cfg` | nothing left at the start, deaths | SlotExclusion violated, 31 states: one wrapper is killed while it runs in the slot, and a waiter's verdict on its gone pid lets two processes into the pool lock |
-| `SlotsLock_nodeath.cfg` | nobody killed: is the pool lock exclusive? | PoolLockExclusion violated, 18 states (the same out-of-date `kill -0` verdict) |
-| `SlotsLock_nodeath_slot.cfg` | nobody killed: is the slot exclusive? | passes (32,492 distinct states): with no stale slot, the slot's own mkdir keeps it exclusive |
-| `SlotsLock_deadslot.cfg` | a killed wrapper's slot at the start, nobody else killed | passes (32,792 distinct states): the first lock holder sweeps it before any pid can go stale |
+| `SlotsLock.cfg` | deaths, a dead wrapper's lock (with or without its pid) and slot at the start | passes SlotExclusion, PoolLockExclusion and NoLiveBreak (242,002 distinct states, about 3 s). Before #524 (no flock, no re-read) SlotExclusion failed in 26 states: two processes held the pool lock, both judged the dead slot stale, and the second swept the first's new claim. With `Flock = FALSE` and the re-read it still fails (NoLiveBreak in 14 states, SlotExclusion in 32) |
+| `SlotsLock_clean.cfg` | nothing left at the start, deaths | passes the same three (37,341 distinct states). Before #524 SlotExclusion failed in 31 states; with `Flock = FALSE` it fails in 39 (NoLiveBreak in 18) |
+| `SlotsLock_nodeath.cfg` | nobody killed: is the pool lock exclusive, and is a live holder's never broken? | passes (2,327 distinct states). Before #524 PoolLockExclusion failed in 18 states (an out-of-date `kill -0` verdict); with no flock and no re-read it fails in 23. The re-read alone (no flock) also passes here, since a pid read can go stale only when its holder released |
+| `SlotsLock_nodeath_slot.cfg` | nobody killed: is the slot exclusive? | passes (2,327 distinct states): with no stale slot, the slot's own mkdir keeps it exclusive |
+| `SlotsLock_deadslot.cfg` | a killed wrapper's slot at the start, nobody else killed | passes (2,354 distinct states): the first lock holder sweeps it |
+| `SlotsLock_noflock.cfg` | the same lock with the directory alone (`Flock = FALSE`), a dead wrapper's lock and slot, nobody else killed | SlotExclusion violated, 32 states: two waiters both judge the dead lock and re-read it unchanged; the first removes it and takes the path, the second removes that new lock, both judge the dead slot stale, and the second's `mv` moves the first's live claim |
 
 ### merge-sensitive-lock
 

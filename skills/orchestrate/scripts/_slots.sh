@@ -5,10 +5,12 @@
 # A holder whose PID is gone, or whose PID now belongs to a different process (start time differs),
 # is stale: its slot is renamed away atomically (mv) and taken. A live PID whose start time cannot be
 # read (ps failed under load, now or at claim time) is live: nothing sweeps a slot it cannot disprove.
-# Sweeping and claiming run under a per-pool lock (POOL/.lock, a mkdir lock holding the claimer's
-# PID), so a sweeper never acts on a verdict about a slot that was claimed since (#236). A lock whose
-# PID is dead, or that is over a minute old, is broken. The holder is hard-linked into place (ln
-# fails if one exists), and a claim whose slot vanished mid-write retries instead of running unslotted.
+# Sweeping and claiming run under a per-pool lock (a flock on POOL/.lock.flock, fd 8, and under it
+# the directory POOL/.lock; see slot_lock), so a sweeper never acts on a verdict about a slot that was
+# claimed since (#236): every process that makes or moves a slot dir holds it, and slot_release
+# removes only its own live claim, which no sweeper judges stale (models/slots-lock, #524). The
+# holder is hard-linked into place (ln fails if one exists), and a claim whose slot vanished
+# mid-write retries instead of running unslotted.
 # Re-entrancy (#313): both wrappers export the slot they hold to their command
 # (ORCHESTRATE_SLOT_HELD, the slot dir, and ORCHESTRATE_SLOT_HOLDER, the PID). A wrapper started
 # inside that command finds the marker with slot_held and runs inside the ancestor's slot instead of
@@ -34,31 +36,82 @@ slot_live() {
   [[ -z "$now" || "$now" == "$start" ]]
 }
 
-# slot_lock POOLDIR PID: take the pool's sweep/claim lock (about 1 s of tries); 1 if still busy.
-slot_lock() {
-  local lock="$1/.lock" owner tomb _ said=no
-  for _ in $(seq 1 20); do
-    if mkdir "$lock" 2>/dev/null; then
-      echo "$2" >"$lock/pid"
-      return 0
+# The pool lock (#524): a kernel flock on POOL/.lock.flock, on fd 8 (fd 9 is the flock of
+# shared-build.sh, which sources this file, and of hold.sh and main-sync.sh; nothing that sources
+# this file may use fd 8), and, held under it, the directory POOL/.lock with files start
+# and pid: the process that holds both (slot_try's own process, a $(...) subshell in the wrappers).
+# Only the flock holder judges or removes the directory, after re-reading it, so two waiters never
+# both break it and a verdict on a lock that changed hands is never acted on. The directory is
+# stale when its pid is gone, or alive with another start time; a pid without a start time (an
+# older copy's lock) or no pid at all, when it is also over a minute old. A live holder with a
+# start time is never broken. The kernel drops the flock when its process ends, SIGKILL included;
+# slot_unlock closes fd 8 before slot_try returns, so no wrapper's command ever holds it.
+slot_flock_try() { perl -MFcntl=:flock -e 'open(my $f, ">&=", 8) or exit 2; flock($f, LOCK_EX|LOCK_NB) or exit 1'; }
+
+# slot_lock_busy LOCKDIR (with the flock held): 0 while the lock is a live holder's, or young and
+# not provably dead; 1 when it is gone or was just removed, so the caller runs mkdir again.
+slot_lock_busy() {
+  local lock=$1 p s now
+  [[ -d "$lock" ]] || return 1
+  p=$(sed -n 1p "$lock/pid" 2>/dev/null || true) s=$(sed -n 1p "$lock/start" 2>/dev/null || true)
+  if [[ "$p" =~ ^[0-9]+$ ]] && kill -0 "$p" 2>/dev/null; then
+    if [[ -n "$s" ]]; then
+      now=$(proc_start "$p")
+      [[ -n "$now" && "$now" != "$s" ]] || return 0
+    else
+      [[ -n "$(find "$lock" -maxdepth 0 -mmin +1 2>/dev/null)" ]] || return 0
     fi
-    owner=$(cat "$lock/pid" 2>/dev/null || true)
-    if { [[ "$owner" =~ ^[0-9]+$ ]] && ! kill -0 "$owner" 2>/dev/null; } ||
-      [[ -n "$(find "$lock" -maxdepth 0 -mmin +1 2>/dev/null)" ]]; then
-      tomb="$1/.stale-lock-$$-$RANDOM"
-      if mv "$lock" "$tomb" 2>/dev/null; then rm -rf "$tomb"; fi
-      continue
-    fi
-    [[ "$said" == yes ]] || { slot_pause lockwait nowait; said=yes; }
-    sleep 0.05
-  done
+  elif ! [[ "$p" =~ ^[0-9]+$ ]]; then
+    [[ -n "$(find "$lock" -maxdepth 0 -mmin +1 2>/dev/null)" ]] || return 0
+  fi
+  # Remove it only while it is still the lock judged.
+  [[ "$(sed -n 1p "$lock/pid" 2>/dev/null || true)" == "$p" &&
+    "$(sed -n 1p "$lock/start" 2>/dev/null || true)" == "$s" ]] || return 0
+  slot_pause lockbreak
+  rm -f "$lock/pid" "$lock/start"
+  rmdir "$lock" 2>/dev/null || return 0 # something else in it: leave it, and wait
   return 1
 }
 
-# slot_unlock POOLDIR PID: drop the pool lock if PID holds it.
+# slot_lock POOLDIR: take the pool's sweep/claim lock (about 1 s of tries); 1 if still busy (fd 8
+# is then closed). Sets slot_me and slot_mystart, the holder written into the lock.
+slot_lock() {
+  local lock="$1/.lock" _ rc flocked=no said=no
+  { exec 8>>"$1/.lock.flock"; } 2>/dev/null || return 1
+  # This process's own pid, also in a $(...) subshell; bash 3.2 has no BASHPID.
+  slot_me=${BASHPID:-$(exec sh -c 'echo "$PPID"')}
+  slot_mystart=$(proc_start "$slot_me")
+  for _ in $(seq 1 20); do
+    if [[ "$flocked" == no ]]; then
+      rc=0; slot_flock_try || rc=$?
+      ((rc <= 1)) || break
+      ((rc == 1)) || flocked=yes
+    fi
+    if [[ "$flocked" == yes ]]; then
+      if mkdir "$lock" 2>/dev/null; then
+        # start first: a process killed before its pid write leaves a pid-less lock, judged by age.
+        { printf '%s\n' "$slot_mystart" >"$lock/start" && printf '%s\n' "$slot_me" >"$lock/pid"; } 2>/dev/null && return 0
+        rm -f "$lock/pid" "$lock/start"; rmdir "$lock" 2>/dev/null || true
+        break
+      fi
+      slot_lock_busy "$lock" || continue
+    fi
+    [[ "$said" == yes ]] || { slot_pause lockwait nowait; said=yes; }
+    sleep 0.05 8>&-
+  done
+  exec 8>&-
+  return 1
+}
+
+# slot_unlock POOLDIR: drop the lock directory while it is still this process's, then the flock.
 slot_unlock() {
-  [[ "$(cat "$1/.lock/pid" 2>/dev/null || true)" == "$2" ]] && rm -rf "$1/.lock"
-  return 0
+  local lock="$1/.lock"
+  if [[ -n "${slot_me:-}" && "$(sed -n 1p "$lock/pid" 2>/dev/null || true)" == "$slot_me" &&
+    "$(sed -n 1p "$lock/start" 2>/dev/null || true)" == "${slot_mystart:-}" ]]; then
+    rm -f "$lock/pid" "$lock/start"
+    rmdir "$lock" 2>/dev/null || true
+  fi
+  exec 8>&- # the kernel drops the flock
 }
 
 # slot_try POOL N PID LABEL: take a free (or stale) slot of POOL for PID; prints the slot dir.
@@ -66,7 +119,7 @@ slot_try() {
   local pool n=$2 pid=$3 label=$4 i d tomb _ lost rc=1
   pool="$(slot_root)/$1"
   mkdir -p "$pool"
-  slot_lock "$pool" "$pid" || return 1
+  slot_lock "$pool" || return 1
   for _ in 1 2 3; do
     lost=no
     for ((i = 1; i <= n; i++)); do
@@ -96,7 +149,7 @@ slot_try() {
     done
     [[ "$lost" == yes ]] || break
   done
-  slot_unlock "$pool" "$pid"
+  slot_unlock "$pool"
   return "$rc"
 }
 
@@ -172,13 +225,14 @@ slot_release() {
 # slot_pause POINT [nowait]: test-only. With SLOT_TEST_PAUSE=POINT[,POINT...]:DIR naming POINT, mark
 # DIR/POINT.reached and, unless nowait, wait (bounded, 10 s) for DIR/POINT.go.
 # Points: sweep (stale verdict made, before the move), claim (slot dir made, before the holder),
-# lockwait (pool lock found busy; never waits).
+# lockwait (pool lock found busy; never waits), lockbreak (the flock holder judged the pool lock
+# dir dead and re-read it, before the removal).
 slot_pause() {
   local spec=${SLOT_TEST_PAUSE:-} _
   [[ "$spec" == *:* && ",${spec%%:*}," == *",$1,"* ]] || return 0
   touch "${spec#*:}/$1.reached"
   [[ "${2:-}" != nowait ]] || return 0
-  for _ in $(seq 1 200); do [[ -e "${spec#*:}/$1.go" ]] && return 0; sleep 0.05; done
+  for _ in $(seq 1 200); do [[ -e "${spec#*:}/$1.go" ]] && return 0; sleep 0.05 8>&-; done
 }
 
 # Waits poll every SLOT_POLL seconds (default 2) up to a deadline; nothing waits unbounded.
