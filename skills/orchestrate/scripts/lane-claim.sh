@@ -8,9 +8,10 @@
 #        lane-claim.sh set   --worktree DIR --status STATUS [--repo OWNER/REPO]
 #        lane-claim.sh on-issue --issues N[,M] [--repo OWNER/REPO]
 #        lane-claim.sh closed [--repo OWNER/REPO]
-#   check  reads the active rows of lanes.tsv and every open PR (its closing issues, "#N" in its
-#          title or body, and its changed files) and prints "ok" or one "conflict: ..." line per
-#          overlap. A path ending in "/" covers everything under it.
+#   check  reads the active rows of lanes.tsv and every open PR (its closing issues, a title or
+#          body phrase "closes/fixes/resolves/part of #N", and its changed files) and prints "ok" or
+#          one "conflict: ..." line per overlap. Any other "#N" in a title or body is only a warning
+#          on stderr (#530). A path ending in "/" covers everything under it.
 #   add    the same check, then appends the lane as `active` (under a lock, so two launches cannot
 #          both pass). Refused when the check finds a conflict.
 #          Lane branches are named work/<first issue>-<slug>; add notes any other name on stderr
@@ -211,18 +212,24 @@ conflicts() {
        | ($want_i[] | select(. as $i | $l.issues | index($i)) | "conflict: lane \($l.wt) has issue \(.)"),
          ([$want_f[] as $f | $l.files[] | select(overlaps(.; $f)) | $f] | unique[] | "conflict: lane \($l.wt) owns \(.)")),
       ($prs[0][] as $p
-       | ($want_i[] | select(. as $i | (($p.closingIssuesReferences // []) | map(.number | tostring) | index($i))
-                     or ((($p.title // "") + " " + ($p.body // "")) | test("#" + $i + "\\b")))
-          | "conflict: PR \($p.number) covers issue \(.)"),
+       | (($p.title // "") + " " + ($p.body // "")) as $text
+       | (def closes($i): $text | test("\\b(close[sd]?|fix(e[sd])?|resolve[sd]?|part of)\\s+#" + $i + "\\b"; "i");
+          def covers($i): (($p.closingIssuesReferences // []) | map(.number | tostring) | index($i)) or closes($i);
+          ($want_i[] | select(. as $i | covers($i)) | "conflict: PR \($p.number) covers issue \(.)"),
+          ($want_i[] | select(. as $i | (covers($i) | not) and ($text | test("#" + $i + "\\b")))
+           | "warning: PR \($p.number) mentions #\(.) without closing it")),
          ([$want_f[] as $f | ($p.files // [])[] | .path | select(overlaps(.; $f) or overlaps($f; .)) | $f] | unique[]
           | "conflict: PR \($p.number) touches \(.)"))'
 }
 
 check_and() {
-  local c
+  local c w
   # exec 9>&- first: this subshell and the gh reads it runs must not keep the lock (see with_lock).
   c=$(exec 9>&-; conflicts)
   if [[ "$c" == unreadable ]]; then echo "unverified: open PRs could not be read; not starting"; exit 4; fi
+  # A passing "#N" mention is a warning on stderr, not a conflict (#530).
+  w=$(grep '^warning: ' <<<"$c" || true); c=$(grep -v '^warning: ' <<<"$c" || true)
+  if [[ -n "$w" ]]; then printf '%s\n' "$w" >&2; fi
   if [[ -n "$c" ]]; then printf '%s\n' "$c"; exit 3; fi
   "$@"
 }
