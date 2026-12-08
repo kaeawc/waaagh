@@ -341,7 +341,7 @@ Everything a campaign must remember lives in one directory per repository:
 | `merges.log` | `pr-merge.sh` | every merge attempt, with admin evidence |
 | `merge-sensitive` | you | merge-sensitive path globs (optional): PRs touching one merge serially and only up to date |
 | `merge-manifests` | you | shared manifests whose drift on main re-validates a merge-sensitive PR or the queue front (optional; replaces the default package.json, lockfiles, schemas) |
-| `locks/` | `pr-merge.sh` | one lock per merge-sensitive path while a merge over it is in flight |
+| `locks/`, `sensitive.flock` | `pr-merge.sh` | one lock per merge-sensitive path while a merge over it is in flight; the flock is held only while a run takes, judges, breaks or releases those locks (#525) |
 | `holds`, `holds.log` | `hold.sh` | merge-loop holds, one `<pr> until:<event> since:<iso> <reason>` line each (skipped by `pr-ready.sh`, refused by `pr-merge.sh` exit 14, parked `held` by `merge-queue.sh`, aged by the tick); every hold and release, logged in the same step as the file edit |
 | `reviews.tsv` | `review-ledger.sh` | internal review verdicts, one `iso pr verdict head note [session]` row each, appended; a latest verdict other than `ship` holds the PR from merging, and a repair in flight (`repairing`) refuses `ship` |
 | `reruns.log`, `merge-loop.beat`, `triage-cron` | `triage-tick.sh` | known-flake reruns of default-branch runs (one per run; a full rerun once per head SHA for a needs dependency that did not succeed); the merge loop's heartbeat and why it ended; when the session cron was created |

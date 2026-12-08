@@ -29,7 +29,12 @@
 # Merge-sensitive paths (merge-sensitive.sh; none configured: no reads, no effect): a PR touching
 # one takes a per-pattern lock in <state dir>/locks/ for the merge, so merges over the same path are
 # serialized (another PR holding it: exit 12; a lock older than ORCHESTRATE_SENSITIVE_LOCK_TTL,
-# default 900 s, is taken over). Then its head must contain the current base branch, or the
+# default 900 s, is taken over). Taking, judging, breaking and releasing these locks happen only
+# under a kernel flock on <state dir>/sensitive.flock (fd 7, closed for children; waited for up to
+# ORCHESTRATE_SENSITIVE_LOCK_WAIT s, default 10, then exit 12), so a lock is never seen half
+# written by a new run and two runs never both break one expired lock (#525). A lock with no
+# readable at (its writer was killed, or an older copy is writing it) is busy until the directory
+# itself is older than the TTL. Then its head must contain the current base branch, or the
 # merge-result check must pass (`--worktree DIR --merge-check CMD`: CMD runs on the base merged with
 # the head in a temporary worktree of DIR); otherwise it is refused with exit 11 (merge the base in
 # and wait for a green run). After exit 8, 9 or 10 the lock is kept, so a merge still in flight on
@@ -154,11 +159,38 @@ pr_view() {
 # Merge-sensitive locks owned by this PR are released on exit, except while the merge may still be
 # in flight on GitHub (8 queued, 9 unknown, 10 pending).
 lockdir="$state/locks"
-release_locks() {
-  local d
-  for d in "$lockdir"/sensitive-*; do
-    [[ -d "$d" && "$(cat "$d/pr" 2>/dev/null)" == "$pr" ]] && rm -rf "$d"
+# The guard (#525): a kernel flock on $sflock, held on fd 7 (fd 9 and 8 belong to hold.sh,
+# lane-claim.sh, shared-build.sh, main-sync.sh and _slots.sh) only while a run takes, judges, breaks
+# or releases locks; never across the check or the merge. The kernel drops it when the run dies.
+# Every child run while it is held closes fd 7 (7>&-); values come from builtins where possible.
+sflock="$state/sensitive.flock" guarded=no
+sens_flock_try() { perl -MFcntl=:flock -e 'open(my $f, ">&=", 7) or exit 2; flock($f, LOCK_EX|LOCK_NB) or exit 1'; }
+# sens_guard: take the flock, polling every 0.1 s for up to ORCHESTRATE_SENSITIVE_LOCK_WAIT s.
+# 0 held (or already held), 1 not taken.
+sens_guard() {
+  [[ "$guarded" == no ]] || return 0
+  local i=0 rc max=$((${ORCHESTRATE_SENSITIVE_LOCK_WAIT:-10} * 10))
+  { exec 7>>"$sflock"; } 2>/dev/null || return 1
+  while :; do
+    rc=0; sens_flock_try || rc=$?
+    ((rc != 0)) || { guarded=yes; return 0; }
+    ((rc == 1 && i < max)) || break
+    i=$((i + 1)); sleep 0.1 7>&-
   done
+  exec 7>&-
+  return 1
+}
+sens_unguard() { [[ "$guarded" == no ]] || { exec 7>&-; guarded=no; }; }
+release_locks() {
+  local d o
+  for d in "$lockdir"/sensitive-*; do
+    [[ -d "$d" ]] || continue
+    # Under the guard, so the dir judged is the dir removed (no break or retake in between).
+    sens_guard || { echo "warning: could not take $sflock; merge-sensitive locks of PR $pr left to expire" >&2; return 0; }
+    o=""; { IFS= read -r o <"$d/pr"; } 2>/dev/null || true
+    [[ "$o" != "$pr" ]] || rm -rf "$d" 7>&-
+  done
+  sens_unguard
   return 0
 }
 on_exit() { case $? in 8 | 9 | 10) ;; *) release_locks ;; esac; }
@@ -420,21 +452,47 @@ fi
 if [[ -n "$spats" ]]; then
   mkdir -p "$lockdir"
   ttl=${ORCHESTRATE_SENSITIVE_LOCK_TTL:-900}
+  # The dirs and the time first: no child runs while the guard is held but the file operations.
+  sdirs=()
+  while IFS= read -r p; do sdirs+=("$lockdir/sensitive-$(printf '%s' "$p" | cksum | cut -d' ' -f1)"); done <<<"$spats"
+  snow=0; orch_now_into snow
+  if ! sens_guard; then
+    log "busy: could not take $sflock"
+    echo "busy: another run is taking or releasing a merge-sensitive lock ($sflock); try again"
+    trap - EXIT # this run took no lock yet: nothing to release, and no second wait for the flock
+    exit 12
+  fi
+  si=0
   while IFS= read -r p; do
-    d="$lockdir/sensitive-$(printf '%s' "$p" | cksum | cut -d' ' -f1)"
-    if ! mkdir "$d" 2>/dev/null; then
-      owner=$(cat "$d/pr" 2>/dev/null || true) at=$(cat "$d/at" 2>/dev/null || echo 0)
-      [[ "$at" =~ ^[0-9]+$ ]] || at=0
-      if [[ "$owner" != "$pr" ]] && (($(orch_now) - at < ttl)); then
-        log "busy: PR ${owner:-?} holds the merge lock of sensitive path $p"
-        echo "busy: PR ${owner:-?} is merging over merge-sensitive path $p (lock since $(orch_iso "$at")); try again after it"
-        exit 12
+    d=${sdirs[si]} si=$((si + 1))
+    if ! mkdir "$d" 7>&- 2>/dev/null; then
+      # Judged and broken only here, under the guard: every new run writes pr, pattern and at
+      # under it too, so a dir with no at is a killed writer's or an older copy's, mid-write.
+      owner="" at="" age=""
+      { IFS= read -r owner <"$d/pr"; } 2>/dev/null || true
+      { IFS= read -r at <"$d/at"; } 2>/dev/null || true
+      if [[ "$owner" != "$pr" ]]; then
+        if [[ "$at" =~ ^[0-9]+$ ]]; then
+          # Busy or not by the numbers alone, never by whether the time could be formatted.
+          if ((snow - at < ttl)); then since="since $(exec 7>&-; orch_iso "$at" 2>/dev/null || echo "epoch $at")"; else since=""; fi
+        else
+          # No at: busy until the dir itself is TTL old (its mtime, on the real clock).
+          age=$(exec 7>&-; perl -e 'my @s = stat shift or exit 1; print time - $s[9]' "$d" 2>/dev/null) || age=""
+          [[ "$age" =~ ^[0-9]+$ ]] && ((age >= ttl)) && since="" || since="being written"
+        fi
+        if [[ -n "$since" ]]; then
+          sens_unguard
+          log "busy: PR ${owner:-?} holds the merge lock of sensitive path $p"
+          echo "busy: PR ${owner:-?} is merging over merge-sensitive path $p (lock $since); try again after it"
+          exit 12
+        fi
       fi
-      rm -rf "$d"
-      mkdir "$d" 2>/dev/null || { echo "busy: lost the race for the lock of $p; try again"; exit 12; }
+      rm -rf "$d" 7>&-
+      mkdir "$d" 7>&- 2>/dev/null || { sens_unguard; echo "busy: lost the race for the lock of $p; try again"; exit 12; }
     fi
-    printf '%s\n' "$pr" >"$d/pr"; printf '%s\n' "$p" >"$d/pattern"; orch_now >"$d/at"
+    printf '%s\n' "$pr" >"$d/pr"; printf '%s\n' "$p" >"$d/pattern"; printf '%s\n' "$snow" >"$d/at"
   done <<<"$spats"
+  sens_unguard
   cflags=(check --repo "$repo" --pr "$pr" --head "$full")
   [[ -z "$mcheck" ]] || cflags+=(--worktree "$mwt" --check-cmd "$mcheck")
   src=0
