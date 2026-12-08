@@ -14,8 +14,9 @@
 #   list     open PRs, newest first (--asc: oldest first), at most --limit (default 300), from
 #            GET pulls?state=open in pages of 100: number title body state author{login}
 #            isDraft isCrossRepository baseRefName headRefName headRefOid labels createdAt
-#            updatedAt url closingIssuesReferences, with mergeable and mergeStateStatus "UNKNOWN"
-#            and an empty statusCheckRollup (the list endpoint carries none; use view --checks).
+#            updatedAt url closingIssuesReferences baseDefaultBranch (the repository's default
+#            branch), with mergeable and mergeStateStatus "UNKNOWN" and an empty statusCheckRollup
+#            (the list endpoint carries none; use view --checks).
 #            Stopped at --limit with a full page read, it warns on stderr that the list may be
 #            incomplete (#259).
 #   view     one PR (GET pulls/<n>) in the same shape, with mergeable read (true MERGEABLE, false
