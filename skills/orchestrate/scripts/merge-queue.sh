@@ -288,7 +288,7 @@ case "$cmd" in
         # The head this queue last pushed stands for the PR's head here (#210).
         if park_if_held "$qid" "$known" "$(file_of "$qdir/$qid.pushed" 2>/dev/null)"; then continue; fi
       fi
-      git -C "$qwt" fetch -q origin >>"$log" 2>&1 || { set_outcome "$qid" error "fetch failed, see $log"; continue; }
+      orch_git_net -C "$qwt" fetch -q origin >>"$log" 2>&1 || { set_outcome "$qid" error "fetch failed, see $log"; continue; }
       # Resuming a waiting item: the base merge, check and push are already done when the pushed
       # head is unchanged and either still contains the current base, or the base moved only
       # outside the protected paths (merge-sensitive.sh drift, #204): re-validating the front on
@@ -338,7 +338,7 @@ case "$cmd" in
           ! (cd "$qwt" && bash -c "$MERGE_QUEUE_CHECK_CMD") >>"$log" 2>&1; then
           set_outcome "$qid" checkfail "see $log"; continue
         fi
-        git -C "$qwt" push -q origin "$qbranch" >>"$log" 2>&1 || { set_outcome "$qid" error "push rejected, see $log"; continue; }
+        orch_git_net -C "$qwt" push -q origin "$qbranch" >>"$log" 2>&1 || { set_outcome "$qid" error "push rejected, see $log"; continue; }
         local_head=$(git -C "$qwt" rev-parse HEAD)
         printf '%s\n' "$local_head" >"$qdir/$qid.pushed"
         rm -f "$qdir/$qid.refresh"

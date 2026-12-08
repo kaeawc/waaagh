@@ -10,7 +10,8 @@
 # the holder exits however it ends), so two merges finishing together do not race:
 # skip when the checkout is on another branch or detached, or has tracked changes; `git fetch` of
 # the branch (never asks for a password or ssh passphrase: GIT_TERMINAL_PROMPT=0, ssh BatchMode,
-# and stopped after ORCHESTRATE_FETCH_TIMEOUT seconds, default 60); `git merge --ff-only
+# and stopped after ORCHESTRATE_FETCH_TIMEOUT seconds, default 60, 0 = no limit, through
+# orch_git_net, which also reads the state dir's git-net.env); `git merge --ff-only
 # <remote>/<branch>`. Never reset, checkout -f, stash or delete.
 # Local files the fast-forward would overwrite (paths the new commits add or modify that exist here
 # untracked or ignored, a file in place of a local dir, or a path below a local file; git itself
@@ -126,11 +127,13 @@ cur=$(exec 9>&-; g symbolic-ref --quiet --short HEAD 2>/dev/null || true)
 
 # Nothing here may wait for a person: no password prompt, no ssh passphrase or host-key question.
 export GIT_TERMINAL_PROMPT=0
+# shellcheck disable=SC2031  # the change orch_git_net makes in its subshell is meant to stay there
 export GIT_SSH_COMMAND=${GIT_SSH_COMMAND:-ssh -o BatchMode=yes -o ConnectTimeout=20}
 fetch_s=${ORCHESTRATE_FETCH_TIMEOUT:-60}
 frc=0
 # exec 9>&- first: the $(...) subshell itself would otherwise hold the lock as long as the fetch runs.
-fout=$(exec 9>&-; orch_timeout "$fetch_s" git -C "$dir" fetch -q "$remote" "+refs/heads/$branch:refs/remotes/$remote/$branch" 2>&1 </dev/null) || frc=$?
+# orch_git_net's own time limit is the fetch limit (one timer, no nested orch_timeout); 124 on expiry.
+fout=$(exec 9>&-; ORCHESTRATE_GIT_NET_TIMEOUT=$fetch_s orch_git_net -C "$dir" fetch -q "$remote" "+refs/heads/$branch:refs/remotes/$remote/$branch" 2>&1 </dev/null) || frc=$?
 if ((frc == 124)); then echo "main-sync: fetch of $remote/$branch timed out after ${fetch_s}s"; exit 3; fi
 ((frc == 0)) || { echo "main-sync: fetch of $remote/$branch failed: $(head -n 1 <<<"$fout")"; exit 3; }
 ref="refs/remotes/$remote/$branch"

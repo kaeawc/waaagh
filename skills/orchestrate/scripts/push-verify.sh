@@ -14,6 +14,9 @@
 # Exit: 0 remote ref equals the SHA | 2 usage | 3 push ran but the remote ref differs or is
 #       absent | 4 the remote could not be read or every push attempt failed with no match
 set -euo pipefail
+case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esac
+# shellcheck source=_lib.sh
+source "$here/_lib.sh"
 
 branch="" ref=HEAD remote=origin noverify=no retries=2 dir=.
 while (($#)); do
@@ -36,7 +39,7 @@ pause=${PUSH_VERIFY_SLEEP:-3}
 # remote_sha: prints the remote's SHA for the branch (empty when absent); returns 1 when unreadable.
 remote_sha() {
   local out
-  out=$(git -C "$dir" ls-remote "$remote" "refs/heads/$branch" 2>/dev/null) || return 1
+  out=$(orch_git_net -C "$dir" ls-remote "$remote" "refs/heads/$branch" 2>/dev/null) || return 1
   printf '%s\n' "$out" | awk 'NR == 1 { print $1 }'
 }
 
@@ -46,7 +49,7 @@ args+=("$remote" "$sha:refs/heads/$branch")
 
 attempt=0 pushed=no
 while :; do
-  if git -C "$dir" "${args[@]}" >&2; then pushed=yes; else pushed=no; fi
+  if orch_git_net -C "$dir" "${args[@]}" >&2; then pushed=yes; else pushed=no; fi
   got=""; readable=yes
   got=$(remote_sha) || readable=no
   if [[ "$readable" == yes && "$got" == "$sha" ]]; then

@@ -47,13 +47,13 @@ if [[ -z "$base" ]]; then
   base=$(orch_default_branch "$repo" 2>/dev/null) || base=""
   [[ -n "$base" && "$base" != null ]] || { echo "branch-idle.sh: the default branch of $repo could not be read; pass --base" >&2; exit 4; }
 fi
-git -C "$d" fetch -q origin "+refs/heads/$base:refs/remotes/origin/$base" </dev/null >/dev/null 2>&1 || true
+orch_git_net -C "$d" fetch -q origin "+refs/heads/$base:refs/remotes/origin/$base" </dev/null >/dev/null 2>&1 || true
 git -C "$d" rev-parse -q --verify "refs/remotes/origin/$base^{commit}" >/dev/null 2>&1 ||
   { echo "branch-idle.sh: origin/$base is not in $d" >&2; exit 4; }
 label=$head
 if [[ -n "$pr" ]]; then
   label="#$pr"
-  git -C "$d" fetch -q origin "refs/pull/$pr/head" </dev/null >/dev/null 2>&1 ||
+  orch_git_net -C "$d" fetch -q origin "refs/pull/$pr/head" </dev/null >/dev/null 2>&1 ||
     { echo "branch-idle.sh: refs/pull/$pr/head could not be fetched into $d" >&2; exit 4; }
   head=FETCH_HEAD
 fi

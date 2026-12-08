@@ -72,7 +72,7 @@ branch=$(g rev-parse --abbrev-ref HEAD)
 
 sync() {
   if g remote get-url origin >/dev/null 2>&1; then
-    g fetch -q origin "$branch" 2>/dev/null || { echo "travel-store.sh: cannot fetch the store" >&2; exit 3; }
+    orch_git_net -C "$store" fetch -q origin "$branch" || { echo "travel-store.sh: cannot fetch the store" >&2; exit 3; }
     if g rev-parse -q --verify "origin/$branch" >/dev/null; then
       g merge -q --ff-only "origin/$branch" 2>/dev/null || { echo "travel-store.sh: the store checkout cannot fast-forward to origin/$branch; fix it by hand" >&2; exit 3; }
     fi
@@ -84,8 +84,8 @@ commit() { g add -A -- "$ns"; g diff --cached --quiet || g commit -q -m "$1" -- 
 # publish: push without force. A rejected push drops this run's commits and is exit 3.
 publish() {
   g remote get-url origin >/dev/null 2>&1 || return 0
-  if ! g push -q origin "HEAD:$branch" 2>/dev/null; then
-    g fetch -q origin "$branch" 2>/dev/null || true
+  if ! orch_git_net -C "$store" push -q origin "HEAD:$branch" 2>/dev/null; then
+    orch_git_net -C "$store" fetch -q origin "$branch" 2>/dev/null || true
     g reset -q --hard "origin/$branch" 2>/dev/null || true
     echo "travel-store.sh: push rejected: another writer pushed first; nothing was changed" >&2
     exit 3

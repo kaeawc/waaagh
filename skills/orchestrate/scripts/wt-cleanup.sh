@@ -216,7 +216,7 @@ while IFS=$'\t' read -r path branch locked; do
     *":(detached)" | *:-) ;;
     *)
       head_sha=$(git -C "$real" rev-parse HEAD 2>/dev/null || true)
-      remote_line=$(git -C "$real" ls-remote origin "refs/heads/$branch" 2>/dev/null) || { keep "cannot read the remote branch (ls-remote failed)"; continue; }
+      remote_line=$(orch_git_net -C "$real" ls-remote origin "refs/heads/$branch" 2>/dev/null) || { keep "cannot read the remote branch (ls-remote failed)"; continue; }
       remote_sha=$(printf '%s\n' "$remote_line" | awk 'NR == 1 { print $1 }')
       if [[ -n "$remote_sha" && "$remote_sha" != "$head_sha" ]] && ! git -C "$real" merge-base --is-ancestor "$head_sha" "$remote_sha" 2>/dev/null; then
         keep "remote $branch is ${remote_sha:0:12}, HEAD ${head_sha:0:12} is not on it (push-verify.sh)"; continue

@@ -34,7 +34,12 @@ one campaign's coordinating session). Every shell command uses literal absolute 
 `cd $VAR`, no path built from a variable, no `cd` inside a compound command before git. The
 lane-safety hook refuses those as unknowable, and each refusal costs a turn. The hook also refuses
 shell writes outside the lane; the owner's session may install into `~/.claude/skills`, `commands` and
-`agents` by shell (#453), lanes may not.
+`agents` by shell (#453), lanes may not. The orchestrator's shell may be zsh: run a multi-step command
+as `bash -c '...'` or a bash script, never as a zsh one-liner, and quote every list expansion (`set -- $x`,
+unquoted list variables, arrays and globs like `--include=*.md` break there, #442). Git network
+operations go through `orch_git_net` (`_lib.sh`): no ssh or credential prompt, and a time limit
+(`ORCHESTRATE_GIT_NET_TIMEOUT`, default 90 s) for the ssh-agent approval BatchMode cannot refuse; a
+per-repo `git-net.env` is read as data and admits only `url.<base>.insteadOf` rewrites (failure-triage.md).
 
 ## Roles and routing
 

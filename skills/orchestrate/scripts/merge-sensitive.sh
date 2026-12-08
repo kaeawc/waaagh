@@ -182,8 +182,8 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/merge-sensitive.XXXXXX")
 cleanup() { git -C "$worktree" worktree remove --force "$tmp/wt" >/dev/null 2>&1 || true; rm -rf "$tmp"; }
 trap cleanup EXIT
 logf="$(orch_state_dir "$repo")/merge-sensitive-pr$pr.log"
-if ! git -C "$worktree" fetch -q origin "$base" >"$logf" 2>&1 ||
-  ! git -C "$worktree" fetch -q origin "$head" >>"$logf" 2>&1; then
+if ! orch_git_net -C "$worktree" fetch -q origin "$base" >"$logf" 2>&1 ||
+  ! orch_git_net -C "$worktree" fetch -q origin "$head" >>"$logf" 2>&1; then
   echo "unverified: could not fetch $base and ${head:0:9} into $worktree (see $logf)"; exit 9
 fi
 full=$(git -C "$worktree" rev-parse -q --verify "FETCH_HEAD^{commit}") && [[ "$full" == "$head"* ]] ||
