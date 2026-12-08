@@ -29,9 +29,10 @@ start with a `- ` or `* ` bullet; the key is case-sensitive. An empty reason, or
 ## Lock-taking scripts and their models (#507)
 
 Every script under `skills/orchestrate/scripts/` that takes a lock has a row in `coverage.tsv` or
-a reason here. None of the six of #507 reuses a modelled protocol (none takes a flock, none
-compares a start time or a token on its lock), so each has its own small model; `gh-budget.sh`
-has none, for the reason below.
+a reason here. None of the six of #507 reused a modelled protocol (none took a flock, none
+compared a start time or a token on its lock), so each has its own small model; `gh-budget.sh`
+has none, for the reason below. `hold.sh` has since taken the flock protocol of `device-lock.sh`
+(#522), and its model was updated with it.
 
 | Script | Lock | Model |
 |---|---|---|
@@ -39,7 +40,7 @@ has none, for the reason below.
 | `approval-refresh.sh` | `approval-refresh.flock` | `approval-refresh-lock/` |
 | `device-lock.sh` | `<path>.flock`, `<path>.guard` | `device-lock/` |
 | `lane-claim.sh` | `.lanes.lock` (mkdir, rmdir over 5 min) | `lane-claim-lock/` |
-| `hold.sh` | `holds.lock` (mkdir, never broken) | `hold-lock/` |
+| `hold.sh` | `holds.flock` (flock), then `holds.lock` (mkdir, owner pid and start) | `hold-lock/` |
 | `shared-build.sh` | `<key>.lock` (mkdir, owner file) | `shared-build-lock/` |
 | `_slots.sh` | `POOL/.lock` and the slot dirs | `slots-lock/` |
 | `pr-merge.sh` | `locks/sensitive-*` | `merge-sensitive-lock/` |
@@ -218,7 +219,8 @@ test of a value read earlier, paths resolved when the step runs, dirs named by t
 Ghost that died before the model starts, and age as a flag that may turn on for a dead maker's dir
 (or, with `Stall`, any). None models PID reuse. Run them with
 `models/mkdir-lock/check.sh models/<dir>/<config>`. The `violation` rows are the scripts as they
-are on main: known bugs found by #507, recorded and not fixed here. Times and state counts are
+are on main: known bugs found by #507, recorded and not fixed here (hold-lock's two are fixed:
+#521, #522). Times and state counts are
 with `TLC_WORKERS=1`; every configuration takes a few seconds or less except `SlotsLock.cfg`.
 
 ### lane-claim-lock
@@ -235,15 +237,29 @@ mkdir, else `rmdir` it when `find -mmin +5` says it is over 5 minutes old, and r
 
 ### hold-lock
 
-`HoldLock.tla`: `hold.sh`'s `holds.lock` (mkdir, the EXIT trap `rmdir`s it, never broken) and the
-hold file it guards, for one PR. The processes are `add` of a met or an unmet hold, and
-`check --release`, which parses the file before it takes the lock.
+`HoldLock.tla`: `hold.sh`'s lock and the hold file it guards, for one PR, as fixed by #521 and
+#522. The lock is a kernel flock on `holds.flock` and, held under it, the directory `holds.lock`
+with the holder's pid and start time (older copies wait on the directory). A run that holds the
+flock and finds the directory judges it the way `device-lock.sh` judges its guard (the protocol
+of `DeviceLock_flock.cfg`, and `approval-refresh.sh`'s, `ApprovalRefreshFlock.cfg`): busy while
+the pid lives with the same start time, or while it has no pid and is under 10 minutes old; else
+it re-reads pid and start and removes the directory only when they are unchanged. Only the flock
+holder judges or removes, so two waiters never both break it. The processes are `add` of a met or
+an unmet hold, and `check --release`, which reads and judges with no lock and then, holding it,
+releases a hold only when the PR's row is still the one it judged. Before the fix (#507),
+`HoldLock_release.cfg` failed ReleasesOnlyMet in 9 states and `HoldLock_wedge.cfg` failed
+DeadHolderReclaimable in 3. Not modelled: PID reuse (the start time compare of `device-lock/`),
+and an older copy (no flock), which can overlap a new run, and whose `holds.lock` held over
+10 minutes is taken for dead: the mixed-version residual of `ApprovalRefreshFlock_mixed.cfg` and
+`_stall.cfg`. Every configuration takes 5 s or less with one worker.
 
 | Configuration | Question | Result |
 |---|---|---|
-| `HoldLock.cfg` | every role, deaths | passes MutualExclusion (14,172 distinct states) |
-| `HoldLock_release.cfg` | does `check --release` release only a hold whose condition is met? | ReleasesOnlyMet violated, 9 states: check reads a met hold, an `add --until owner` replaces it, and check then takes the lock and releases the owner hold |
-| `HoldLock_wedge.cfg` | is a killed holder's lock ever freed? | DeadHolderReclaimable violated, 3 states: nothing removes it, so every later `add` and `release` exits 4 until someone `rmdir`s it by hand |
+| `HoldLock.cfg` | every role, starting hold and leftover lock (none, a dead holder's with or without its pid), deaths | passes MutualExclusion (686,951 distinct states) |
+| `HoldLock_release.cfg` | nobody killed: does `check --release` release only a hold whose condition is met? | passes (7,613 distinct states); with the old `release_one` (any row of the PR is released) ReleasesOnlyMet fails |
+| `HoldLock_wedge.cfg` | deaths, a dead holder's lock at the start: does a run ever exit 4 when no live process holds the lock? | passes DeadHolderReclaimable (16,054 distinct states) |
+| `HoldLock_break.cfg` | the stale break with deaths and three waiters at a dead holder's lock | passes MutualExclusion, NoLiveBreak, ReleasesOnlyMet and DeadHolderReclaimable (467,302 distinct states) |
+| `HoldLock_noflock.cfg` | the same break with the directory alone (`Flock = FALSE`), nobody killed | NoLiveBreak violated, 14 states: two waiters both judge the dead lock and re-read it unchanged; the first removes it and takes the path, then the second removes that new lock (the race of #520 and #523) |
 
 ### shared-build-lock
 

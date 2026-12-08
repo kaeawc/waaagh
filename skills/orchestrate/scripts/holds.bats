@@ -16,6 +16,8 @@ setup() {
 #!/usr/bin/env bash
 all="$*"
 echo "$all" >>"$FX/calls"
+# A test's one-shot hook: runs while check judges a condition (#521).
+if [ -f "$FX/hook" ]; then h=$(cat "$FX/hook"); rm -f "$FX/hook"; bash -c "$h" >>"$FX/hook.out" 2>&1 || echo "hook exit $?" >>"$FX/hook.out"; fi
 case "$all" in
   "api repos/o/r/pulls/"*) n=${all#api repos/o/r/pulls/}; f="$FX/pull-${n%% *}.json"
     [ -f "$f" ] || { echo "HTTP 404" >&2; exit 1; }; cat "$f" ;;
@@ -102,6 +104,74 @@ h() { "$SCRIPTS/hold.sh" "$1" --repo o/r "${@:2}"; }
   run h release --pr 12
   [ "$status" -eq 0 ]
   [ ! -d "$ST/holds.lock" ]
+}
+
+@test "check --release keeps a hold that add --until owner replaced while its condition was judged (#521)" {
+  echo '{"merged_at":"2026-09-27T09:00:00Z"}' >"$FX/pull-80.json"
+  echo "5 until:merged:80 since:2026-09-27T10:00:00Z e" >"$ST/holds"
+  # While check reads PR 80 from GitHub, the owner re-holds PR 5.
+  printf '%q ' "$SCRIPTS/hold.sh" add --repo o/r --pr 5 --until owner --reason "owner said wait" >"$FX/hook"
+  run h check --release
+  [ "$status" -eq 0 ]
+  [ "$(cat "$FX/hook.out")" = "held: PR 5 until:owner" ]
+  [[ "${lines[0]}" == "#5 met until:merged:80 PR 80 merged" ]]
+  [ "${lines[1]}" = "kept: PR 5 (its hold changed after it was judged)" ]
+  grep -q '^5 until:owner since:2026-09-27T12:00:00Z owner said wait$' "$ST/holds"
+  [ "$(grep -c released "$ST/holds.log" || true)" -eq 0 ]
+  [ ! -d "$ST/holds.lock" ]
+  # Released by hand meanwhile: nothing left to release, no second log line, the pass goes on.
+  echo "5 until:merged:80 since:2026-09-27T10:00:00Z e" >"$ST/holds"
+  printf '%q ' "$SCRIPTS/hold.sh" release --repo o/r --pr 5 >"$FX/hook"
+  run h check --release
+  [ "$status" -eq 0 ]
+  [ "${lines[1]}" = "not held: PR 5 (released after it was judged)" ]
+  [ "$(grep -c released "$ST/holds.log")" -eq 1 ]
+}
+
+@test "check --release still releases a met hold that did not change, and frees the lock" {
+  echo "1 until:main-green since:2026-09-27T11:00:00Z a" >"$ST/holds"
+  run h check --release
+  [ "$status" -eq 0 ]
+  [ "$output" = $'#1 met until:main-green no MAIN_RED\nreleased: PR 1 (until:main-green, held 1h)' ]
+  [ -z "$(h prs)" ]
+  grep -q $'pr=1\treleased until:main-green since:2026-09-27T11:00:00Z held=1h note=condition met: no MAIN_RED' "$ST/holds.log"
+  [ ! -d "$ST/holds.lock" ]
+}
+
+@test "a holds.lock whose holder is dead is broken by the next add; a live holder's is not (#522)" {
+  sh -c 'exit 0' &
+  dead=$!
+  wait "$dead"
+  mkdir "$ST/holds.lock"
+  echo "$dead" >"$ST/holds.lock/pid"
+  echo "Thu Jan 1 00:00:00 2026" >"$ST/holds.lock/start"
+  run h add --pr 12 --until owner
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"held: PR 12 until:owner"* ]]
+  [ ! -d "$ST/holds.lock" ]
+  # A pid-less lock (an older copy's, or a run killed before its pid write) over 10 minutes old.
+  mkdir "$ST/holds.lock"
+  touch -t 202601010000 "$ST/holds.lock"
+  run h add --pr 13 --until owner
+  [ "$status" -eq 0 ]
+  [ ! -d "$ST/holds.lock" ]
+  # A live pid with another start time is a reused pid: its holder is dead.
+  mkdir "$ST/holds.lock"
+  echo "$$" >"$ST/holds.lock/pid"
+  echo "Thu Jan 1 00:00:00 2026" >"$ST/holds.lock/start"
+  run h add --pr 14 --until owner
+  [ "$status" -eq 0 ]
+  [ ! -d "$ST/holds.lock" ]
+  # A live holder (this test's own pid and start time) keeps its lock: exit 4, nothing written.
+  mkdir "$ST/holds.lock"
+  echo "$$" >"$ST/holds.lock/pid"
+  ps -o lstart= -p "$$" | sed 's/^ *//; s/ *$//; s/  */ /g' >"$ST/holds.lock/start"
+  run h add --pr 15 --until owner
+  [ "$status" -eq 4 ]
+  [[ "$output" == *"locked by another writer"* ]]
+  [ -f "$ST/holds.lock/pid" ]
+  [ "$(grep -c '^15 ' "$ST/holds" || true)" -eq 0 ]
+  [ "$(grep -c '^1[234] until:owner' "$ST/holds")" -eq 3 ]
 }
 
 @test "stale names holds past --hours, and every hold of unknown age, with its reason" {

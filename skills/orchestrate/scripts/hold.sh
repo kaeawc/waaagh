@@ -18,7 +18,10 @@
 #            unknown age, one line each: `#N age=<h>h|unknown until:<event> reason=<text>`.
 #   check    evaluate each hold's release condition (reads GitHub for merged:, closed: and
 #            device-recheck), one line each: `#N met|unmet|manual|unknown until:<event> <detail>`.
-#            With --release, every met hold is released (same as `release`, note "condition met").
+#            With --release, every met hold is released (same as `release`, note "condition met"),
+#            but only while its line is still the one judged: the conditions are read with no lock
+#            held, and a hold changed meanwhile (`add` again, say `--until owner`) is kept, with a
+#            `kept: PR N` line (#521).
 # Release conditions (EVENT):
 #   device-recheck  device-recheck.sh check on the PR's current head says clear
 #   main-green      no MAIN_RED in the state dir
@@ -33,8 +36,17 @@
 # unknown, so check reports them as manual and stale reports them every time until re-added with
 # --until. Lines starting `# ` and blank lines are comments. Every add and release appends one line
 # to <state dir>/holds.log (`<iso>  pr=N  held|released ...`); never write those lines by hand.
+# Lock (#522): add, release and the releases of check --release write under a kernel flock on
+# <state dir>/holds.flock (fd 9; the kernel drops it when the run ends, SIGKILL included) and,
+# holding it, the directory <state dir>/holds.lock with the holder's pid and start time, which older
+# copies (mkdir holds.lock, never broken) still wait on. Holding the flock, a run removes a
+# holds.lock whose holder is dead (pid gone, or alive with another start time) or that has no pid
+# and is over 10 minutes old, after re-reading pid and start just before the removal; only the flock
+# holder ever judges or removes it, so two waiters never both break it (models/hold-lock). An older
+# copy does not see the flock, and one that holds holds.lock over 10 minutes (its check --release
+# holds it across slow gh reads) is taken for dead: update every copy together. Waits 5 s for the lock.
 # Exit: 0 ok | 2 usage | 3 not held (release) or stale holds found (stale) | 4 the hold file is
-#       locked by another writer | 5 a write failed
+#       locked by another writer | 5 a write failed, or the lock could not be taken
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
 case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esac
@@ -119,12 +131,70 @@ age_h() {
   fi
 }
 
-lockd="$state/holds.lock"
-unlock() { rmdir "$lockd" 2>/dev/null || true; }
+# The lock (see the header): the flock on $flockf (fd 9), then, holding it, the directory $lockd
+# with files pid and start.
+lockd="$state/holds.lock" flockf="$state/holds.flock" locked=no mystart="" o_pid="" o_start=""
+flock_try() { perl -MFcntl=:flock -e 'open(my $f, ">&=", 9) or exit 2; flock($f, LOCK_EX|LOCK_NB) or exit 1'; }
+# proc_start PID: its start time (ps lstart, spaces squeezed), empty when it is gone.
+proc_start() { ps -o lstart= -p "$1" 2>/dev/null | sed 's/^ *//; s/ *$//; s/  */ /g' || true; }
+read_owner() {
+  o_pid="" o_start=""
+  { read -r o_pid <"$lockd/pid"; } 2>/dev/null || true
+  { read -r o_start <"$lockd/start"; } 2>/dev/null || true
+}
+own_lock() { read_owner; [[ "$o_pid" == "$$" && "$o_start" == "$mystart" ]]; }
+# owner_alive PID START: PID runs and, when START is known, still has that start time.
+owner_alive() {
+  kill -0 "$1" 2>/dev/null || ps -p "$1" >/dev/null 2>&1 || return 1
+  [[ -z "$2" || "$(proc_start "$1")" == "$2" ]]
+}
+# lock_busy (with the flock held): 0 while $lockd is a live holder's, or pid-less and under 2
+# minutes old; 1 when it is gone or was just removed as dead, so the caller tries mkdir again.
+lock_busy() {
+  local p s
+  [[ -d "$lockd" ]] || return 1
+  read_owner; p=$o_pid s=$o_start
+  if [[ -z "$p" ]]; then
+    [[ -n "$(find "$lockd" -maxdepth 0 -mmin +10 2>/dev/null)" ]] || return 0
+  elif [[ "$p" =~ ^[0-9]+$ ]] && owner_alive "$p" "$s"; then
+    return 0
+  fi
+  # Remove it only while it is still the lock judged.
+  read_owner
+  [[ "$o_pid" == "$p" && "$o_start" == "$s" ]] || return 0
+  echo "hold.sh: removing $lockd, a lock whose holder is gone${p:+ (pid $p)}" >&2
+  rm -f "$lockd/pid" "$lockd/start"
+  rmdir "$lockd" 2>/dev/null || return 0   # something else in it: leave it, and wait
+  return 1
+}
+unlock() {
+  if [[ "$locked" == yes ]] && own_lock; then
+    rm -f "$lockd/pid" "$lockd/start"
+    rmdir "$lockd" 2>/dev/null || true
+  fi
+  locked=no
+  exec 9>&-   # the kernel drops the flock
+}
 lock() {
-  local i
+  local i rc flocked=no
+  [[ -n "$mystart" ]] || mystart=$(proc_start $$)
+  { exec 9>>"$flockf"; } 2>/dev/null || { echo "error: could not open $flockf" >&2; exit 5; }
+  trap unlock EXIT
   for ((i = 0; i < 50; i++)); do
-    if mkdir "$lockd" 2>/dev/null; then trap unlock EXIT; return 0; fi
+    if [[ "$flocked" == no ]]; then
+      rc=0; flock_try || rc=$?
+      ((rc <= 1)) || { echo "error: could not lock $flockf (perl flock exit $rc)" >&2; exit 5; }
+      ((rc == 1)) || flocked=yes
+    fi
+    if [[ "$flocked" == yes ]]; then
+      if mkdir "$lockd" 2>/dev/null; then
+        locked=yes
+        # start first: a run killed before its pid write leaves a pid-less lock, judged by age.
+        { printf '%s\n' "$mystart" >"$lockd/start" && printf '%s\n' "$$" >"$lockd/pid"; } 2>/dev/null && own_lock && return 0
+        rm -f "$lockd/pid" "$lockd/start"; rmdir "$lockd" 2>/dev/null || true; echo "error: could not write the owner of $lockd" >&2; exit 5
+      fi
+      lock_busy || continue
+    fi
     sleep 0.1
   done
   echo "hold.sh: the hold file is locked by another writer ($lockd); retry" >&2
@@ -193,11 +263,14 @@ case "$cmd" in
     ((found == 0)) || exit 3
     ;;
   check)
+    # Read and judged with no lock held (the file is replaced whole by mv, so a read sees one
+    # version of it, and the gh reads below may be slow); each release then takes the lock and
+    # goes ahead only while the PR's row is still byte for byte the one judged (#521).
     rows=$(parsed)
     [[ -z "$pr" ]] || rows=$(awk -F'\t' -v pr="$pr" '$1 == pr' <<<"$rows")
     [[ -n "$rows" ]] || exit 0
-    [[ "$do_release" == no ]] || lock
-    while IFS=$'\t' read -r p u s r; do
+    while IFS= read -r row; do
+      IFS=$'\t' read -r p u s r <<<"$row"
       v=unknown d=""
       case "$u" in
         owner) v=manual d="only the owner releases it" ;;
@@ -230,7 +303,14 @@ case "$cmd" in
         *) v=manual d="no release condition (legacy line): re-add it with --until" ;;
       esac
       echo "#$p $v until:$u ${d:-$r}"
-      if [[ "$v" == met && "$do_release" == yes ]]; then release_one "$p" "condition met: $d"; fi
+      if [[ "$v" == met && "$do_release" == yes ]]; then
+        lock
+        cur=$(held_row "$p")
+        if [[ -z "$cur" ]]; then echo "not held: PR $p (released after it was judged)"
+        elif [[ "$cur" != "$row" ]]; then echo "kept: PR $p (its hold changed after it was judged)"
+        else release_one "$p" "condition met: $d"; fi
+        unlock
+      fi
     done <<<"$rows"
     ;;
 esac
