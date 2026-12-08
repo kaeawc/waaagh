@@ -51,9 +51,10 @@ models/hold-lock/HoldLock_wedge.cfg	pass	ci	-	the fix of #522: a dead holder's l
 models/hold-lock/HoldLock_break.cfg	pass	ci	-	#522, #531: the stale break under the flock, removal by tombstone, deaths and three waiters: no live lock removed, MutualExclusion, NoStrandedLock and NoLiveSweep hold (538,117 states)
 models/hold-lock/HoldLock_noflock.cfg	violation	ci	NoLiveBreak	#522 evidence: the same break with the dir alone, two waiters both break the dead lock (15 states)
 models/hold-lock/HoldLock_twostep.cfg	violation	ci	NoStrandedLock	#531 evidence: the release before #531 (rm -f pid start, then rmdir); a kill between them strands a pid-less lock (7 states)
-models/shared-build-lock/SharedBuildLock.cfg	pass	ci	-	#523: the flock guards the stale break; deaths, a dead run's lock with or without its pid: MutualExclusion, NoLiveBreak and DeadHolderReclaimable hold (12,626 states)
+models/shared-build-lock/SharedBuildLock.cfg	pass	ci	-	#523, #538: the flock guards the stale break, removal by tombstone, the prune's sweep; deaths, a dead run's lock with or without its pid: MutualExclusion, NoLiveBreak, DeadHolderReclaimable, NoStrandedLock and NoLiveSweep hold (14,333 states)
 models/shared-build-lock/SharedBuildLock_nodeath.cfg	pass	ci	-	#523: nobody killed: a waiter never judges while a live holder has the flock, so race B is gone
-models/shared-build-lock/SharedBuildLock_noflock.cfg	violation	ci	NoLiveBreak	#523 evidence: the same break with the dir alone, two waiters both break the dead lock (14 states)
+models/shared-build-lock/SharedBuildLock_noflock.cfg	violation	ci	NoLiveBreak	#523 evidence: the same break with the dir alone, two waiters both break the dead lock (15 states)
+models/shared-build-lock/SharedBuildLock_twostep.cfg	violation	ci	NoStrandedLock	#538 evidence: the release before #538 (rm -f owner, then rmdir); a kill between them strands a pid-less lock (7 states)
 models/slots-lock/SlotsLock.cfg	pass	ci	-	#524, #531: the flock guards the pool lock's break, removal by tombstone; deaths, a dead wrapper's lock (with or without its pid) and slot: SlotExclusion, PoolLockExclusion, NoLiveBreak, NoStrandedLock and NoLiveSweep hold (277,054 distinct states, about 3 s with 1 worker)
 models/slots-lock/SlotsLock_clean.cfg	pass	ci	-	#524: nothing left at the start, deaths: a killed wrapper's slot is swept by one flock holder only
 models/slots-lock/SlotsLock_nodeath.cfg	pass	ci	-	#524: nobody killed: a waiter never judges while the holder has the flock, so the pool lock is exclusive
