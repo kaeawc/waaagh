@@ -44,7 +44,10 @@ head right away, in the same tick, before the bot reviewer posts again: `review-
 --pr N` prints `reviewed=`, the head of the newest recorded verdict, so the review reads
 `git diff <reviewed>..<new head>` rather than the whole PR. Record it with `review-ledger.sh record
 --head <new head>`, so the ship is pinned to that content and a later GitHub update-branch merge
-does not invalidate it (`orch_review_covers`, #210).
+does not invalidate it (`orch_review_covers`, #210). When the new head only merged the base by
+hand (a conflict resolution), `review-ledger.sh delta --pr N` says how far the PR's own patch
+moved: `same` reship, `small <n>` a delta review of its interdiff (`roles/review.md`), `large` a
+full review.
 
 ## 4. A round counter in the tick
 
