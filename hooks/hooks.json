@@ -1,5 +1,5 @@
 {
-  "description": "waaagh lane safety contract (skills/orchestrate/lane-safety.md): blocks deleting protected or out-of-lane paths, pattern kills, quitting Simulator.app, shell writes outside a lane's worktree, and lane edits in the orchestrator's own checkout; new worktrees outside a .noindex root Spotlight skips (worktree-guard.sh); at session start, a one-line count of merged worktrees to clean up (wt-session-hint.sh, never removes)",
+  "description": "waaagh lane safety contract (skills/orchestrate/lane-safety.md): blocks deleting protected or out-of-lane paths, pattern kills, quitting Simulator.app, shell writes outside a lane's worktree, and lane edits in the orchestrator's own checkout; new worktrees outside a .noindex root Spotlight skips (worktree-guard.sh), and Claude Code's own isolated worktrees created there and removed again (worktree-create.sh); at session start, a one-line count of merged worktrees to clean up (wt-session-hint.sh, never removes)",
   "hooks": {
     "PreToolUse": [
       {
@@ -32,6 +32,28 @@
             "type": "command",
             "command": "${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/scripts/wt-session-hint.sh",
             "timeout": 5
+          }
+        ]
+      }
+    ],
+    "WorktreeCreate": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/scripts/worktree-create.sh create",
+            "timeout": 600
+          }
+        ]
+      }
+    ],
+    "WorktreeRemove": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/scripts/worktree-create.sh remove",
+            "timeout": 120
           }
         ]
       }

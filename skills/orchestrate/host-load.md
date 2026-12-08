@@ -180,9 +180,45 @@ goes under one root per repository:
   already taken. For a whole directory of trees, `wt-root.sh migrate --dir DIR --apply` runs
   `mv DIR DIR.noindex && ln -s DIR.noindex DIR` and then `git worktree repair`, so old paths keep
   working through the link.
-- **Claude Code's `isolation: worktree`** creates `<repo>/.claude/worktrees/<name>`, which no Bash
-  hook sees. Run `wt-root.sh migrate --dir <main checkout>/.claude/worktrees --apply` once (it
-  creates the link pair when the directory does not exist yet). The trees then land in
+- **Claude Code's own worktrees** (`--worktree`, `EnterWorktree`, a subagent's `isolation:
+  worktree`, background sessions) go to the root too: the plugin's WorktreeCreate hook
+  `worktree-create.sh` replaces Claude Code's git logic and runs `git worktree add -b
+  worktree-<name> "$(wt-root.sh path <dir>)" <base>` itself (#406), `<dir>` being `<name>` with each
+  `/` as a `+`, as Claude Code stores it. `<base>` is Claude Code's default, `origin/HEAD` as last
+  fetched (the hook does not fetch), or `HEAD` when `worktree.baseRef` is `"head"`. The gitignored
+  files `.worktreeinclude` names are copied (links as links); a failed copy is a note on stderr,
+  never a failed worktree. Its rule: never fail where Claude Code's default would succeed, since it
+  applies to every repository using the plugin, and never drop, prune or remove a registration it
+  did not make in that run (a tree whose directory is gone may be on a volume away for a moment). So
+  a linked worktree of the repository holding `worktree-<name>` (checked out, or detached
+  mid-rebase, `am` or bisect of it), wherever it is (a `.claude/worktrees/<name>` from before the
+  hook included, or the winner of a concurrent create), is reused when it is on disk, not marked
+  prunable and its `.git` leads to this repository, but never the main checkout; at Claude Code's
+  default location any valid worktree of the repository at the path is reused whatever its branch,
+  as the default does; a kept `worktree-<name>` branch is checked out again; a path taken by
+  anything else, such as a lane on its own branch in the shared root or any registration (even one
+  whose directory is gone), is never touched and `<path>-2`, `-3` ... is used instead;
+  `worktree-<name>` held by a tree that is not there fails with git's message, as the default does.
+  Known difference: in the lane root a hook tree whose branch was switched or renamed is not resumed
+  (a tree there on another branch may be a lane); a fresh `<path>-2` is made instead and nothing is
+  lost; a colocated jj checkout gets a git worktree; and when `wt-root.sh` finds no root the tree
+  goes to Claude Code's default `<base>/.claude/worktrees/<dir>` (a note on stderr), `<base>` the
+  main worktree, else (bare, `--separate-git-dir`, submodule) the checkout's top. It needs no `jq`:
+  python3 when it can import json, else a bash reader of the payload's top-level string fields,
+  which refuses a value with a `\uXXXX` escape. It refuses only what the default cannot do either:
+  an empty name, a control character, a leading `-`, an empty, `.` or `..` part, and a directory
+  outside git. **Off switch:** `WAAAGH_WORKTREE_HOOK=off` in the environment puts the trees in
+  Claude Code's default `<base>/.claude/worktrees/<dir>` with the same branch and base, without
+  uninstalling the plugin. Its WorktreeRemove half runs `git worktree remove` (never `--force`: a
+  tree with changes is kept and reported) and `git branch -d`, only for a linked worktree of this
+  repository (bare repositories included) below the root or the `<base>/.claude/worktrees` create
+  uses, that has its `worktree-<name>` branch checked out; a lane on any other branch is left alone.
+  Claude Code does not run WorktreeRemove when a subagent finishes: those trees stay for
+  `wt-cleanup.sh`, like any lane tree.
+- **Older Claude Code** without the WorktreeCreate event (or a plugin hook it does not load, such as
+  `--worktree` with `--tmux`) still creates `<repo>/.claude/worktrees/<name>`, which no Bash hook
+  sees. The fallback: run `wt-root.sh migrate --dir <main checkout>/.claude/worktrees --apply` once
+  (it creates the link pair when the directory does not exist yet). The trees then land in
   `.claude/worktrees.noindex` through the link, and the guard accepts the path where the link lands.
 
 ## Lane-private build output
