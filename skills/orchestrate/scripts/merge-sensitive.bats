@@ -181,6 +181,94 @@ DUPCHECK='! sed -n "s/ =.*//p" libs.toml | sort | uniq -d | grep .'
   [ ! -d "$d" ]
 }
 
+@test "pr-merge: a lock caught mid-write (no at) is busy, never expired; a TTL-old one is reclaimed (#525)" {
+  export ORCHESTRATE_MERGE_SENSITIVE="src/"
+  d="$STATE/locks/sensitive-$(printf '%s' 'src/' | cksum | cut -d' ' -f1)"
+  mkdir -p "$d"; echo 7 >"$d/pr"   # pr written, at not yet
+  run merge
+  [ "$status" -eq 12 ]
+  [[ "$output" == "busy: PR 7 is merging over merge-sensitive path src/ (lock being written)"* ]]
+  run ! grep -q "pr merge" "$FX/calls"
+  [ "$(cat "$d/pr")" = 7 ]
+  [ ! -e "$d/at" ]
+  # The same dir, its writer long gone: older than the TTL by its own mtime, so it is broken.
+  touch -t 200001010000 "$d"
+  run merge
+  [ "$status" -eq 0 ]
+  grep -q "pr merge" "$FX/calls"
+  [ ! -d "$d" ]
+}
+
+@test "pr-merge: an expired lock is judged only under the guard; a run that cannot take it is busy (#525)" {
+  export ORCHESTRATE_MERGE_SENSITIVE="src/" ORCHESTRATE_SENSITIVE_LOCK_WAIT=1
+  d="$STATE/locks/sensitive-$(printf '%s' 'src/' | cksum | cut -d' ' -f1)"
+  mkdir -p "$d"; echo 7 >"$d/pr"; echo $((ORCHESTRATE_NOW - 901)) >"$d/at"
+  perl -MFcntl=:flock -e 'open(my $f, ">>", $ARGV[0]) or die; flock($f, LOCK_EX) or die;
+    open(my $h, ">", $ARGV[1]) or die; close $h; sleep 30' "$STATE/sensitive.flock" "$FX/held" 3>&- &
+  holder=$!
+  for _ in $(seq 1 50); do [ -e "$FX/held" ] && break; sleep 0.1; done
+  [ -e "$FX/held" ]
+  run merge
+  kill "$holder" 2>/dev/null || true; wait "$holder" 2>/dev/null || true
+  [ "$status" -eq 12 ]
+  [[ "$output" == "busy: another run is taking or releasing a merge-sensitive lock"* ]]
+  run ! grep -q "pr merge" "$FX/calls"
+  [ "$(cat "$d/pr")" = 7 ]
+  # The guard free again (its holder gone): the dead run's expired lock is reclaimed.
+  run merge
+  [ "$status" -eq 0 ]
+  [ ! -d "$d" ]
+}
+
+@test "pr-merge: two runs that both find the same expired lock: exactly one takes it (#525)" {
+  export ORCHESTRATE_MERGE_SENSITIVE="src/"
+  d="$STATE/locks/sensitive-$(printf '%s' 'src/' | cksum | cut -d' ' -f1)"
+  mkdir -p "$d"; echo 7 >"$d/pr"; echo $((ORCHESTRATE_NOW - 901)) >"$d/at"
+  # gh for PRs 5 and 6; PR 5's merge waits for $FX/go, so it still holds the lock when 6 tries.
+  cat >"$BATS_TEST_TMPDIR/bin/gh" <<'STUB'
+#!/usr/bin/env bash
+all="$*"
+echo "$all" >>"$FX/calls"
+case "$all" in
+  "api --paginate repos/o/r/pulls/"*"/files"*) cat "$FX/files" ;;
+  "api repos/o/r/pulls/"*) echo main ;;
+  "api repos/o/r/compare/main..."*) cat "$FX/behind" ;;
+  "pr view"*) if [ -f "$FX/merged-$3" ]; then echo '{"state":"MERGED","mergeCommit":{"oid":"feedface"}}';
+    else jq -n --arg h "$(cat "$FX/head")" '{state: "OPEN", isDraft: false, isCrossRepository: false,
+      headRefOid: $h, author: {login: "me"}, mergeable: "MERGEABLE", autoMergeRequest: null}'; fi ;;
+  "pr merge"*) if [ "$3" = 5 ]; then for _ in $(seq 1 200); do [ -e "$FX/go" ] && break; sleep 0.1; done; fi
+    echo MERGED >"$FX/merged-$3" ;;
+  *) echo "unexpected gh call: $all" >&2; exit 9 ;;
+esac
+STUB
+  # rm of a lock: the first caller (PR 5, having judged the lock expired) waits up to 2 s for a
+  # second caller, so both judge the same expired lock before either removes it.
+  cat >"$BATS_TEST_TMPDIR/bin/rm" <<'STUB'
+#!/usr/bin/env bash
+case "$*" in
+  *"/locks/sensitive-"*)
+    if mkdir "$FX/rm-first" 2>/dev/null; then
+      for _ in $(seq 1 20); do [ -e "$FX/rm-second" ] && break; sleep 0.1; done
+    else : >"$FX/rm-second"; fi ;;
+esac
+exec /bin/rm "$@"
+STUB
+  chmod +x "$BATS_TEST_TMPDIR/bin/gh" "$BATS_TEST_TMPDIR/bin/rm"
+  merge >"$FX/out5" 2>&1 3>&- &
+  first=$!
+  for _ in $(seq 1 50); do [ -d "$FX/rm-first" ] && break; sleep 0.1; done
+  [ -d "$FX/rm-first" ]
+  run env ORCHESTRATE_DIRECT_MERGE=1 "$SCRIPTS/pr-merge.sh" --repo o/r --pr 6 --head "${HEAD:0:9}" --evidence test
+  touch "$FX/go"
+  rc5=0; wait "$first" || rc5=$?
+  [ "$status" -eq 12 ] || { echo "PR 6: exit $status: $output"; return 1; }
+  [[ "$output" == "busy: PR 5 is merging over merge-sensitive path src/"* ]]
+  [ "$rc5" -eq 0 ] || { echo "PR 5: exit $rc5: $(cat "$FX/out5")"; return 1; }
+  [ "$(grep -c "^pr merge" "$FX/calls")" -eq 1 ]
+  grep -q "^pr merge 5" "$FX/calls"
+  [ ! -d "$d" ]
+}
+
 @test "pr-merge: the merge-result check lets a behind PR merge without a refresh" {
   catalog_repos y
   run merge --worktree "$BATS_TEST_TMPDIR/checkout" --merge-check "$DUPCHECK"

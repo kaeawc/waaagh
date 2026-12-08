@@ -58,5 +58,9 @@ models/slots-lock/SlotsLock_nodeath.cfg	pass	ci	-	#524: nobody killed: a waiter 
 models/slots-lock/SlotsLock_nodeath_slot.cfg	pass	ci	-	#507: nobody killed, nothing left: the slot stays exclusive
 models/slots-lock/SlotsLock_deadslot.cfg	pass	ci	-	#507: only a killed wrapper's slot at the start, nobody else killed: the slot stays exclusive
 models/slots-lock/SlotsLock_noflock.cfg	violation	ci	SlotExclusion	#524 evidence: the same lock with the dir alone; two waiters both break the dead wrapper's lock and both sweep its slot (32 states)
-models/merge-sensitive-lock/MergeSensitiveLock.cfg	violation	ci	MutualExclusion	#507, known bug (not fixed here): deaths and leftovers allowed; the shortest trace is the _nodeath one (12 states)
-models/merge-sensitive-lock/MergeSensitiveLock_nodeath.cfg	violation	ci	MutualExclusion	#507, known bug: nobody killed, 2 runs; a lock read before its at write counts as expired (12 states)
+models/merge-sensitive-lock/MergeSensitiveLock.cfg	pass	ci	-	#525: the guard flock; deaths, a kept or at-less lock left: MutualExclusion and NoLiveBreak hold (104,678 states)
+models/merge-sensitive-lock/MergeSensitiveLock_nodeath.cfg	pass	ci	-	#507, #525: nobody killed, 3 runs; a lock is never read between its pr and at writes (2,687 states)
+models/merge-sensitive-lock/MergeSensitiveLock_noguard.cfg	violation	ci	MutualExclusion	#525 evidence: the script before #525, 2 runs; a lock read before its at write counts as expired (16 states)
+models/merge-sensitive-lock/MergeSensitiveLock_noflock.cfg	violation	ci	NoLiveBreak	#525 evidence: the at rule without the flock; two waiters both break a dead run's expired lock (15 states)
+models/merge-sensitive-lock/MergeSensitiveLock_reclaim.cfg	violation	ci	NoReclaim	#525 reachability: a dead run's lock is broken and a run merges (12 states)
+models/merge-sensitive-lock/MergeSensitiveLock_busynoat.cfg	violation	ci	NoBusyOnNoAt	#525 reachability: a run is busy on an at-less lock (7 states)

@@ -44,7 +44,7 @@ updated with it.
 | `hold.sh` | `holds.flock` (flock), then `holds.lock` (mkdir, owner pid and start) | `hold-lock/` |
 | `shared-build.sh` | `<key>.flock` (flock), then `<key>.lock` (mkdir, owner pid and start) | `shared-build-lock/` |
 | `_slots.sh` | `POOL/.lock.flock` (flock, fd 8), then `POOL/.lock` (mkdir, pid and start), and the slot dirs | `slots-lock/` |
-| `pr-merge.sh` | `locks/sensitive-*` | `merge-sensitive-lock/` |
+| `pr-merge.sh` | `sensitive.flock` (flock, only to take, judge, break and release), then `locks/sensitive-*` (mkdir, pr, pattern and at; TTL) | `merge-sensitive-lock/` |
 | `gh-budget.sh` | `gh-budget/lock` | none: best effort by design (below) |
 
 `gh-budget.sh` has no model because its lock is advisory by design. After about 10 s of
@@ -221,7 +221,7 @@ Ghost that died before the model starts, and age as a flag that may turn on for 
 (or, with `Stall`, any). None models PID reuse. Run them with
 `models/mkdir-lock/check.sh models/<dir>/<config>`. The `violation` rows are the scripts as they
 are on main: known bugs found by #507, recorded and not fixed here (hold-lock's two are fixed:
-#521, #522; slots-lock's three: #524). Times and state counts are
+#521, #522; slots-lock's three: #524; merge-sensitive-lock's: #525). Times and state counts are
 with `TLC_WORKERS=1`; every configuration takes a few seconds or less.
 
 ### lane-claim-lock
@@ -341,12 +341,34 @@ With the flock on, `NoLiveBreak` holds by construction: only the flock holder ju
 ### merge-sensitive-lock
 
 `MergeSensitiveLock.tla`: `pr-merge.sh`'s lock on one merge-sensitive pattern,
-`locks/sensitive-<cksum>`, with files pr, pattern and at. A run that fails the mkdir reads pr and
-at (a missing at reads as 0). Another PR's lock under the TTL means exit 12. Otherwise the run does
-`rm -rf` and mkdir again, then writes pr, pattern and at into whatever dir is at the path. A lock
-is kept after exit 8, 9 or 10; any other exit removes it by path when pr is this PR.
+`locks/sensitive-<cksum>`, with files pr, pattern and at, as fixed by #525. The lock is held from
+before the merge-sensitive check until the run exits, across `gh pr merge`, and kept after exit 8,
+9 or 10, so it stays a directory with a TTL (900 s), not a flock. Since #525 every take, judgment,
+break and release runs under a short kernel flock on `sensitive.flock` (fd 7, closed for children;
+the protocol of `lane-claim-lock/` and `hold-lock/`), dropped before the check and the merge. A run
+holding it does mkdir; when the directory is there it reads pr and at. Another PR's lock whose at
+is under the TTL is busy (exit 12). With no at, the directory's own mtime is read instead and the
+lock is busy until that is TTL old. Otherwise it does `rm -rf` and mkdir again, writes pr, pattern
+and at, and drops the flock. Every new run writes under the flock, so no new run ever sees a lock
+half written (the bug of #525), and only one run at a time judges an expired lock, so two waiters
+never both break it. `release_locks` removes a lock under the flock, only when pr is this PR.
+
+Before #525 (`_noguard`) a missing at read as 0, always expired: run 2 read run 1's lock between its
+pr write and its at write, removed it, and both merged over the pattern. Fixing only the at rule
+is not enough (`_noflock`): two waiters both judge a dead run's expired lock, and the second removes
+the first's new lock. The flock alone is enough for new runs (with the at rule of before #525 and
+the flock, the `MergeSensitiveLock.cfg` question passes, 113,451 states); the mtime rule is for an
+at-less lock that an older copy (no flock) is still writing, which is not modelled. With a merge
+over the TTL (`Stall`), a live holder's lock is taken over by design, and MutualExclusion fails
+(17 states; not a configuration). `_reclaim` and `_busynoat` show the passing configurations are
+not vacuous: a dead run's lock (kept, or at-less and TTL old by mtime) is broken and a run merges,
+and a fresh at-less lock is judged busy. Every configuration takes under 2 s with one worker.
 
 | Configuration | Question | Result |
 |---|---|---|
-| `MergeSensitiveLock.cfg` | deaths, a kept or at-less lock at the start | MutualExclusion violated, 12 states (the trace of `_nodeath`) |
-| `MergeSensitiveLock_nodeath.cfg` | nobody killed, 2 runs | MutualExclusion violated, 12 states: run 2 reads run 1's lock between its pr write and its at write. The missing at counts as expired, so run 2 removes the lock and both merge over the pattern |
+| `MergeSensitiveLock.cfg` | deaths, a kept or at-less lock at the start, 3 runs | passes (104,678 distinct states): MutualExclusion and NoLiveBreak hold |
+| `MergeSensitiveLock_nodeath.cfg` | nobody killed, 3 runs | passes (2,687 distinct states); before #525 (2 runs) MutualExclusion failed in 12 states |
+| `MergeSensitiveLock_noguard.cfg` | evidence: the script before #525, nobody killed, 2 runs | MutualExclusion violated, 16 states: run 2 reads run 1's lock between its pr and at writes, the missing at counts as expired, and both merge |
+| `MergeSensitiveLock_noflock.cfg` | evidence: the at rule of #525 without the flock, a dead run's expired lock | NoLiveBreak violated, 15 states: two waiters both judge it expired; the second removes the first's new lock |
+| `MergeSensitiveLock_reclaim.cfg` | reachability: is a dead run's lock ever broken, and then merged over? | NoReclaim violated (as expected), 12 states |
+| `MergeSensitiveLock_busynoat.cfg` | reachability: is a fresh at-less lock ever judged busy? | NoBusyOnNoAt violated (as expected), 7 states |
