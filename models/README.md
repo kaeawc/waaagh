@@ -336,6 +336,8 @@ the directory alone (evidence).
 | `SlotsLock_deadslot.cfg` | a killed wrapper's slot at the start, nobody else killed | passes (2,354 distinct states): the first lock holder sweeps it |
 | `SlotsLock_noflock.cfg` | the same lock with the directory alone (`Flock = FALSE`), a dead wrapper's lock and slot, nobody else killed | SlotExclusion violated, 32 states: two waiters both judge the dead lock and re-read it unchanged; the first removes it and takes the path, the second removes that new lock, both judge the dead slot stale, and the second's `mv` moves the first's live claim |
 
+With the flock on, `NoLiveBreak` holds by construction: only the flock holder judges, and a live holder keeps the flock, so the passing configurations do not exercise the live-holder, start-time and re-read logic. Only `SlotsLock_noflock.cfg` exercises it (review of #524).
+
 ### merge-sensitive-lock
 
 `MergeSensitiveLock.tla`: `pr-merge.sh`'s lock on one merge-sensitive pattern,
