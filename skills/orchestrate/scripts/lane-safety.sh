@@ -8,9 +8,10 @@
 #   without -r and unlink on a protected root itself (a file below one is judged as a write); find
 #   -exec/-execdir/-ok/-okdir running rm, unlink, mv or rmdir judges each start point (after find's
 #   own options) as rm -r START/*, and START itself too when the command can take a directory (rm
-#   -r/-d, rmdir, mv) and no -mindepth N>=1 is given; the rest of that command, its {} words left
-#   out, as run alone; cp, ln and install run that way are judged as run alone too, a {} destination
-#   read as each start point (#468); under -execdir/-okdir a relative path (operand, --opt=VALUE,
+#   -r/-d, rmdir, mv) through a {} word ({}, ./{}, {}/, {}/.) and no -mindepth N>=1 is given; the
+#   rest of that command, those words left out, as run alone, any other {} word ({}/x, {}.bak) read
+#   as START/MATCH and (without -mindepth >= 1) each start, judged as a literal path (#527); cp, ln and
+#   install run that way are judged as run alone too, a {} destination read as each start (#468); under -execdir/-okdir a relative path (operand, --opt=VALUE,
 #   glued -tDIR) and a {} word not starting with {} or ./{} are refused (#389, #467), an option's
 #   separate value (BSD install -B/-f/-h/-N/-T..., a GNU long option or any unique prefix of one,
 #   `--suf .bak`) being no path (#515). `env [-i] [-u N] [--] [V=x] CMD` there is CMD (env -S/-C
@@ -1569,12 +1570,20 @@ sh_cidx() {
     k=$((k + 1))
   done
 }
+# find_bare WORD: WORD is the match itself: {} or ./{}, then only / and . parts ({}/, {}//, {}/.;
+# #527), so a command taking it takes the start point itself as a bare {} does.
+find_bare() {
+  local r=${1#./}
+  [[ "$r" == '{}'* ]] || return 1
+  r=${r#'{}'}
+  [[ "$r" =~ ^(/+(\./*)?)*$ ]]
+}
 # find_sh I: find -exec/-execdir/-ok/-okdir running `sh -c SCRIPT [NAME [ARG...]]` (bash, zsh, dash,
 # ksh; command word at a[I], #515), called from analyze_simple's find (dynamic scope: a n j starts
 # mind base depth xdel xl). SCRIPT is judged as `sh -c SCRIPT` alone is (analyze), with each
 # reference to a match read as each start point: {} in SCRIPT, and $N, ${N}, $@ and $* when that
-# argument holds {} ({}.bak is read the same way). Under -mindepth N >= 1 find does not yield the
-# start itself: a name below it, START/MATCH, is read instead. A start of . or .. (or X/., X/..) is
+# argument holds {} ({}.bak is read the same way), and in a second pass as a name below it,
+# START/MATCH (#527). Under -mindepth N >= 1 find does not yield the start itself: only START/MATCH. A start of . or .. (or X/., X/..) is
 # read as itself too, as find yields it (`"$1"/../x`, `"$1"/.\./x` and `"$1"/link/x` lead from it),
 # except where the match is a whole operand of rm, rmdir, mv or unlink (`rm -rf "$1"`): those refuse
 # . and .., so there it is START/MATCH (find -exec rm's rule judges such a start by its contents;
@@ -1583,7 +1592,8 @@ sh_cidx() {
 # (find -exec rm's rule). Under -execdir and -okdir the cwd is lost: it is each match's directory.
 # What the hook cannot follow is asked: a match passed on through another expansion ($f of a for
 # loop, ${1%.c}, $(...)), shift or set, $@ over several arguments, a start it cannot spell out
-# plainly, or more start points times script commands than sh_max (each is a judging pass).
+# plainly, or more judging passes than sh_max: starts x (separators + 3), twice that at default depth
+# (each start is judged also as START/MATCH).
 sh_max=600
 find_sh() {
   local k hw=() hp=() hm=() ht hs hsd hS text matchy=no anym=no why="" hlost=$cwd_lost
@@ -1624,7 +1634,8 @@ find_sh() {
     # of it costing about what two starts do.
     # One external count: a bash 3.2 pattern substitution over a long script is quadratic.
     k=$(printf '%s' "$text" | tr -cd ';&|\n' | wc -c) k=$((k + 0))
-    if ((${#starts[@]} * (k + 3) > sh_max)); then
+    # At default depth each start is two passes: itself and START/MATCH below it (#527).
+    if ((${#starts[@]} * (k + 3) * (mind > 0 ? 1 : 2) > sh_max)); then
       why="${#starts[@]} start points times a script of $((k + 1)) commands is too much to judge in time"
     fi
   fi
@@ -1645,7 +1656,10 @@ find_sh() {
     if [[ -n "$hl" ]]; then hS="${hS%/}/$hl" hsd=""; fi
     case "${a[j]}" in -execdir | -okdir) cwd_lost="find ${a[j]}" ;; esac
     if ((mind > 0)); then find_sh_pass "${hS%/}/MATCH" "$text" || break
-    elif [[ -n "$hsd" ]]; then find_sh_pass "$hS" "$text" || break
+    elif [[ -n "$hsd" ]]; then
+      # A match below the start too ("$1.bak" of ../x is ../x.bak, #527).
+      find_sh_pass "$hS" "$text" || break
+      find_sh_pass "${hS%/}/MATCH" "$text" || break
     else
       # A start of . or ..: itself, but START/MATCH as a whole rm/rmdir/mv/unlink operand.
       if [[ $hdot == no ]]; then
@@ -1665,6 +1679,7 @@ find_sh() {
         fi
       fi
       find_sh_pass "$hS" "$htx" "${hS%/}/MATCH" || break
+      find_sh_pass "${hS%/}/MATCH" "$text" || break
     fi
   done
   cwd_lost=$hlost
@@ -2028,24 +2043,25 @@ analyze_simple() {
       done
       # -exec, -execdir, -ok or -okdir running rm, unlink (#389), mv or rmdir (#467) deletes or moves
       # away whatever find matched below its start points ({} can be any of them). The rest of the
-      # command is judged as that command run on its own, with every word holding {} left out (it
-      # names a match below a start point): rm's literal operands as rm judges them, mv's destination
-      # as a write and mv's literal sources as mv's.
+      # command is judged as that command run on its own, with every word that is {} or ./{} left out
+      # (it names a match below a start point): rm's literal operands as rm judges them, mv's
+      # destination as a write and mv's literal sources as mv's; any other {} word is read below.
       # find yields each start point itself as a {} too, unless -mindepth N (N >= 1) is given: a
       # command that can take a directory away (rm/unlink with -r, -R or -d, rmdir: xself=rec; mv:
-      # xself=mv) also takes START, so START itself is judged as well (`find <lane> -exec rm -rf {} +`
-      # is the lane worktree itself). Under -execdir/-okdir the command runs in each match's
+      # xself=mv) also takes START through a word that is the match itself (find_bare; or with no {}
+      # word at all), so START itself is judged as well (`find <lane> -exec rm -rf {} +` is the lane
+      # worktree itself). Under -execdir/-okdir the command runs in each match's
       # directory, which the hook cannot know: a relative operand other than {} or ./{} is refused,
       # as one after a lost cwd is.
       # A {} word with a `..` part (`{}/../..`) leads from each match to where the hook cannot know: it
-      # is refused; any other {} word names a match below a start point, judged by the starts below.
+      # is refused; {} and ./{} name a match below a start point, judged by the starts below.
       # cp, ln and install (#468) take nothing away: their command alone is judged the same way, but
       # a {} word that is the destination (cp/install's last operand, ln's last of two or more, or
       # the -t / --target-directory value) writes into the matches, so it is judged once per start
       # point with {} read as that start (`find ~/.ssh -exec cp f {} \;` writes below ~/.ssh).
       local xw xl="" k xa xself="" mind=0 xlost xp xv xend
-      local xk xc xt xno xlo xsk xgt xdi xs xr o ch xi xo xdir
-      local -a xb xam
+      local xk xc xt xno xlo xsk xgt xdi xs xr o ch xi xo xdir xsx xm xsc xwh
+      local -a xb xam xms
       # -mindepth among find's own expression only, not inside an -exec'd command (`-exec echo
       # -mindepth 1 \;`): each -exec... runs to its `;`, or a `+` right after {}.
       local inx=no
@@ -2105,10 +2121,10 @@ analyze_simple() {
           sh | bash | zsh | dash | ksh) find_sh "$xi"; continue ;;
           *) continue ;;
         esac
-        xa=() xend=no xc=${xw#g} xt="" xno=0 xlo=-1 xsk="" xdir=no xam=()
+        xa=() xend=no xc=${xw#g} xt="" xno=0 xlo=-1 xsk="" xdir=no xam=() xsx=no xsc="" xwh=no
         if [[ $xk == take ]]; then
           xdel=yes xl="${xl:+$xl/}$xc"
-          case "$xw" in rmdir | grmdir) xself=rec ;; mv | gmv) [[ $xself == rec ]] || xself="mv" ;; esac
+          case "$xw" in rmdir | grmdir) xsc=rec ;; mv | gmv) xsc="mv" ;; esac
         fi
         for ((k = xi; k < n; k++)); do
           # A quoted {} arrives marked (MK): '{}' is \021\022.
@@ -2160,12 +2176,13 @@ analyze_simple() {
           if [[ $xend == no && "$t" == -- ]]; then xend=yes; continue; fi
           if [[ $xend == no ]]; then
             case "$xw:$t" in
-              *rm:--recursive | *rm:--dir | *unlink:--recursive | *unlink:--dir) xself=rec ;;
+              *rm:--recursive | *rm:--dir | *unlink:--recursive | *unlink:--dir) xsc=rec ;;
               *rm:--* | *unlink:--*) ;;
-              *rm:-*[rRd]* | *unlink:-*[rRd]*) xself=rec ;;
+              *rm:-*[rRd]* | *unlink:-*[rRd]*) xsc=rec ;;
             esac
           fi
           if [[ "$t" == *'{}'* ]]; then
+            if find_bare "$t"; then xwh=yes; else xsx=yes; fi
             xp="/${t%/}/"
             if [[ "$xp" == */../* ]]; then
               glob_refuse "find ${a[j]} $xw $t" "a {} word with a .. part leads from each match to where the hook cannot know; name the path"
@@ -2201,6 +2218,11 @@ analyze_simple() {
             cwd_lost=$xlost
           fi
         done
+        # START itself is taken only through a word that is {} or ./{} itself, or by a command
+        # with no {} word at all (as before #527): `rm -rf {}/build` takes START/build, not START.
+        if [[ $xwh == yes || $xsx == no ]]; then
+          case "$xsc" in rec) xself=rec ;; mv) [[ $xself == rec ]] || xself="mv" ;; esac
+        fi
         # The destination of cp, ln or install, when a {} word (xdi in xa).
         xdi=-1
         if [[ $xk == write ]]; then
@@ -2227,26 +2249,32 @@ analyze_simple() {
             esac
           fi
         fi
-        # The words holding {} (refused above when they climb with ..) are left out; a {} destination
-        # is read as each start point in turn, and so is every {} word of install -d (#515).
-        if [[ $xdir == yes ]]; then
+        # A word that is the match itself ({}, ./{}, {}/, {}/.; find_bare) is left out (the starts
+        # below judge it), but a {} destination is read as each start point in turn, and so is every
+        # {} word of install -d (#515). Any other {} word ({}/x, {}.bak, x{}; refused above when it
+        # climbs with ..) is a path from each match (#527), judged as a literal operand: read as
+        # START/MATCH (any match below the start: `find .. -exec cp x {}.bak \;` writes ../MATCH.bak)
+        # and, unless -mindepth N >= 1, as each start too (`find . -maxdepth 0 -exec rm -rf
+        # {}/link/x \;`).
+        if [[ $xdir == yes || $xsx == yes ]] || ((xdi >= 0)); then
           for xs in "${starts[@]}"; do
-            xb=("${xa[@]}") xs=${xs%/} xs=${xs:-/}
-            for ((k = ${#xb[@]} - 1; k > 0; k--)); do
-              xr=${xb[k]}
-              [[ "$xr" != './{}'* ]] || xr=${xr#./}
-              xb[k]=${xr//'{}'/$xs}
+            xs=${xs%/} xs=${xs:-/} xms=("$xs")
+            if ((mind > 0)); then xms=("${xs%/}/MATCH")
+            elif [[ $xsx == yes ]]; then xms+=("${xs%/}/MATCH"); fi
+            for xm in "${xms[@]}"; do
+              xb=("${xa[@]}")
+              for ((k = ${#xb[@]} - 1; k > 0; k--)); do
+                xr=${xb[k]}
+                [[ "$xr" == *'{}'* ]] || continue
+                [[ "$xr" != './{}'* ]] || xr=${xr#./}
+                xp="/${xr%/}/"
+                if [[ "$xp" == */../* ]]; then unset 'xb[k]'
+                elif ! find_bare "$xr"; then xb[k]=${xr//'{}'/$xm}
+                elif [[ $xdir == yes ]] || ((k == xdi)); then xb[k]=${xr//'{}'/$xs}
+                else unset 'xb[k]'; fi
+              done
+              analyze_simple ";" "$base" "$depth" "${xb[@]}"
             done
-            analyze_simple ";" "$base" "$depth" "${xb[@]}"
-          done
-        elif ((xdi >= 0)); then
-          for xs in "${starts[@]}"; do
-            xb=("${xa[@]}") xr=${xa[xdi]}
-            [[ "$xr" != './{}'* ]] || xr=${xr#./}
-            xs=${xs%/} xs=${xs:-/}
-            xb[xdi]=${xr//'{}'/$xs}
-            for ((k = ${#xb[@]} - 1; k > 0; k--)); do ((k == xdi)) || [[ "${xb[k]}" != *'{}'* ]] || unset 'xb[k]'; done
-            analyze_simple ";" "$base" "$depth" "${xb[@]}"
           done
         else
           for ((k = ${#xa[@]} - 1; k > 0; k--)); do [[ "${xa[k]}" != *'{}'* ]] || unset 'xa[k]'; done
