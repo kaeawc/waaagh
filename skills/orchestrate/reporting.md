@@ -19,6 +19,9 @@ one word ("none") or left out; the order never changes.
    decision or evidence).
 5. **Owner blockers** — every open owner-only step, in the format below, newest first; then every
    default taken instead of asking (`decision.sh defaults`), so the owner can override it.
+   After a scope change, the first tick report also says which of its three items changed
+   (prompts, hooks, memory), from the `changed:` list of `decision.sh status` (`owner-decisions.md`,
+   "Scope change"); a decision still pending is listed with its unacknowledged items.
 
 End with the cumulative line from the ledger, never from recall:
 `"$SCRIPTS/counters.sh" show` → "today: 4 merged, 7 dispatched, 3 closed; campaign: 31 merged,
