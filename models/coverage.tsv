@@ -3,3 +3,8 @@
 models/mkdir-lock	skills/orchestrate/scripts/main-sync.sh
 models/approval-refresh-lock	skills/orchestrate/scripts/approval-refresh.sh
 models/device-lock	skills/orchestrate/scripts/device-lock.sh
+models/lane-claim-lock	skills/orchestrate/scripts/lane-claim.sh
+models/hold-lock	skills/orchestrate/scripts/hold.sh
+models/shared-build-lock	skills/orchestrate/scripts/shared-build.sh
+models/slots-lock	skills/orchestrate/scripts/_slots.sh
+models/merge-sensitive-lock	skills/orchestrate/scripts/pr-merge.sh

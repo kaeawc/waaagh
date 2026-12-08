@@ -40,3 +40,18 @@ models/device-lock/DeviceLock_sharedname.cfg	violation	ci	NoForeignRelease	two a
 models/device-lock/DeviceLock_flock.cfg	pass	ci	-	the fix of #503: all six properties hold
 models/device-lock/DeviceLock_flock_pidreuse.cfg	pass	ci	-	the fix of #503 with PID reuse
 models/device-lock/DeviceLock_flock_mixed.cfg	violation	ci	MutualExclusion	documented residual: an old copy and the fix together
+models/lane-claim-lock/LaneClaimLock.cfg	violation	ci	MutualExclusion	#507, known bug (not fixed here): two waiters judge a dead run's lock over 5 min old; the second rmdir removes the first's new lock (10 states)
+models/lane-claim-lock/LaneClaimLock_nodeath.cfg	pass	ci	-	#507: nobody killed, no holder over 5 min: safety holds
+models/lane-claim-lock/LaneClaimLock_stall.cfg	violation	ci	MutualExclusion	#507, known: a live holder over 5 min is rmdir'd by a waiter (7 states)
+models/hold-lock/HoldLock.cfg	pass	ci	-	#507: the lock is never broken, so MutualExclusion holds
+models/hold-lock/HoldLock_release.cfg	violation	ci	ReleasesOnlyMet	#507, known bug (not fixed here): check --release reads the hold before the lock and releases a hold re-added meanwhile (9 states)
+models/hold-lock/HoldLock_wedge.cfg	violation	ci	DeadHolderReclaimable	#507, known: a killed holder's lock is never freed; every add and release exits 4 (3 states)
+models/shared-build-lock/SharedBuildLock.cfg	violation	ci	MutualExclusion	#507, known bug (not fixed here): two waiters judge a dead run's lock; the second's mv removes the first's new lock (13 states)
+models/shared-build-lock/SharedBuildLock_nodeath.cfg	violation	ci	MutualExclusion	#507, known bug: nobody killed; a pid read from a holder that then released and exited (14 states)
+models/slots-lock/SlotsLock.cfg	violation	ci	SlotExclusion	#507, known bug (not fixed here): a dead wrapper's pool lock and slot; two pool-lock holders both sweep the slot (26 states, about 45 s with 1 worker)
+models/slots-lock/SlotsLock_clean.cfg	violation	ci	SlotExclusion	#507, known bug: nothing left at the start, one wrapper killed while it runs (31 states)
+models/slots-lock/SlotsLock_nodeath.cfg	violation	ci	PoolLockExclusion	#507, known bug: nobody killed; a pid read from a lock holder that then exited (18 states)
+models/slots-lock/SlotsLock_nodeath_slot.cfg	pass	ci	-	#507: nobody killed, nothing left: the slot stays exclusive
+models/slots-lock/SlotsLock_deadslot.cfg	pass	ci	-	#507: only a killed wrapper's slot at the start, nobody else killed: the slot stays exclusive
+models/merge-sensitive-lock/MergeSensitiveLock.cfg	violation	ci	MutualExclusion	#507, known bug (not fixed here): deaths and leftovers allowed; the shortest trace is the _nodeath one (12 states)
+models/merge-sensitive-lock/MergeSensitiveLock_nodeath.cfg	violation	ci	MutualExclusion	#507, known bug: nobody killed, 2 runs; a lock read before its at write counts as expired (12 states)
