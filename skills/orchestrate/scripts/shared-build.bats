@@ -28,7 +28,9 @@ setup() {
   chmod +x "$BIN/mkapk"
   # sed and perl pass through to the real ones, with two test hooks: SED_LIE (a file) answers the
   # first `sed -n 1p .../owner` with its content, a pid read before the lock changed hands (#523);
-  # PERL_GATE_PID makes the first non-blocking flock try wait (marking $T/gated) until that pid exits.
+  # PERL_GATE_PID makes the first non-blocking flock try wait (marking $T/gated) until that pid exits;
+  # PERL_SWAP (a file) is renamed over the flock file just before the first one (marking $T/swapped):
+  # the sweep removed the file the run opened, and another file is at the path (#533).
   printf '%s\n' '#!/usr/bin/env bash' \
     'if [[ -n "${SED_LIE:-}" && "$1 $2" == "-n 1p" && "${3:-}" == */owner ]] && mkdir "$SED_LIE.used" 2>/dev/null; then cat "$SED_LIE"; exit 0; fi' \
     "exec $(command -v sed) \"\$@\"" >"$BIN/sed"
@@ -36,6 +38,7 @@ setup() {
     'if [[ -n "${PERL_GATE_PID:-}" && "$*" == *LOCK_NB* ]] && mkdir "$T/gated" 2>/dev/null; then' \
     '  for _ in $(seq 1 200); do kill -0 "$PERL_GATE_PID" 2>/dev/null || break; sleep 0.05; done' \
     'fi' \
+    'if [[ -n "${PERL_SWAP:-}" && "$*" == *LOCK_NB* ]] && mkdir "$T/swapped" 2>/dev/null; then mv "$PERL_SWAP" "${@: -1}"; fi' \
     "exec $(command -v perl) \"\$@\"" >"$BIN/perl"
   # PS_SWAP (a file): the first ps of pid 1 also overwrites the lock's owner with it, a change
   # between the judgement and the re-read (an older copy taking the lock).
@@ -443,6 +446,83 @@ age_min() { perl -e '$t = time - 60 * $ARGV[1]; utime($t, $t, $ARGV[0]) or exit 
   [ -d "$R/$F--three" ]
 }
 
+# ino PATH: PATH's device and inode.
+ino() { perl -e '@s = stat($ARGV[0]) or exit 1; print "$s[0]:$s[1]\n"' "$1"; }
+
+@test "the sweep drops a flock file only when its build and lock are gone and nobody holds it (#533)" {
+  export ORCHESTRATE_SHARED_BUILD_KEEP=1
+  F=$(fp "$T/a") R="$T/build/shared"
+  run sb --class verify --name one --dir "$T/a" -- mkapk
+  [ -f "$R/$F--one.flock" ]
+  # Building two prunes one past the keep count; the same sweep drops one's flock file, keeps two's.
+  run --separate-stderr sb --class verify --name two --dir "$T/a" -- mkapk
+  [ "$status" -eq 0 ]
+  [[ "$stderr" == *$'build\t'"$R/$F--one.flock"$'\tremoved: lock file of a shared build that is gone'* ]]
+  [ ! -e "$R/$F--one" ]
+  [ ! -e "$R/$F--one.flock" ]
+  [ -f "$R/$F--two.flock" ]
+  # A stale one with no build, one whose lock dir is there, and one whose flock is held.
+  touch "$R/$F--stale.flock" "$R/$F--locked.flock" "$R/$F--held.flock"
+  mkdir "$R/$F--locked.lock"
+  hold_flock "$R/$F--held.flock"
+  run "$SCRIPTS/wt-cleanup.sh" --repo-dir "$S"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *$'build\t'"$R/$F--stale.flock"$'\tremovable: lock file of a shared build that is gone (dry run'* ]]
+  [ "$(printf '%s\n' "$output" | grep -c -e "--two.flock" -e "--locked.flock" -e "--held.flock" || true)" -eq 0 ]
+  [ -f "$R/$F--stale.flock" ]
+  # The dry run took and dropped the stale file's flock: another process can take it.
+  perl -MFcntl=:flock -e 'open(my $f, "<", $ARGV[0]) or exit 2; flock($f, LOCK_EX|LOCK_NB) or exit 1' "$R/$F--stale.flock"
+  held=$(ino "$R/$F--held.flock")
+  run "$SCRIPTS/wt-cleanup.sh" --repo-dir "$S" --apply
+  [ "$status" -eq 0 ]
+  [[ "$output" == *$'build\t'"$R/$F--stale.flock"$'\tremoved: '* ]]
+  [ ! -e "$R/$F--stale.flock" ]
+  [ -f "$R/$F--two.flock" ]
+  [ -f "$R/$F--locked.flock" ]
+  [ "$(ino "$R/$F--held.flock")" = "$held" ]
+  [ "$(printf '%s\n' "$output" | grep -c -e "--held.flock" -e "--locked.flock" || true)" -eq 0 ]
+  # Released, the held one goes too; one that cannot be unlinked is kept and said so.
+  touch "$T/unflock"
+  wait "$flock_pid"
+  chmod a-w "$R"
+  run "$SCRIPTS/wt-cleanup.sh" --repo-dir "$S" --apply
+  chmod u+w "$R"
+  [[ "$output" == *$'build\t'"$R/$F--held.flock"$'\tkeep: could not remove it (lock file of a shared build that is gone)'* ]]
+  [ -f "$R/$F--held.flock" ]
+  run "$SCRIPTS/wt-cleanup.sh" --repo-dir "$S" --apply
+  [[ "$output" == *$'build\t'"$R/$F--held.flock"$'\tremoved: '* ]]
+  [ ! -e "$R/$F--held.flock" ]
+  [ -f "$R/$F--two.flock" ]
+}
+
+@test "a run whose flock file was removed under it locks the file now at the path (#533)" {
+  F=$(fp "$T/a") R="$T/build/shared"
+  mkdir -p "$R"
+  # The run opens the flock file; before its flock try, the file is unlinked and another one, held
+  # by another run, takes the path. Its flock on the unlinked file must not count: it waits.
+  touch "$T/next"
+  hold_flock "$T/next"
+  next=$(ino "$T/next")
+  PERL_SWAP="$T/next" run --separate-stderr sb --class verify --name apk --dir "$T/a" --wait 0 -- mkapk
+  [ "$status" -eq 75 ]
+  [ -d "$T/swapped" ]
+  [ "$(ino "$R/$F--apk.flock")" = "$next" ]
+  [ ! -e "$R/$F--apk.lock" ]
+  [ "$(runs)" = 0 ]
+  touch "$T/unflock"
+  wait "$flock_pid"
+  # The same with a free file at the path: the run locks it and builds.
+  rm -rf "$T/swapped"
+  touch "$T/free"
+  free=$(ino "$T/free")
+  PERL_SWAP="$T/free" run sb --class verify --name apk --dir "$T/a" --wait 0 -- mkapk
+  [ "$status" -eq 0 ]
+  [ -d "$T/swapped" ]
+  [[ "$(row)" == *$'\tbuilt\t'* ]]
+  [ "$(ino "$R/$F--apk.flock")" = "$free" ]
+  [ "$(runs)" = 1 ]
+}
+
 @test "usage errors exit 2 before building" {
   run sb --class verify --artifact /abs -- mkapk
   [ "$status" -eq 2 ]
@@ -459,4 +539,17 @@ age_min() { perl -e '$t = time - 60 * $ARGV[1]; utime($t, $t, $ARGV[0]) or exit 
   run sb --dir "$T/none" -- mkapk
   [ "$status" -eq 2 ]
   [ "$(runs)" = 0 ]
+}
+
+@test "the sweep drops orphan flock files when no finished build is left (#533)" {
+  R="$T/build/shared"
+  mkdir -p "$R/fp--partial"
+  touch "$R/fp--a.flock" "$R/fp--b.flock"
+  run "$SCRIPTS/wt-cleanup.sh" --repo-dir "$S" --apply
+  [ "$status" -eq 0 ]
+  [[ "$output" == *$'build\t'"$R/fp--a.flock"$'\tremoved: '* ]]
+  [[ "$output" == *$'build\t'"$R/fp--b.flock"$'\tremoved: '* ]]
+  [ ! -e "$R/fp--a.flock" ]
+  [ ! -e "$R/fp--b.flock" ]
+  [ ! -e "$R/fp--partial" ]
 }

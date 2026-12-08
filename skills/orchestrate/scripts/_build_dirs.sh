@@ -26,8 +26,8 @@
 #   shared     shared_build_dir (#215): verification and device lanes on one tree fingerprint share
 #              one build of their artifacts, <root>/shared/<fingerprint>--<name> (shared-build.sh).
 #              Only artifacts are shared: TMPDIR and tool caches stay in the lane dir.
-#              shared_builds_sweep prunes partial builds and builds past the keep / size cap, as
-#              build rows in wt-cleanup.sh.
+#              shared_builds_sweep prunes partial builds, builds past the keep / size cap and the
+#              flock files of builds that are gone (#533), as build rows in wt-cleanup.sh.
 # The per-repo gate environment (gate-env.sh) is sourced after these exports and can override them.
 
 _build_dirs_here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -202,7 +202,8 @@ build_dirs_sweep() {
 # A shared build is <shared root>/<fingerprint>--<name>: the artifacts at their worktree-relative
 # paths, read-only, plus .done (TAB rows: fingerprint, name, built_at, lane) and .used (the epoch
 # of its last reuse). It is built in <key>.tmp-<builder PID> and renamed into place once .done is
-# written, so a directory without .done is a failed or partial build. <key>.lock is the build lock.
+# written, so a directory without .done is a failed or partial build. <key>.lock is the build lock,
+# taken under a flock on the plain file <key>.flock (shared-build.sh).
 
 shared_build_root() { echo "$(build_root)/shared"; }
 
@@ -260,6 +261,10 @@ _sb_drop() {
 # cap, newest use first: the newest is always kept, then up to ORCHESTRATE_SHARED_BUILD_KEEP builds
 # (default 3) while their total size stays within ORCHESTRATE_SHARED_BUILD_MAX_MB (default 20480).
 # PIN (a build just made) counts as the newest. Locks and a live builder's staging dir are left alone.
+# Then a <key>.flock whose build dir and <key>.lock are gone is dropped too (#533), by _sb_flocks,
+# even when no finished build is left; one whose flock is held, or whose key still has a dir or
+# lock, stays. The sweep holds each such flock for a moment (a dry run too): a run that tries it
+# then waits one poll, or with --wait 0 exits 75 busy.
 shared_builds_sweep() {
   local apply=$1 cwds=$2 root d name pid list="" keep cap n=0 total=0 size use
   root=$(shared_build_root)
@@ -287,7 +292,6 @@ shared_builds_sweep() {
     [[ "$d" != "${3:-}" ]] || use=99999999999 # the build just made sorts first: never pruned
     list+="$use"$'\t'"$d"$'\n'
   done
-  [[ -n "$list" ]] || return 0
   while IFS=$'\t' read -r use d; do
     [[ -n "$d" ]] || continue
     n=$((n + 1))
@@ -299,5 +303,33 @@ shared_builds_sweep() {
     fi
     _sb_drop "$apply" "$cwds" "$d" "shared build over the cap ($keep builds, $cap MB; last used $use)"
   done < <(printf '%s' "$list" | LC_ALL=C sort -t$'\t' -k1,1nr -k2,2r)
+  _sb_flocks "$apply" "$root"
   return 0
+}
+
+# _sb_flocks APPLY ROOT: a build row for each <key>.flock under ROOT whose <key> dir and <key>.lock
+# are gone, removed with APPLY = yes. Deleting a lock file can split the lock: a run that opened it
+# before the unlink and flocks it after would hold a dead inode while the next run locks a new file
+# at the path. So the file goes only while this sweep holds its flock (LOCK_NB: a held one stays),
+# the path still names the file locked, and no dir or lock of the key is there; and shared-build.sh,
+# once it has the flock, checks that the path still names its file and else opens it again. A dry
+# run takes and drops the flock to tell. fd 9 is closed for perl, as for every slow child.
+_sb_flocks() {
+  local apply=$1 f key rc
+  for f in "$2"/*.flock; do
+    [[ -f "$f" ]] || continue
+    key=${f%.flock}
+    [[ ! -e "$key" && ! -e "$key.lock" ]] || continue
+    rc=0
+    perl -MFcntl=:flock -e 'open(my $f, "<", $ARGV[0]) or exit 3; flock($f, LOCK_EX|LOCK_NB) or exit 1;
+      my @a = stat($f); my @b = stat($ARGV[0]); exit 3 unless @b && $a[0] == $b[0] && $a[1] == $b[1];
+      exit 3 if -e $ARGV[1] || -e "$ARGV[1].lock"; exit 0 if $ARGV[2] ne "yes"; unlink($ARGV[0]) or exit 4' \
+      "$f" "$key" "$apply" 9>&- 2>/dev/null || rc=$?
+    case "$rc:$apply" in
+      0:yes) printf 'build\t%s\tremoved: lock file of a shared build that is gone\n' "$f" ;;
+      0:*) printf 'build\t%s\tremovable: lock file of a shared build that is gone (dry run: --apply removes it)\n' "$f" ;;
+      4:*) printf 'build\t%s\tkeep: could not remove it (lock file of a shared build that is gone)\n' "$f" ;;
+      *) : ;;   # held, replaced, or its key came back: in use
+    esac
+  done
 }

@@ -34,7 +34,10 @@
 # exit 75 at --wait). CMD and every slow child run with fd 9 closed, so a build left running by a
 # killed lane never keeps the lock (models/shared-build-lock). An older copy does not see the flock;
 # it reads line 2 (the start time) as no build start, so it breaks a new holder's lock only when
-# that holder's pid is gone: update every copy together.
+# that holder's pid is gone: update every copy together. The prune sweep removes a <key>.flock
+# whose build dir and <key>.lock are gone, holding its flock (#533); a run that opened the file
+# before that unlink would lock a dead inode, so having the flock, it checks that the path still
+# names the file it locked (dev and inode) and, if not, opens the path again and retries.
 # After a build, shared builds past $ORCHESTRATE_SHARED_BUILD_KEEP (default 3) or
 # $ORCHESTRATE_SHARED_BUILD_MAX_MB (default 20480) are pruned; wt-cleanup.sh lists them as build rows.
 # Run CMD through gate-slot.sh (shared-build.sh -- gate-slot.sh -- ./gradlew ...) to keep host load
@@ -151,7 +154,13 @@ mkdir -p "$root"
 # an owner file (pid, start time, lane; the protocol of device-lock.sh's guard, as in lane-claim.sh
 # and hold.sh). Every slow child run while fd 9 is open closes it (9>&-), CMD above all.
 flockf="$root/$key.flock" locked=no flocked=no mystart="" o_pid="" o_start=""
-flock_try() { perl -MFcntl=:flock -e 'open(my $f, ">&=", 9) or exit 2; flock($f, LOCK_EX|LOCK_NB) or exit 1'; }
+# flock_try: 0 the flock, 1 another run has it, 2 fd 9 unusable, 3 locked a file no longer at
+# $flockf (the sweep removed it, #533): open the path again and retry.
+flock_try() {
+  perl -MFcntl=:flock -e 'open(my $f, ">&=", 9) or exit 2; flock($f, LOCK_EX|LOCK_NB) or exit 1;
+    my @a = stat($f); my @b = stat($ARGV[0]); exit 3 unless @b && $a[0] == $b[0] && $a[1] == $b[1]' "$flockf"
+}
+flock_open() { { exec 9>>"$flockf"; } 2>/dev/null || { echo "shared-build.sh: cannot open $flockf" >&2; exit 1; }; }
 # proc_start PID: its start time (ps lstart, spaces squeezed), empty when it is gone.
 proc_start() { ps -o lstart= -p "$1" 2>/dev/null 9>&- | sed 's/^ *//; s/ *$//; s/  */ /g' 9>&- || true; }
 # read_owner: o_pid and o_start, lines 1 and 2 of the owner file (empty when absent).
@@ -197,6 +206,7 @@ lock_take() {
   local rc
   if [[ "$flocked" == no ]]; then
     rc=0; flock_try || rc=$?
+    while ((rc == 3)); do flock_open; rc=0; flock_try || rc=$?; done
     ((rc <= 1)) || { echo "shared-build.sh: cannot lock $flockf (perl flock exit $rc)" >&2; exit 1; }
     ((rc == 0)) || return 1
     flocked=yes
@@ -224,7 +234,7 @@ reuse() {
 }
 
 mystart=$(proc_start $$)
-{ exec 9>>"$flockf"; } 2>/dev/null || { echo "shared-build.sh: cannot open $flockf" >&2; exit 1; }
+flock_open
 stage="$root/$key.tmp-$$"
 trap 'lock_release; [[ -e "$stage" ]] && shared_build_remove "$stage" 9>&-; true' EXIT
 deadline=$(($(now) + wait_s)) said=no
