@@ -425,6 +425,7 @@ case "$cmd" in
         9) set_outcome "$qid" waiting "merge outcome unknown; will reconcile" ;;
         11) : >"$qdir/$qid.refresh"; set_outcome "$qid" waiting "base moved past a merge-sensitive path; next pass merges it in again" ;;
         12) set_outcome "$qid" waiting "another merge holds a merge-sensitive path lock" ;;
+        15) set_outcome "$qid" blocked "PR $pr's base branch is finished; retarget the PR as pr-merge.sh's message says (gh pr edit $pr --base <branch>), see $log" ;;
         14) set_outcome "$qid" held "$(held_detail "$pr" "$head" || echo "pr-merge refused PR $pr as held, see $log")" ;;
         13) set_outcome "$qid" waiting "waiting for a bot review (review-gate.sh policy): $(review_detail "$qid" "$pr" "$head")" ;;
         10) set_outcome "$qid" waiting "merge pending on GitHub (5xx, in progress or outage); will reconcile"

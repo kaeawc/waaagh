@@ -25,6 +25,12 @@ until a newer `ship` row. A `ship` row pinned to an older head shows `SKIP revie
 head has commits other than GitHub's own update-branch merges (#210): report it as needing a
 review of the new head. Never record a verdict yourself: report the PR as held by its review.
 
+**Stacked bases** (#410): a PR whose base is not the default branch is never merged once its base's own PR
+merged or closed with the base unprotected and its tip still that PR's head, or the base branch is gone (a protected
+base such as develop, or one with newer commits, is live): `pr-ready.sh --base <b>` shows `BLOCK base-merged:#M` (or
+`base-closed:#M`, `base-gone`) with the retarget command, and `pr-merge.sh` refuses it with exit 15. Report
+it and run the `gh pr edit N --base <branch>` it prints (the finished base PR's own base branch, not always the default); never merge it by other means.
+
 ## Steps
 1. `{{SCRIPTS}}/main-health.sh --repo {{REPO}}` — if it prints `red`, merge only the PRs your
    prompt names as fixes for it (`--main-fix`); report the red workflow and run id. With a CI

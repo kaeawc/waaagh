@@ -20,6 +20,7 @@ page() { # N P -> reviewThreads object for page P of PR N
 }
 case "$*" in
   "api user") echo '{"login":"me"}' ;;
+  "api repos/o/r") echo '{"default_branch":"main"}' ;;
   *rules/branches*) echo '[]' ;;
   "api repos/o/r/branches/"*) echo '{"protected":false}' ;;
   *graphql*"cursor=c"*)
@@ -29,7 +30,7 @@ case "$*" in
     if grep -qx "$c" "$FX/page-fails" 2>/dev/null; then echo "HTTP 502: Bad Gateway" >&2; exit 1; fi
     jq -n --argjson t "$(page "$n" "${c#c}")" '{data: {repository: {pullRequest: {reviewThreads: $t}}}}' ;;
   *graphql*)
-    out='{}'
+    out='{"defaultBranchRef":{"name":"main"}}'
     for n in $(printf '%s\n' "$*" | grep -oE ' p[0-9]+:' | tr -dc '0-9\n'); do
       out=$(jq -c --arg k "p$n" --argjson t "$(page "$n" 1)" '.[$k] = {reviewThreads: $t}' <<<"$out")
     done

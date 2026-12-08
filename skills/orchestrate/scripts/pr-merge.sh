@@ -59,6 +59,10 @@
 #       recorded --head R holds a PR whose head moved past R, unless every commit after R that is
 #       not on the base is a GitHub-made update-branch merge (orch_review_covers in _lib.sh, #210;
 #       local git in ORCHESTRATE_GIT_DIR, default the current directory)
+#       | 15 stacked base finished: the PR's base is not the default branch and that base's own PR
+#       already merged or closed, or the branch is gone (#410): merging would strand the PR's
+#       changes off the default branch. The message gives `gh pr edit N --base <the base PR's own base>`; retarget
+#       first. Checked in every mode, after the hold check. An open base PR does not refuse.
 # Holds: a PR in <state dir>/holds, or whose latest review-ledger.sh verdict is fix-first, rethink,
 # fixing, repairing or repaired (#212), is never merged, in any mode (--admin, --main-fix and
 # ORCHESTRATE_DIRECT_MERGE included); a hold file or review ledger that cannot be read refuses
@@ -259,6 +263,30 @@ if [[ "$ok" != true ]]; then
 fi
 
 refuse_if_held
+
+# A PR stacked on a finished base would strand its changes off the default branch (#410): refuse
+# it in every mode (--admin, --main-fix and direct mode included) until it is retargeted.
+if [[ -n "$pbase" ]]; then
+  dflt=$(orch_read_retry 3 gh api "repos/$repo" | jq -r '.default_branch // empty' 2>/dev/null) || dflt=""
+  if [[ -z "$dflt" ]]; then
+    log "refused: default branch unreadable"; echo "unverified: the default branch of $repo could not be read; nothing was attempted"; exit 9
+  fi
+  if [[ "$pbase" != "$dflt" ]]; then
+    src=0
+    sb=$(orch_stacked_base_problem "$repo" "$pbase") || src=$?
+    case "$src" in
+      0) # "<token> [<target>]": the finished base PR's own base is where to retarget; unknown: the default
+        tgt=$dflt note=" (or the branch $pbase was merged into)"
+        if [[ "$sb" == *" "* ]]; then tgt=${sb#* }; sb=${sb%% *}; note=""; fi
+        log "refused stacked: $sb base=$pbase"
+        echo "stacked base: $sb base=$pbase; merging would strand PR $pr off $dflt. Retarget: gh pr edit $pr --base $tgt$note"
+        exit 15 ;;
+      1) : ;; # a live base: not refused by this rule
+      *) log "refused: stacked base $pbase unreadable"
+        echo "unverified: the base $pbase of PR $pr could not be checked (its PRs or branch unreadable); nothing was attempted"; exit 9 ;;
+    esac
+  fi
+fi
 
 if [[ "$admin" == yes || "${ORCHESTRATE_DIRECT_MERGE:-0}" != 1 ]]; then
   # A fresh readiness row for this exact head. The admin exception covers the named checks only;

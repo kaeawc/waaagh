@@ -103,7 +103,7 @@ shape='def pr_shape($repo):
                     else (.user.login // "") end)},
    isDraft: (.draft // false),
    isCrossRepository: (((.head.repo // {}).full_name // null) != ((.base.repo // {}).full_name // $repo)),
-   baseRefName: .base.ref, headRefName: .head.ref, headRefOid: .head.sha,
+   baseRefName: .base.ref, baseDefaultBranch: (.base.repo.default_branch // null), headRefName: .head.ref, headRefOid: .head.sha,
    labels: [(.labels // [])[] | {name}],
    createdAt: .created_at, updatedAt: .updated_at, url: .html_url,
    mergeable: (if .mergeable == true then "MERGEABLE" elif .mergeable == false then "CONFLICTING" else "UNKNOWN" end),

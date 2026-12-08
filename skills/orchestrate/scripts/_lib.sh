@@ -225,6 +225,41 @@ orch_gh_refused() {
 
 orch_default_branch() { gh api "repos/$1" | jq -r .default_branch; }
 
+# orch_stacked_base_problem OWNER/REPO BASE: is BASE, the base of a PR stacked on another branch,
+# already finished (#410)? Whatever merges into it then never reaches the default branch. Reads the
+# PRs whose head is BASE, then the branch (protection and tip) once. An open PR from BASE wins
+# outright; otherwise the newest closed one (by closed_at, merged or not) is BASE's own PR, and it
+# counts only when the branch is NOT protected and its tip is still that PR's head: a protected
+# base (develop) or one with commits since is live. Returns 0 and prints `base-merged:#M <target>`
+# or `base-closed:#M <target>` (target: that PR's own base branch, where its work went and where a
+# PR stacked on it should be retargeted), or `base-gone [<target>]` (the branch 404s; no target
+# when no PR is known); 1 when nothing is proven (an open PR, a protected or moved base, a branch
+# with no PR); 2 when a read failed or the branch answer is malformed.
+orch_stacked_base_problem() {
+  local repo=$1 base=$2 enc body pick sha br rc=0
+  enc=$(jq -rn --arg f "$base" '$f | @uri | gsub("%2F"; "/")')
+  body=$(orch_read_retry 3 gh api "repos/$repo/pulls?head=${repo%%/*}:$enc&state=all&per_page=20") || return 2
+  pick=$(jq -r 'if any(.[]; .state == "open") then "open"
+      else ([.[] | select(.state == "closed")] | sort_by(.closed_at) | last) as $c
+        | if $c == null then "none"
+          else "\(if $c.merged_at != null then "base-merged" else "base-closed" end):#\($c.number) \($c.head.sha) \($c.base.ref)" end
+      end' <<<"$body" 2>/dev/null) || return 2
+  [[ "$pick" != open ]] || return 1
+  br=$(orch_read_retry 3 gh api "repos/$repo/branches/$enc") || rc=$?
+  case "$rc" in
+    0) ;;
+    3) if [[ "$pick" == none ]]; then echo base-gone; else echo "base-gone ${pick##* }"; fi; return 0 ;;
+    *) return 2 ;;
+  esac
+  jq -e 'type == "object" and has("protected") and (.commit.sha | type == "string")' <<<"$br" >/dev/null 2>&1 || return 2
+  [[ "$pick" != none ]] || return 1
+  [[ "$(jq -r .protected <<<"$br")" != true ]] || return 1
+  sha=$(jq -r .commit.sha <<<"$br")
+  read -r kind psha target <<<"$pick"
+  [[ "$sha" == "$psha" ]] || return 1
+  echo "$kind $target"
+}
+
 # orch_hold_of OWNER/REPO PR: is PR in the merge loop's hold file? Read through hold.sh list, never
 # by parsing <state dir>/holds again. Prints `#N until:<event> since:<iso> <reason>` and returns 0
 # when held, 1 when not, 2 when hold.sh could not read the file. Every merge path asks this before

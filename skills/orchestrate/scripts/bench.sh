@@ -60,7 +60,7 @@ case "$*" in
   *"/issues/"*"/comments"*) echo '[]' ;;
   "pr view"*"--json headRefOid") n=${3}; jq --argjson n "$n" '.[] | select(.number == $n) | {headRefOid}' "$FX/prs.json" ;;
   "api repos/o/r/branches/"*) echo '{"protected":false}' ;;
-  *graphql*) jq -n --args '{data: {repository: (reduce $ARGS.positional[] as $n ({};
+  *graphql*) jq -n --args '{data: {repository: (reduce $ARGS.positional[] as $n ({defaultBranchRef: {name: "main"}};
       .["p" + $n] = {reviewThreads: {pageInfo: {hasNextPage: false}, nodes: []}}))}}' \
       $(printf '%s\n' "$*" | grep -oE ' p[0-9]+:' | tr -dc '0-9\n') ;;
   "pr list"*) if [ -f "$FX/rest" ]; then echo "HTTP 403: GitHub GraphQL is not available from Claude Code sessions; use the REST API" >&2; exit 1; fi
@@ -68,11 +68,11 @@ case "$*" in
   # The REST path (#109), from the same rows: list pages, then per PR mergeable, checks, status and threads.
   *"pulls?state=open"*) p=$(printf '%s\n' "$*" | sed -nE 's/.*[?&]page=([0-9]+).*/\1/p')
     jq --argjson p "$p" '.[(($p - 1) * 100):($p * 100)] | map({number, draft: false, user: {login: .author.login},
-      base: {ref: "main", repo: {full_name: "o/r"}}, head: {ref: "b", sha: .headRefOid, repo: {full_name: "o/r"}}, labels: []})' "$FX/prs.json" ;;
+      base: {ref: "main", repo: {full_name: "o/r", default_branch: "main"}}, head: {ref: "b", sha: .headRefOid, repo: {full_name: "o/r"}}, labels: []})' "$FX/prs.json" ;;
   *"/ccr/review_threads"*) echo '[]' ;;
   "api repos/o/r/pulls/"*) n=${2#repos/o/r/pulls/}
     jq --argjson n "$n" '.[] | select(.number == $n) | {number, draft: false, user: {login: .author.login}, mergeable: true,
-      base: {ref: "main", repo: {full_name: "o/r"}}, head: {ref: "b", sha: .headRefOid, repo: {full_name: "o/r"}}, labels: []}' "$FX/prs.json" ;;
+      base: {ref: "main", repo: {full_name: "o/r", default_branch: "main"}}, head: {ref: "b", sha: .headRefOid, repo: {full_name: "o/r"}}, labels: []}' "$FX/prs.json" ;;
   *"/check-runs"*) echo '{"total_count":1,"check_runs":[{"name":"build","status":"completed","conclusion":"success","started_at":"2026-09-27T01:00:00Z"}]}' ;;
   *"/status"*) echo '{"state":"pending","statuses":[]}' ;;
   "issue list"*) cat "$FX/issues.json" ;;
