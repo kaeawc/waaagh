@@ -36,10 +36,15 @@
 # can never be committed. Mixed rollout with a pre-#502 copy (directory lock
 # `<git dir>/approval-refresh.lock`): this one waits while that directory's holder is alive and
 # removes it once the holder is dead, but an older copy does not see the flock, so an older run
-# started while a new one holds it can overlap. Update every copy together. Then merge origin/<base> in (non-interactive; a conflict aborts the merge and
-# fails, leaving no half-merged tree); snapshot `git status --porcelain` outside the approvals paths;
-# run the approve command; snapshot again: anything else that changed fails (`worktree changed during
-# the run`) with no `next:` line; read its output.
+# started while a new one holds it can overlap. Update every copy together. Then merge origin/<base>
+# in (non-interactive; its tip is read once and that SHA merged, so a fetch meanwhile cannot change
+# what reset_to is; a conflict aborts the merge and fails, leaving no half-merged tree, unless a
+# local edit makes `merge --abort` refuse: then it fails saying the merge is still in progress and
+# what to do; a merge git refuses, e.g. over a staged edit, fails with nothing touched); snapshot
+# `git status --porcelain` outside the approvals paths; check the approvals paths are still as clean
+# as the dirty check saw them (else fail: another writer); run the approve command; snapshot again:
+# anything else that changed fails (`worktree changed during the run`) with no `next:` line; read
+# its output.
 # Approve command output: a JSON list of entries on stdout, e.g.
 #   [{"name": "login-screen", "status": "approved"}, {"name": "home", "status": "unchanged"}]
 # Every entry must be an object with a string `name` and a string `status`; anything else fails
@@ -54,12 +59,14 @@
 #   refreshed       an entry is not `unchanged`: the command rewrote approvals
 #   unchanged       nothing to commit but the base merge, or an empty list
 #   stale-removed   every entry is `unchanged` (a complete list): APPROVALS_FILE was removed
-#   failed          reason says why (exit 1); a failed merge is aborted, the tree is clean
+#   failed          reason says why (exit 1); a failed merge is aborted, the tree is clean, unless
+#                   the reason says `the merge is still in progress` (a local edit blocked the abort)
 #   dry-run         with --dry-run
 # It does not commit or push. After refreshed, stale-removed or a new base merge it prints the
 # commands for the orchestrator on a second line, `next: git -C <worktree> add -- <approvals paths> && ... push ...`
 # (never `add -A`; just `push` when only the base merge is to be pushed).
-# Exit: 0 refreshed | unchanged | stale-removed | dry-run | 1 failed | 2 usage
+# Exit: 0 refreshed | unchanged | stale-removed | dry-run | 1 failed | 2 usage | 129 HUP | 130 INT
+#       | 143 TERM (each after the rollback; no result line)
 # Env: ORCHESTRATE_SCRIPTS_DIR (tests stub wt-root.sh), ORCHESTRATE_GIT_DIR, WAAAGH_WORKTREE_HOME,
 # ORCHESTRATE_APPROVAL_REFRESH_WAIT (seconds to wait for the lock; default 0, refuse at once).
 set -euo pipefail
@@ -96,10 +103,12 @@ adir_conf=${adir_conf%/}
 truncated="" wt="" outf="" reset_to="" merge_sha="" succeeded=no rolled=no note="" afp="" afp_at=""
 paths=() lpaths=()
 # approvals_fp: what the approvals paths hold, as `git status` sees them, plus the content hash of
-# every changed regular file. Taken when only this run could have written them (just after the base
-# merge, again just after the approve command exits); a different value at rollback means another
-# writer changed them since. A write by someone else while the approve command runs cannot be told
-# apart from the command's own, and is restored as before.
+# every changed regular file. Taken when only this run could have written them: just before the dirty
+# check, which proves them clean (#491; never after the base merge, by when a lane may have written
+# them), and again just after the approve command exits. Checked again just before the command
+# starts; a different value at rollback means another writer changed them since. A write by someone
+# else while the approve command runs cannot be told apart from the command's own, and is restored
+# as before; so is one between rollback's compare and its checkout (models/approval-refresh-rollback).
 approvals_fp() {
   (exec 9>&-; cd "$wt" 2>/dev/null || exit 0
     git status --porcelain -uall -- "${lpaths[@]}" 2>&1
@@ -112,17 +121,23 @@ approvals_fp() {
 # rollback: a run that fails after the base merge takes its own work back, and nothing else. The
 # approvals paths are restored (their partial writes go), unless another writer changed them since
 # the run last wrote them (approvals_fp): then they are left as they are, the run's own writes there
-# included, and the failure line says so. HEAD goes back to the pre-merge commit only while it is
-# still exactly the run's own merge commit (or already the pre-merge commit): a commit made during
-# the run stays on the branch. Never `reset --hard`: edits another writer made outside the approvals
-# paths are kept (`reset --keep` refuses to overwrite them). TERM, INT and HUP are ignored from here
-# on (the run is ending anyway; the git commands below inherit that), so a signal cannot stop the
-# rollback partway. Sets $note for the failure line.
+# included, and the failure line says so. A conflicted base merge a signal left in progress is
+# aborted first (#491); when a local edit makes that abort refuse, the merge stays in progress and
+# the note says so (models/approval-refresh-rollback, _conflictstuck). HEAD goes back to the commit
+# the merge was made on (reset_to) only while it is still exactly the run's own merge commit (or
+# already that commit): a commit made during the run stays on the branch. Never `reset --hard`:
+# edits another writer made outside the approvals paths are kept (`reset --keep` refuses to
+# overwrite them). TERM, INT and HUP are ignored from here on
+# (the run is ending anyway; the git commands below inherit that), so a signal cannot stop the
+# rollback partway; the signal traps ignore them before they exit, so a second signal cannot end the
+# EXIT trap before it gets here (#491). Sets $note for the failure line.
 rollback() {
   [[ -n "$reset_to" && "$succeeded" != yes && "$rolled" != yes ]] || return 0
   trap '' TERM INT HUP
   rolled=yes
-  local cur pth ap="approvals paths restored"
+  local cur pth where stuck="" ap="approvals paths restored"
+  if wg rev-parse -q --verify MERGE_HEAD >/dev/null 2>&1; then wg merge --abort >/dev/null 2>&1 || true; fi
+  if wg rev-parse -q --verify MERGE_HEAD >/dev/null 2>&1; then stuck="; the merge of origin/$base is still in progress in $wt (merge --abort refused: a local edit blocks it) and every rerun fails until it is aborted: save the edits git -C $wt status lists, then git -C $wt merge --abort"; fi
   cur=$(exec 9>&-; git -C "$wt" rev-parse HEAD 2>/dev/null) || return 0
   if [[ -n "$afp_at" && "$(approvals_fp)" != "$afp" ]]; then
     ap="approvals paths not restored: they changed after $afp_at (another writer?), so the run's own writes there stay too"
@@ -136,7 +151,8 @@ rollback() {
     note=$ap
   elif [[ "$cur" == "$merge_sha" ]]; then
     if wg reset -q --keep "$reset_to" >/dev/null 2>&1; then
-      note="worktree restored to the PR head ${reset_to:0:9}; edits outside the approvals paths were left untouched"
+      where="the PR head ${reset_to:0:9}"; [[ "$reset_to" == "$before" ]] || where="${reset_to:0:9}, the commit the base merge was made on (a commit made since the PR head stays)"
+      note="worktree restored to $where; edits outside the approvals paths were left untouched"
       [[ "$ap" == "approvals paths restored" ]] || note+="; $ap"
     else
       note="could not move HEAD back (a local edit touches a file the base merge changed): the merge commit ${merge_sha:0:9} stays and every rerun fails until it is pushed (git -C $wt push origin HEAD:$head) or reset (git -C $wt reset --keep $reset_to, after stashing the local edits, not committing them: a commit made now would be reset away too); $ap"
@@ -144,13 +160,18 @@ rollback() {
   else
     note="HEAD moved during the run (${cur:0:9}): left alone, $ap"
   fi
+  note+=$stuck
 }
 cleanup() {
   [[ -z "$outf" ]] || rm -f "$outf" "$outf.err" 9>&-
   rollback
 }
 trap cleanup EXIT
-trap 'exit 143' TERM INT HUP
+# A signal ignores all three before it exits: a second one cannot end the EXIT trap, and the rollback
+# in it, partway (#491). 128 + the signal's number.
+trap 'trap "" TERM INT HUP; exit 143' TERM
+trap 'trap "" TERM INT HUP; exit 130' INT
+trap 'trap "" TERM INT HUP; exit 129' HUP
 fail() { rollback; echo "failed${truncated:+ $truncated} #$pr: $1${note:+ [$note]}"; exit 1; }
 [[ -n "$cmd" ]] || fail "no approve command: pass --cmd or set APPROVE_CMD in $conf"
 for pth in "$approvals" "$adir_conf"; do
@@ -277,11 +298,15 @@ if [[ "$dry" == yes ]]; then
   exit 0
 fi
 
+[[ -z "$approvals" ]] || { paths+=("$approvals"); lpaths+=(":(literal)$approvals"); }
+[[ -z "$adir_conf" ]] || { paths+=("$adir_conf"); lpaths+=(":(literal)$adir_conf"); }
 orch_git_net -C "$repo_dir" fetch -q origin "$head" "$base" 2>/dev/null || fail "git fetch origin $head $base failed"
 tip=$(git -C "$repo_dir" rev-parse "origin/$head")
 [[ "$tip" == "$psha" ]] || fail "origin/$head is ${tip:0:9}, not the PR head ${psha:0:9}: the PR moved, rerun"
 if [[ -n "$wt" ]]; then
   take_lock
+  # approvals_fp of the approvals paths before the dirty check proves them clean (see rollback).
+  afp=$(approvals_fp)
   dirty=$(exec 9>&-; git -C "$wt" status --porcelain)
   if [[ -n "$dirty" ]]; then
     fail "worktree $wt has uncommitted changes: $(exec 9>&-; head -n 5 <<<"$dirty" | sed 's/^ *//' | paste -sd';' - | cut -c1-200)"
@@ -301,20 +326,33 @@ else
   mkdir -p "${wt%/*}"
   out=$(git -C "$repo_dir" worktree add "$wt" -B "$head" "$psha" 2>&1) || fail "git worktree add: ${out:0:200}"
   take_lock
+  afp=$(approvals_fp)   # a new worktree: clean
 fi
+afp_at="the dirty check"
 
-[[ -z "$approvals" ]] || { paths+=("$approvals"); lpaths+=(":(literal)$approvals"); }
-[[ -z "$adir_conf" ]] || { paths+=("$adir_conf"); lpaths+=(":(literal)$adir_conf"); }
 before=$(exec 9>&-; git -C "$wt" rev-parse HEAD)
 reset_to=$before
-if ! out=$(exec 9>&-; git -C "$wt" merge --no-edit "origin/$base" 2>&1); then
-  wg merge --abort >/dev/null 2>&1 || wg reset --merge >/dev/null 2>&1 || true
-  fail "merge of origin/$base conflicts (merge aborted, tree clean): $(exec 9>&-; head -n 1 <<<"$out" | cut -c1-160)"
+# The base tip, read once: the SHA merged and the one reset_to is judged by. origin/<base> is a ref
+# every worktree shares and another script may fetch at any moment (#491).
+base_tip=$(exec 9>&-; git -C "$wt" rev-parse --verify "origin/$base^{commit}") || fail "cannot read origin/$base"
+if ! out=$(exec 9>&-; git -C "$wt" merge --no-edit -m "Merge remote-tracking branch 'origin/$base' into $head" "$base_tip" 2>&1); then
+  # Only a merge that stopped on a conflict (MERGE_HEAD) is aborted. One git refused changed nothing,
+  # and `reset --merge` there would throw away a lane's staged edit (#491).
+  line=$(exec 9>&-; head -n 1 <<<"$out" | cut -c1-160)
+  wg rev-parse -q --verify MERGE_HEAD >/dev/null 2>&1 || fail "merge of origin/$base refused, nothing changed: $line"
+  aerr=$(exec 9>&-; git -C "$wt" merge --abort 2>&1) || fail "merge of origin/$base conflicts ($line) and merge --abort refused ($(exec 9>&-; head -n 1 <<<"$aerr" | cut -c1-120))"
+  fail "merge of origin/$base conflicts (merge aborted, tree clean): $line"
 fi
 merge_sha=$(exec 9>&-; git -C "$wt" rev-parse HEAD)
-merged=no; [[ "$merge_sha" == "$before" ]] || merged=yes
-# What the approvals paths hold now, while only this run has touched the worktree (see rollback).
-afp=$(approvals_fp) afp_at="the base merge"
+# reset_to, where a rollback moves HEAD back to: the commit the merge was made on, the merge commit's
+# first parent, so a lane commit made after `before` stays (#491); `before` after a fast-forward
+# (HEAD is the base tip); the commit itself when the merge made none (already up to date), and when a
+# lane commit landed between the merge and merge_sha's read (no second parent: merged=no, nothing is
+# reset away; models/README.md, not modelled).
+second=$(exec 9>&-; git -C "$wt" rev-parse -q --verify "$merge_sha^2" || true)
+if [[ "$merge_sha" != "$before" && "$second" == "$base_tip" ]]; then reset_to=$(exec 9>&-; git -C "$wt" rev-parse "$merge_sha^1"); fi
+if [[ "$second" != "$base_tip" && "$merge_sha" != "$base_tip" ]]; then reset_to=$merge_sha; fi
+merged=no; [[ "$merge_sha" == "$reset_to" ]] || merged=yes
 
 # APPROVALS_DIR must be a real directory strictly inside the worktree.
 if [[ -n "$adir_conf" ]]; then
@@ -327,6 +365,9 @@ fi
 # Everything but the approvals paths must come out of the run as it went in.
 spec=(-- .); for pth in "${paths[@]}"; do spec+=(":(exclude,literal)$pth"); done
 snap_before=$(exec 9>&-; git -C "$wt" status --porcelain "${spec[@]}")
+# The approvals paths must still be as the dirty check saw them: the approve command would write over
+# another writer's edit there, and the rollback could not tell it from the command's own (#491).
+[[ "$(approvals_fp)" == "$afp" ]] || fail "the approvals paths changed after the dirty check, before the approve command ran (another writer?)"
 outf=$(exec 9>&-; mktemp "${TMPDIR:-/tmp}/approval-refresh.XXXXXX")
 # The approve command (often long-lived) and anything it leaves running never get the lock's fd.
 afp_at=""   # while the command runs, its writes and another writer's look the same

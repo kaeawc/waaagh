@@ -395,3 +395,103 @@ and a fresh at-less lock is judged busy. Every configuration takes under 2 s wit
 | `MergeSensitiveLock_noflock.cfg` | evidence: the at rule of #525 without the flock, a dead run's expired lock | NoLiveBreak violated, 15 states: two waiters both judge it expired; the second removes the first's new lock |
 | `MergeSensitiveLock_reclaim.cfg` | reachability: is a dead run's lock ever broken, and then merged over? | NoReclaim violated (as expected), 12 states |
 | `MergeSensitiveLock_busynoat.cfg` | reachability: is a fresh at-less lock ever judged busy? | NoBusyOnNoAt violated (as expected), 7 states |
+
+## approval-refresh-rollback
+
+`ApprovalRollback.tla` (#491): one run of `skills/orchestrate/scripts/approval-refresh.sh` in a
+PR's worktree with #474's `approvals_fp` and #491's fixes, from its dirty check to the end of its
+failure rollback, or to the `next:` line's `git add -- <approvals paths>` and
+`git commit -- <approvals paths>` on success, with a lane writing to the same worktree at any
+moment (the lock of `approval-refresh-lock/` keeps out a second run, not a lane). Paths: A (the
+approvals paths as one), M (a path the base merge changes), O (a path it does not). Each has a
+content in the index, the worktree and each commit's tree; commits are a log with an author (pr,
+run, lane). One step per git command of the script: the dirty check (with `approvals_fp` of the
+clean A read just before it), the merge (refused with nothing changed when the index or M is
+dirty; or a conflict; or the run's merge commit, whose first parent becomes `reset_to`),
+`merge --abort` only when MERGE_HEAD is there, the snapshots, the recheck of `approvals_fp` before
+the approve command, the approve command (writes A or not; exits non-zero with `RunFail`), its
+`approvals_fp` read, and the rollback's `merge --abort` (MERGE_HEAD there), `rev-parse`,
+`approvals_fp` compare, `checkout HEAD -- A` with `clean`, and `reset --keep` (refused when a path
+the two trees differ on has a local change; else it also unstages every other staged path). A
+TERM, INT or HUP between two commands goes to the EXIT trap; its trap ignores all three before
+it exits, so every later one is ignored. The lane edits, stages (`LaneStage`) and commits
+(`git commit -a`, `LaneCommits`); it touches A only in the windows `ApprWindow` names: `pre`
+(dirty check to the recheck), `cmd` (to the approve command's exit: the documented gap, a write
+there looks like the approve command's) and `post`; with `LaneInRb = FALSE` it is quiet during
+the rollback's own five steps. `Fp = FALSE` (before #474: no `approvals_fp`, no recheck, A always
+restored) and `NextAddAll` are design variants kept as evidence. The git semantics were checked
+against git by hand (#491; git 2.54 for the refused merge and the fast-forward). Not modelled:
+untracked files beyond `clean`, the JSON list (a later check fails or not), stale-removed's `rm`
+(a write of A like the command's), SIGKILL, an exit by `set -e`, the fetch and fast-forward of a
+reused worktree, a base merge that fast-forwards or is already up to date (the script then resets
+to the pre-merge HEAD, or not at all: a fast-forward's first parent is a base commit, so
+`merge_sha^1` alone would be wrong there), the reads after the merge (the model's merge sets
+`merge_sha` and `reset_to` in one step: a lane commit between the merge and
+`merge_sha=$(git rev-parse HEAD)` makes `merge_sha` the lane's commit, which has no second parent,
+so `reset_to` is that commit and `merged=no`: safe, nothing is reset away, but the run's merge
+commit under it is neither reset nor offered for a push; the base tip is read once, before the
+merge, and that SHA is merged, so a fetch moving `origin/<base>` meanwhile changes nothing), and a
+conflicted merge with paths it merged cleanly (a conflict changes only M; a lane's staged O stands
+for a cleanly merged path, which the merge itself stages). The approve command's own write of A
+over a lane's is not counted. Invariants: NoForeignDiscard (no step of the run changes a lane's content in index or
+worktree; unstaging counts), NoForeignLoss (the weaker: a lane's content is never gone from index,
+worktree and HEAD's history), NoHeadPastForeign (HEAD never moves so that a lane commit leaves its
+history), OnlyApprovalsStaged (the run's commits change only A; its merge only M),
+RollbackCompletes (a failed run with a merge commit finishes its rollback), NoStuckMerge (no run
+ends mid-merge; it holds only while no lane edit blocks `merge --abort`, see the residuals and
+`_conflictstuck`). Run with `models/mkdir-lock/check.sh models/approval-refresh-rollback/<config>`;
+every configuration takes about a second with one worker.
+
+The fixes of #491, each from a counterexample in the script as of #474:
+
+- a signal trap ignores TERM, INT and HUP before its `exit` (`trap 'trap "" TERM INT HUP; exit 143'
+  TERM`, 130 for INT, 129 for HUP): before, a second signal in the EXIT trap, before rollback's
+  `trap ''`, ended the trap and kept the merge commit (`_signal2`: RollbackCompletes, 6 states);
+- `merge --abort` only when MERGE_HEAD is there, with no `reset --merge` fallback: before, a merge
+  git refused over a lane's staged edit (no MERGE_HEAD) fell back to `reset --merge`, which dropped
+  the edit (`_stagedmerge`: NoForeignLoss, 7 states);
+- the rollback first runs `merge --abort` when MERGE_HEAD is there: before, a signal between a
+  conflicted merge and its abort left the merge in progress (`_signalmerge`: NoStuckMerge, 10 states);
+- `approvals_fp` is read just before the dirty check (A clean), not again after the merge, and
+  rechecked before the approve command starts; every rollback but one during the command compares
+  it: before, a lane's edit of A between the merge and the first `approvals_fp` was taken for the
+  run's and restored away, and a failed merge restored A with no compare (`_pre`: NoForeignDiscard,
+  13 states);
+- `reset_to` becomes the merge commit's first parent (`before` after a fast-forward, the commit
+  itself when already up to date): before, a lane commit between `before=$(git rev-parse HEAD)` and
+  the merge was reset away (`_headrace`: NoHeadPastForeign, 15 states).
+
+Documented residuals (git has no compare-and-swap for these; a lane writing into the worktree of a
+running refresh is outside the one-writer rule anyway): a lane's edit of a conflicted path before
+`merge --abort` is reset with it (`_conflictedit`); a lane's edit of A between rollback's
+`approvals_fp` compare and its `checkout` is restored away (`_rbrace`); a lane commit between
+rollback's `rev-parse HEAD` and its `reset --keep` is reset away (`_rbcommit`); during a
+conflicted merge, a lane's edit of a path the merge staged (in git, any path it merged cleanly, not
+only a conflicted one) makes `merge --abort` refuse (`Entry '<path>' not uptodate`), the rollback's
+abort too, and the run ends with the merge in progress and says so (`_conflictstuck`:
+NoStuckMerge; every rerun then fails the dirty check until the owner saves the edit and runs
+`merge --abort`); during a conflicted merge, a lane's staged edit of a path the merge did not touch
+is reset by `merge --abort` in index and worktree (`_conflictstage`: NoForeignLoss); and, as before,
+a write of A while the approve command runs is taken for the command's.
+
+| Configuration | Question | Result |
+|---|---|---|
+| `ApprovalRollback.cfg` | a lane edits M and O at any moment (unstaged), the command or a later check fails, one signal anywhere | passes every invariant (1,648 distinct states) |
+| `ApprovalRollback_conflict.cfg` | the base merge may conflict and is aborted, a lane edits O (unstaged) | passes (168 distinct states) |
+| `ApprovalRollback_post.cfg` | #474: a lane edits A after the approve command exits, quiet during the rollback's own steps | passes (172 distinct states): `approvals_fp` differs and A is kept |
+| `ApprovalRollback_pre.cfg` | #491: a lane edits A after the dirty check, before the approve command | passes (42 distinct states): the recheck fails the run and the rollback keeps A |
+| `ApprovalRollback_stagedmerge.cfg` | #491: a lane stages an edit of O before the merge, which git refuses | passes NoForeignLoss (178 distinct states): no `merge --abort` without MERGE_HEAD, no `reset --merge` |
+| `ApprovalRollback_headrace.cfg` | #491: a lane commits between `before` and the merge, quiet during the rollback | passes NoHeadPastForeign (167 distinct states): `reset --keep` goes to the merge's first parent |
+| `ApprovalRollback_signal2.cfg` | #491: two signals, no lane | passes RollbackCompletes (112 distinct states) |
+| `ApprovalRollback_signalmerge.cfg` | #491: a signal after a conflicted merge, no lane | passes NoStuckMerge (82 distinct states): the rollback aborts the merge |
+| `ApprovalRollback_old.cfg` | evidence: `_post` before #474 (`Fp = FALSE`, A always restored) | NoForeignDiscard violated, 14 states |
+| `ApprovalRollback_addall.cfg` | evidence: `next:` as `git add -A && git commit` | OnlyApprovalsStaged violated, 13 states: the run's commit takes the lane's O |
+| `ApprovalRollback_conflictedit.cfg` | documented residual: a lane edits M, conflicted, before `merge --abort` | NoForeignDiscard violated, 6 states |
+| `ApprovalRollback_conflictstuck.cfg` | documented residual: `_conflict` with `LaneStage`; the lane stages O during the conflict and edits it again | NoStuckMerge violated, 14 states: both `merge --abort`s refuse, the run ends mid-merge |
+| `ApprovalRollback_conflictstage.cfg` | documented residual: `_conflict` with `LaneStage`; the lane stages an edit of O during the conflict | NoForeignLoss violated, 7 states: `merge --abort` resets it |
+| `ApprovalRollback_rbrace.cfg` | documented residual: `_post` with the lane also acting in the rollback; it edits A between the compare and the `checkout` | NoForeignDiscard violated, 14 states |
+| `ApprovalRollback_rbcommit.cfg` | documented residual: `_headrace` with the lane also acting in the rollback; it commits between `rev-parse HEAD` and `reset --keep` | NoHeadPastForeign violated, 16 states |
+| `ApprovalRollback_rolledback.cfg` | reachability: a failed run's `reset --keep` moves HEAD back | NeverRolledBack violated (as expected), 11 states |
+| `ApprovalRollback_refused.cfg` | reachability: `reset --keep` refuses | NeverRefused violated (as expected), 12 states |
+| `ApprovalRollback_committed.cfg` | reachability: success, and `next:` commits A | NeverCommitted violated (as expected), 12 states |
+| `ApprovalRollback_kept.cfg` | reachability: `approvals_fp` sees another writer and A is kept | NeverKept violated (as expected), 13 states |
