@@ -295,3 +295,34 @@ let_through() { touch "$T/$1/lockmv.go" "$T/$1/lockbreak.go"; }
     rm -rf "$ORCHESTRATE_SLOT_DIR/gate"
   done
 }
+
+@test "a pool lock with a non-numeric pid is busy while fresh and broken once a minute old (#524)" {
+  source "$SCRIPTS/_slots.sh"
+  mkdir -p "$ORCHESTRATE_SLOT_DIR/gate/.lock"
+  echo garbage >"$ORCHESTRATE_SLOT_DIR/gate/.lock/pid"
+  run slot_try gate 1 "$$" unit
+  [ "$status" -eq 1 ]
+  [ "$(cat "$ORCHESTRATE_SLOT_DIR/gate/.lock/pid")" = garbage ]
+  touch -t "$(date -d '-1 hour' +%Y%m%d%H%M 2>/dev/null || date -v-1H +%Y%m%d%H%M)" "$ORCHESTRATE_SLOT_DIR/gate/.lock"
+  run slot_try gate 1 "$$" unit
+  [ "$status" -eq 0 ]
+  [ "$output" = "$ORCHESTRATE_SLOT_DIR/gate/slot-1" ]
+  [ ! -e "$ORCHESTRATE_SLOT_DIR/gate/.lock" ]
+}
+
+@test "slot_lock that cannot write its owner removes the half-made lock and fails (#524)" {
+  mkdir -p "$ORCHESTRATE_SLOT_DIR/gate"
+  run bash -c 'source "$1/_slots.sh"; printf() { return 1; }; slot_lock "$2"' _ "$SCRIPTS" "$ORCHESTRATE_SLOT_DIR/gate"
+  [ "$status" -eq 1 ]
+  [ ! -e "$ORCHESTRATE_SLOT_DIR/gate/.lock" ]
+}
+
+@test "slot_unlock leaves a pool lock another process holds (#524)" {
+  source "$SCRIPTS/_slots.sh"
+  mkdir -p "$ORCHESTRATE_SLOT_DIR/gate/.lock"
+  echo 999999 >"$ORCHESTRATE_SLOT_DIR/gate/.lock/pid"
+  run bash -c 'source "$1/_slots.sh"; slot_me=$$ slot_mystart=x; exec 8>>"$2/.lock.flock"; slot_unlock "$2"' \
+    _ "$SCRIPTS" "$ORCHESTRATE_SLOT_DIR/gate"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$ORCHESTRATE_SLOT_DIR/gate/.lock/pid")" = 999999 ]
+}

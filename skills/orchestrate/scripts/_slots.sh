@@ -51,7 +51,7 @@ slot_flock_try() { perl -MFcntl=:flock -e 'open(my $f, ">&=", 8) or exit 2; floc
 # slot_lock_busy LOCKDIR (with the flock held): 0 while the lock is a live holder's, or young and
 # not provably dead; 1 when it is gone or was just removed, so the caller runs mkdir again.
 slot_lock_busy() {
-  local lock=$1 p s now
+  local lock=$1 p s p2 s2 now
   [[ -d "$lock" ]] || return 1
   p=$(sed -n 1p "$lock/pid" 2>/dev/null || true) s=$(sed -n 1p "$lock/start" 2>/dev/null || true)
   if [[ "$p" =~ ^[0-9]+$ ]] && kill -0 "$p" 2>/dev/null; then
@@ -65,8 +65,8 @@ slot_lock_busy() {
     [[ -n "$(find "$lock" -maxdepth 0 -mmin +1 2>/dev/null)" ]] || return 0
   fi
   # Remove it only while it is still the lock judged.
-  [[ "$(sed -n 1p "$lock/pid" 2>/dev/null || true)" == "$p" &&
-    "$(sed -n 1p "$lock/start" 2>/dev/null || true)" == "$s" ]] || return 0
+  p2=$(sed -n 1p "$lock/pid" 2>/dev/null || true) s2=$(sed -n 1p "$lock/start" 2>/dev/null || true)
+  [[ "$p2" == "$p" && "$s2" == "$s" ]] || return 0
   slot_pause lockbreak
   rm -f "$lock/pid" "$lock/start"
   rmdir "$lock" 2>/dev/null || return 0 # something else in it: leave it, and wait
@@ -106,8 +106,9 @@ slot_lock() {
 # slot_unlock POOLDIR: drop the lock directory while it is still this process's, then the flock.
 slot_unlock() {
   local lock="$1/.lock"
-  if [[ -n "${slot_me:-}" && "$(sed -n 1p "$lock/pid" 2>/dev/null || true)" == "$slot_me" &&
-    "$(sed -n 1p "$lock/start" 2>/dev/null || true)" == "${slot_mystart:-}" ]]; then
+  local p s
+  p=$(sed -n 1p "$lock/pid" 2>/dev/null || true) s=$(sed -n 1p "$lock/start" 2>/dev/null || true)
+  if [[ -n "${slot_me:-}" && "$p" == "$slot_me" && "$s" == "${slot_mystart:-}" ]]; then
     rm -f "$lock/pid" "$lock/start"
     rmdir "$lock" 2>/dev/null || true
   fi
