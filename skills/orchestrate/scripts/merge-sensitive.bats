@@ -199,6 +199,17 @@ DUPCHECK='! sed -n "s/ =.*//p" libs.toml | sort | uniq -d | grep .'
   [ ! -d "$d" ]
 }
 
+@test "pr-merge: a live lock whose time cannot be formatted is still busy, never broken (#525)" {
+  export ORCHESTRATE_MERGE_SENSITIVE="src/"
+  d="$STATE/locks/sensitive-$(printf '%s' 'src/' | cksum | cut -d' ' -f1)"
+  mkdir -p "$d"; echo 7 >"$d/pr"; echo 99999999999999999 >"$d/at"
+  run merge
+  [ "$status" -eq 12 ]
+  [ "$output" = "busy: PR 7 is merging over merge-sensitive path src/ (lock since epoch 99999999999999999); try again after it" ]
+  run ! grep -q "pr merge" "$FX/calls"
+  [ "$(cat "$d/pr")" = 7 ]
+}
+
 @test "pr-merge: an expired lock is judged only under the guard; a run that cannot take it is busy (#525)" {
   export ORCHESTRATE_MERGE_SENSITIVE="src/" ORCHESTRATE_SENSITIVE_LOCK_WAIT=1
   d="$STATE/locks/sensitive-$(printf '%s' 'src/' | cksum | cut -d' ' -f1)"
@@ -212,6 +223,7 @@ DUPCHECK='! sed -n "s/ =.*//p" libs.toml | sort | uniq -d | grep .'
   kill "$holder" 2>/dev/null || true; wait "$holder" 2>/dev/null || true
   [ "$status" -eq 12 ]
   [[ "$output" == "busy: another run is taking or releasing a merge-sensitive lock"* ]]
+  [[ "$output" != *"left to expire"* ]] # it took no lock: no second wait, no release warning
   run ! grep -q "pr merge" "$FX/calls"
   [ "$(cat "$d/pr")" = 7 ]
   # The guard free again (its holder gone): the dead run's expired lock is reclaimed.

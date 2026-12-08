@@ -459,6 +459,7 @@ if [[ -n "$spats" ]]; then
   if ! sens_guard; then
     log "busy: could not take $sflock"
     echo "busy: another run is taking or releasing a merge-sensitive lock ($sflock); try again"
+    trap - EXIT # this run took no lock yet: nothing to release, and no second wait for the flock
     exit 12
   fi
   si=0
@@ -472,7 +473,8 @@ if [[ -n "$spats" ]]; then
       { IFS= read -r at <"$d/at"; } 2>/dev/null || true
       if [[ "$owner" != "$pr" ]]; then
         if [[ "$at" =~ ^[0-9]+$ ]]; then
-          ((snow - at < ttl)) && since="since $(exec 7>&-; orch_iso "$at")" || since=""
+          # Busy or not by the numbers alone, never by whether the time could be formatted.
+          if ((snow - at < ttl)); then since="since $(exec 7>&-; orch_iso "$at" 2>/dev/null || echo "epoch $at")"; else since=""; fi
         else
           # No at: busy until the dir itself is TTL old (its mtime, on the real clock).
           age=$(exec 7>&-; perl -e 'my @s = stat shift or exit 1; print time - $s[9]' "$d" 2>/dev/null) || age=""
