@@ -153,8 +153,7 @@ case " $* " in *" fetch "*) echo "S" >>"$BATS_TEST_TMPDIR/seq"; sleep 0.2; echo 
 exec "$REAL_GIT" "$@"
 SH
   chmod +x "$BATS_TEST_TMPDIR/gbin/git"
-  # A short fetch timeout: orch_timeout's watchdog sleep outlives the script and holds bats' output
-  # open until it ends, so the default 60 s would be most of this test's time.
+  # A short fetch timeout, kept from before #476, when the watchdog sleep outlived the script.
   export REAL_GIT=$(command -v git) PATH="$BATS_TEST_TMPDIR/gbin:$PATH" ORCHESTRATE_FETCH_TIMEOUT=10
   for round in $(seq 20); do
     : >"$BATS_TEST_TMPDIR/seq"
