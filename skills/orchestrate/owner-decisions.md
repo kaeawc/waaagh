@@ -68,6 +68,29 @@ condition, and the issue stays open.
 - [ ] #N question — option / option — recommend: X — what it blocks
 ```
 
+## Scope change
+
+An owner who narrows or redirects the campaign mid-run ("only implement and land issues; no
+verification, smoke or parity runs") changes three places, and a miss in any one keeps the old work
+running for ticks. Record it as a scope decision:
+
+```bash
+"$SCRIPTS/decision.sh" record --kind scope --issue N --text "<the new scope>"
+```
+
+It records as above, then prints the checklist and lists the installed loops (`loops.sh status`):
+
+- **prompts**: every recurring prompt, the loops installed with `loops.sh` and the scheduled ticks.
+- **hooks**: post-merge hooks, updated or replaced (a rebuild and relaunch becomes a
+  fast-forward-only sync of the main checkout).
+- **memory**: campaign state and memory.
+
+Acknowledge each as it is done, `decision.sh ack --id N --item prompts|hooks|memory [--note T]`, or
+with `--unchanged` after checking that nothing needed changing. `decision.sh apply --id N` marks the
+decision applied and refuses (exit 6, naming the unacknowledged items) until all three are
+acknowledged. `decision.sh status` prints which items changed; the next tick report says so
+(`reporting.md`). The id is the issue number; other decisions are unaffected.
+
 ## Stated defaults, not blocking questions
 
 A blocking question (`AskUserQuestion`, or any ask that holds the turn open) stops everything the
