@@ -352,7 +352,29 @@ orch_gh_refused() {
   return 0
 }
 
-orch_default_branch() { gh api "repos/$1" | jq -r .default_branch; }
+# orch_default_branch OWNER/REPO -> the repository's default branch. The `gh api repos/...` answer is
+# cached in <state dir>/<owner>__<repo>/.default-branch (one line: written-at epoch, host, branch) and
+# reused for ORCHESTRATE_DEFAULT_BRANCH_TTL seconds (default 3600; 0 or non-numeric = always ask)
+# while the host (GH_HOST, default github.com) matches. The state dir is only read, never created,
+# for a hit; an empty or null answer is never cached; a failed write is not an error (#518).
+orch_default_branch() {
+  local root host="${GH_HOST:-github.com}" ttl="${ORCHESTRATE_DEFAULT_BRANCH_TTL:-3600}" now t h b branch
+  orch_state_root_into root
+  local dir="$root/${1//\//__}"
+  local cache="$dir/.default-branch"
+  orch_now_into now
+  if [[ "$ttl" =~ ^[0-9]+$ ]] && ((ttl > 0)) && read -r t h b 2>/dev/null <"$cache" &&
+    [[ "$t" =~ ^[0-9]+$ && "$h" == "$host" && -n "$b" && "$b" != null ]] && ((now - t < ttl)); then
+    echo "$b"
+    return
+  fi
+  branch=$(gh api "repos/$1" | jq -r .default_branch) || return
+  if [[ "$ttl" =~ ^[0-9]+$ && "$ttl" != 0 && -n "$branch" && "$branch" != null ]] &&
+    mkdir -p "$dir" 2>/dev/null && printf '%s %s %s\n' "$now" "$host" "$branch" >"$cache.tmp.$$" 2>/dev/null; then
+    mv "$cache.tmp.$$" "$cache" 2>/dev/null || rm -f "$cache.tmp.$$"
+  fi
+  echo "$branch"
+}
 
 # orch_stacked_base_problem OWNER/REPO BASE: is BASE, the base of a PR stacked on another branch,
 # already finished (#410)? Whatever merges into it then never reaches the default branch. Reads the

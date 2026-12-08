@@ -143,6 +143,7 @@ marketplaces do not auto-update by default; turn it on under `/plugin` → Marke
 | Admin merges outside the fast path | refused | `ORCHESTRATE_ADMIN_MERGE=1` |
 | Pause labels | `orchestrate-pause`, `fleet-pause` | `ORCHESTRATE_PAUSE_LABELS` |
 | PR author | the authenticated `gh` user, cached an hour per host in `~/.claude/orchestrate/.author` | `ORCHESTRATE_AUTHOR`, `--author`, `ORCHESTRATE_AUTHOR_TTL` (seconds, 0 = no cache) |
+| Default branch | `gh api repos/OWNER/REPO`, cached an hour per host and repo in `<state dir>/<owner>__<repo>/.default-branch` | `ORCHESTRATE_DEFAULT_BRANCH_TTL` (seconds, 0 = no cache) |
 | State directory | `~/.claude/orchestrate/<owner>__<repo>/` | `ORCHESTRATE_STATE_DIR` |
 | Implementation lane model | Sonnet for routine, fully specified work; Opus for judgment work | tell the skill |
 
