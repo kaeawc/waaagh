@@ -650,3 +650,169 @@ EOF
   [ "$status" -eq 1 ]
   [[ "${lines[0]}" == *"has uncommitted changes: M a.txt;?? new.txt"* ]]
 }
+
+# #491, models/approval-refresh-rollback: a lane acting in the worktree between the run's git commands.
+# These arm git_hook before the run, so it fires at the first matching git call of the script.
+
+@test "a merge git refuses over a lane's staged edit changes nothing: the staged edit stays (#491)" {
+  # The lane stages an edit just before the base merge: git refuses it, with no MERGE_HEAD.
+  : >"$T/armed"
+  git_hook "*' merge --no-edit '*" "echo LANE-WORK >>'$WT/a.txt'; git -C '$WT' add a.txt"
+  ar --cmd 'exit 3'
+  [ -e "$T/fired" ]
+  [ "$status" -eq 1 ]
+  [[ "${lines[0]}" == "failed #7: merge of origin/main refused, nothing changed: "* ]]
+  [ "$(git -C "$WT" diff --cached --name-only)" = "a.txt" ]
+  grep -q LANE-WORK "$WT/a.txt"
+  [ "$(git -C "$WT" rev-parse HEAD)" = "$(cat "$T/sha")" ]
+}
+
+@test "an approvals edit another writer makes before the approve command starts is kept (#491)" {
+  # The edit lands after the dirty check, at the base merge; the command (which writes nothing) never runs.
+  : >"$T/armed"
+  git_hook "*' merge --no-edit '*" "echo OTHER-WRITER >>'$WT/approvals/list.json'"
+  ar --cmd "touch '$T/ran'; exit 3"
+  [ -e "$T/fired" ]
+  [ "$status" -eq 1 ]
+  [[ "${lines[0]}" == "failed #7: the approvals paths changed after the dirty check, before the approve command ran"* ]]
+  [[ "${lines[0]}" == *"approvals paths not restored: they changed after the dirty check"* ]]
+  [ ! -e "$T/ran" ]
+  grep -q OTHER-WRITER "$WT/approvals/list.json"
+  [ "$(git -C "$WT" rev-parse HEAD)" = "$(cat "$T/sha")" ]
+}
+
+@test "an approvals edit another writer makes before a conflicting merge is kept (#491)" {
+  git -C "$T/clone" checkout -q feat
+  printf 'feat side\n' >"$T/clone/b.txt"
+  git -C "$T/clone" add b.txt; git -C "$T/clone" commit -q -m "feat b"
+  git -C "$T/clone" push -q origin feat
+  git -C "$T/clone" checkout -q main
+  git -C "$T/clone" rev-parse feat >"$T/sha"
+  : >"$T/armed"
+  git_hook "*' merge --no-edit '*" "echo OTHER-WRITER >>'$WT/approvals/list.json'"
+  ar --cmd 'exit 3'
+  [ "$status" -eq 1 ]
+  [[ "${lines[0]}" == "failed #7: merge of origin/main conflicts (merge aborted, tree clean)"*"approvals paths not restored"* ]]
+  grep -q OTHER-WRITER "$WT/approvals/list.json"
+  run git -C "$WT" rev-parse -q --verify MERGE_HEAD
+  [ "$status" -ne 0 ]
+}
+
+@test "a lane commit made just before the base merge stays after a failure (#491)" {
+  : >"$T/armed"
+  git_hook "*' merge --no-edit '*" "echo LANE-WORK >>'$WT/a.txt'; git -C '$WT' commit -qam 'lane commit'"
+  ar --cmd 'exit 3'
+  [ -e "$T/fired" ]
+  [ "$status" -eq 1 ]
+  lane=$(git -C "$WT" rev-parse HEAD)
+  [[ "${lines[0]}" == *"[worktree restored to ${lane:0:9}, the commit the base merge was made on"* ]]
+  [ "$(git -C "$WT" log -1 --format=%s)" = "lane commit" ]
+  [ "$(git -C "$WT" rev-parse HEAD^)" = "$(cat "$T/sha")" ]
+  grep -q LANE-WORK "$WT/a.txt"
+  [ -z "$(git -C "$WT" status --porcelain)" ]
+}
+
+@test "a fast-forward base merge is rolled back to the PR head, not to the base's parent commit (#491)" {
+  # The PR head is the base's first commit, two behind origin/main: the merge fast-forwards.
+  printf 'three\n' >"$T/clone/c.txt"
+  git -C "$T/clone" add c.txt; git -C "$T/clone" commit -q -m "base moves again"
+  git -C "$T/clone" push -q origin main
+  git -C "$T/clone" push -q -f origin main~2:refs/heads/feat
+  git -C "$T/clone" branch -q -D feat
+  git -C "$T/clone" rev-parse main~2 >"$T/sha"
+  ar --cmd 'exit 3'
+  [ "$status" -eq 1 ]
+  [[ "${lines[0]}" == *"[worktree restored to the PR head $(cut -c1-9 "$T/sha");"* ]]
+  [ "$(git -C "$WT" rev-parse HEAD)" = "$(cat "$T/sha")" ]
+}
+
+@test "a signal between a conflicted base merge and its abort: the rollback aborts it (#491)" {
+  git -C "$T/clone" checkout -q feat
+  printf 'feat side\n' >"$T/clone/b.txt"
+  git -C "$T/clone" add b.txt; git -C "$T/clone" commit -q -m "feat b"
+  git -C "$T/clone" push -q origin feat
+  git -C "$T/clone" checkout -q main
+  git -C "$T/clone" rev-parse feat >"$T/sha"
+  : >"$T/armed"
+  git_hook "*'rev-parse -q --verify MERGE_HEAD'" 'kill -TERM $PPID'
+  ar --cmd true
+  [ -e "$T/fired" ]
+  [ "$status" -eq 143 ]
+  run git -C "$WT" rev-parse -q --verify MERGE_HEAD
+  [ "$status" -ne 0 ]
+  [ -z "$(git -C "$WT" status --porcelain)" ]
+  [ "$(git -C "$WT" rev-parse HEAD)" = "$(cat "$T/sha")" ]
+}
+
+@test "a successful refresh's next line commits only the approvals file, on the run's merge commit (#491)" {
+  ar --cmd 'echo "[{\"name\":\"a\",\"status\":\"changed\"}]"; echo y >>approvals/list.json'
+  [ "$status" -eq 0 ]
+  [[ "${lines[0]}" == "refreshed #7: 1 of 1 entries rewritten" ]]
+  next=${lines[1]#next: }
+  run bash -c "$next"
+  [ "$status" -eq 0 ]
+  [ "$(git -C "$WT" show --name-only --format= HEAD)" = "approvals/list.json" ]
+  [ "$(git -C "$WT" rev-parse HEAD~1^1)" = "$(cat "$T/sha")" ]
+  [ "$(git -C "$WT" rev-parse HEAD~1^2)" = "$(git -C "$T/clone" rev-parse origin/main)" ]
+  [ -z "$(git -C "$WT" status --porcelain)" ]
+  [ "$(git -C "$T/origin.git" rev-parse feat)" = "$(git -C "$WT" rev-parse HEAD)" ]
+}
+
+@test "a lane edit of a cleanly merged file blocks merge --abort: the failure says the merge is still in progress (#491)" {
+  # The base also adds c.txt, merged cleanly beside b.txt's conflict; the lane edits c.txt before the abort.
+  printf 'three\n' >"$T/clone/c.txt"
+  git -C "$T/clone" add c.txt; git -C "$T/clone" commit -q -m "base adds c"
+  git -C "$T/clone" push -q origin main
+  git -C "$T/clone" checkout -q feat
+  printf 'feat side\n' >"$T/clone/b.txt"
+  git -C "$T/clone" add b.txt; git -C "$T/clone" commit -q -m "feat b"
+  git -C "$T/clone" push -q origin feat
+  git -C "$T/clone" checkout -q main
+  git -C "$T/clone" rev-parse feat >"$T/sha"
+  : >"$T/armed"
+  git_hook "*'rev-parse -q --verify MERGE_HEAD'" "echo LANE-WORK >>'$WT/c.txt'"
+  ar --cmd true
+  [ -e "$T/fired" ]
+  [ "$status" -eq 1 ]
+  [[ "${lines[0]}" == "failed #7: merge of origin/main conflicts ("*") and merge --abort refused (error: Entry 'c.txt' not uptodate"* ]]
+  [[ "${lines[0]}" == *"the merge of origin/main is still in progress in $WT (merge --abort refused: a local edit blocks it)"*"then git -C $WT merge --abort"* ]]
+  git -C "$WT" rev-parse -q --verify MERGE_HEAD
+  grep -q LANE-WORK "$WT/c.txt"
+}
+
+@test "a second TERM before the rollback's own trap does not end the EXIT trap: the rollback completes (#491)" {
+  # The first TERM comes as the approve command exits (topterm: to the outermost process running this
+  # test's script, its own subshells run it too); cleanup's rm, before rollback's trap '', sends a second.
+  real_rm=$(type -P rm)
+  printf '%s\n' '#!/usr/bin/env bash' \
+    "p=\$PPID top=''; while [[ \$p -gt 1 ]]; do [[ \$(ps -o command= -p \$p) != *'approval-refresh.sh --repo o/r --pr 7 --repo-dir $T/clone '* ]] || top=\$p; p=\$(ps -o ppid= -p \$p | tr -d ' '); done; kill -TERM \$top" >"$T/bin/topterm"
+  printf '%s\n' '#!/usr/bin/env bash' \
+    "if [[ -e '$T/fired' ]]; then :; elif [[ -e '$T/armed' && \"\$*\" == *approval-refresh.* ]]; then : >'$T/fired'; kill -TERM \$PPID; fi" \
+    "exec '$real_rm' \"\$@\"" >"$T/bin/rm"
+  chmod +x "$T/bin/topterm" "$T/bin/rm"
+  ar --cmd "touch '$T/armed'; echo partial >approvals/list.json; topterm"
+  [ -e "$T/fired" ]
+  [ "$status" -eq 143 ]
+  [ "$(git -C "$WT" rev-parse HEAD)" = "$(cat "$T/sha")" ]
+  run git -C "$WT" rev-parse -q --verify MERGE_HEAD
+  [ "$status" -ne 0 ]
+  [ "$(cat "$WT/approvals/list.json")" = "{}" ]
+  [ -z "$(git -C "$WT" status --porcelain)" ]
+}
+
+@test "origin/<base> moving after the merge does not change the rollback: HEAD goes back to the PR head (#491)" {
+  # Another script fetches in the shared repo just after the merge: origin/main moves to a new base commit.
+  moved=$(git -C "$T/clone" commit-tree -p origin/main -m "base moves meanwhile" "origin/main^{tree}")
+  real=$(type -P git)
+  printf '%s\n' '#!/usr/bin/env bash' \
+    "if [[ \"\$*\" == *' merge --no-edit '* ]]; then : >'$T/merging'; fi" \
+    "if [[ -e '$T/fired' ]]; then :; elif [[ -e '$T/merging' && \"\$*\" == *' rev-parse HEAD' ]]; then : >'$T/fired'; '$real' -C '$T/clone' update-ref refs/remotes/origin/main $moved; fi" \
+    "exec '$real' \"\$@\"" >"$T/bin/git"
+  chmod +x "$T/bin/git"
+  ar --cmd 'exit 3'
+  [ -e "$T/fired" ]
+  [ "$status" -eq 1 ]
+  [ "$(git -C "$T/clone" rev-parse origin/main)" = "$moved" ]
+  [[ "${lines[0]}" == "failed #7: approve command exit 3"*"[worktree restored to the PR head $(cut -c1-9 "$T/sha");"* ]]
+  [ "$(git -C "$WT" rev-parse HEAD)" = "$(cat "$T/sha")" ]
+}
