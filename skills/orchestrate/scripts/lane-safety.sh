@@ -9,8 +9,9 @@
 #   -exec/-execdir/-ok/-okdir running rm, unlink, mv or rmdir judges each start point (after find's
 #   own options) as rm -r START/*, and START itself too when the command can take a directory (rm
 #   -r/-d, rmdir, mv) and no -mindepth N>=1 is given; the rest of that command, its {} words left
-#   out, as run alone; under -execdir/-okdir a relative path (operand, --opt=VALUE, glued -tDIR) and a
-#   {} word not starting with {} or ./{} are refused (#389, #467). On a case-insensitive filesystem the protected and forbidden roots match in any case
+#   out, as run alone; cp, ln and install run that way are judged as run alone too, a {} destination
+#   read as each start point (#468); under -execdir/-okdir a relative path (operand, --opt=VALUE,
+#   glued -tDIR) and a {} word not starting with {} or ./{} are refused (#389, #467). On a case-insensitive filesystem the protected and forbidden roots match in any case
 #   (`rm -r ~/.GRADLE`, #467): WAAAGH_LANE_CASEFOLD=yes|no, default yes when $OSTYPE is macOS or a
 #   Windows shell; lane, temp and allowed-root bounds stay exact;
 #   pkill, killall, xargs kill, kill fed by pgrep/pidof/lsof/ps; adb kill-server, adb emu kill
@@ -1796,7 +1797,13 @@ analyze_simple() {
       # as one after a lost cwd is.
       # A {} word with a `..` part (`{}/../..`) leads from each match to where the hook cannot know: it
       # is refused; any other {} word names a match below a start point, judged by the starts below.
+      # cp, ln and install (#468) take nothing away: their command alone is judged the same way, but
+      # a {} word that is the destination (cp/install's last operand, ln's last of two or more, or
+      # the -t / --target-directory value) writes into the matches, so it is judged once per start
+      # point with {} read as that start (`find ~/.ssh -exec cp f {} \;` writes below ~/.ssh).
       local xw xl="" k xa xself="" mind=0 xlost xp xv xend
+      local xk xc xt xno xlo xsk xgt xdi xs xr o ch
+      local -a xb
       # -mindepth among find's own expression only, not inside an -exec'd command (`-exec echo
       # -mindepth 1 \;`): each -exec... runs to its `;`, or a `+` right after {}.
       local inx=no
@@ -1814,9 +1821,16 @@ analyze_simple() {
       for ((j = 0; j < n; j++)); do
         case "${a[j]}" in -exec | -execdir | -ok | -okdir) ;; *) continue ;; esac
         xw=${a[j+1]:-} xw=${xw##*/}
-        case "$xw" in rm | grm | unlink | gunlink | mv | gmv | rmdir | grmdir) ;; *) continue ;; esac
-        xdel=yes xa=() xl="${xl:+$xl/}${xw#g}" xend=no
-        case "$xw" in rmdir | grmdir) xself=rec ;; mv | gmv) [[ $xself == rec ]] || xself="mv" ;; esac
+        case "$xw" in
+          rm | grm | unlink | gunlink | mv | gmv | rmdir | grmdir) xk=take ;;
+          cp | gcp | ln | gln | install | ginstall) xk="write" ;;
+          *) continue ;;
+        esac
+        xa=() xend=no xc=${xw#g} xt="" xno=0 xlo=-1 xsk=""
+        if [[ $xk == take ]]; then
+          xdel=yes xl="${xl:+$xl/}$xc"
+          case "$xw" in rmdir | grmdir) xself=rec ;; mv | gmv) [[ $xself == rec ]] || xself="mv" ;; esac
+        fi
         for ((k = j + 1; k < n; k++)); do
           # A quoted {} arrives marked (MK): '{}' is \021\022.
           t=${a[k]//$'\021\022'/'{}'}
@@ -1826,6 +1840,31 @@ analyze_simple() {
           esac
           xa+=("$t")
           ((k > j + 1)) || continue
+          # cp, ln, install: track the operands and the -t directory to find the destination. The
+          # separate value of -S (and install's -m -o -g, --suffix/--mode/--owner/--group) is no path.
+          xgt=""
+          if [[ -n "$xsk" ]]; then
+            [[ $xsk == tdir ]] || { xsk=""; continue; }
+            xsk="" xt=$((${#xa[@]} - 1))
+          elif [[ $xk == write && $xend == no && "$t" == -?* && "$t" != -- ]]; then
+            case "$t" in
+              --target-directory=*) xt=$((${#xa[@]} - 1)) ;;
+              --target-directory) xsk=tdir ;;
+              --suffix | --mode | --owner | --group) xsk="val" ;;
+              --*) : ;;
+              *)
+                o=${t#-}
+                while [[ -n "$o" ]]; do
+                  ch=${o:0:1} o=${o:1}
+                  case "$xc:$ch" in
+                    *:t) if [[ -n "$o" ]]; then xgt=$o xt=$((${#xa[@]} - 1)); else xsk=tdir; fi; o="" ;;
+                    *:S | install:[mog]) [[ -n "$o" ]] || xsk="val"; o="" ;;
+                  esac
+                done ;;
+            esac
+          elif [[ $xk == write ]] && ! [[ $xend == no && "$t" == -- ]]; then
+            xno=$((xno + 1)) xlo=$((${#xa[@]} - 1))
+          fi
           # After the command's own `--` every word is an operand, `--a/../x` included.
           if [[ $xend == no && "$t" == -- ]]; then xend=yes; continue; fi
           if [[ $xend == no ]]; then
@@ -1846,7 +1885,7 @@ analyze_simple() {
             continue
           fi
           # Under -execdir/-okdir a relative path runs from each match's directory: a bare operand,
-          # a --opt=VALUE, mv's glued -tDIR, or a short option word holding a /.
+          # a --opt=VALUE, a glued -tDIR (mv, cp, ln, install), or a short option word holding a /.
           xv=""
           if [[ $xend == yes ]]; then
             case "${a[j]}" in -execdir | -okdir) xv=$t ;; esac
@@ -1856,7 +1895,8 @@ analyze_simple() {
             -execdir:--*=* | -okdir:--*=*) xv=${t#*=} ;;
             -execdir:--* | -okdir:--*) ;;
             -execdir:-* | -okdir:-*)
-              if [[ "$xw" == *mv && "$t" == -*t?* ]]; then xv=${t#*t}
+              if [[ -n "$xgt" ]]; then xv=$xgt
+              elif [[ "$xw" == *mv && "$t" == -*t?* ]]; then xv=${t#*t}
               elif [[ "$t" == */* ]]; then xv=${t#-}; fi ;;
             -execdir:* | -okdir:*) xv=$t ;;
           esac; fi
@@ -1868,9 +1908,35 @@ analyze_simple() {
             cwd_lost=$xlost
           fi
         done
-        # The words holding {} (refused above when they climb with ..) are left out.
-        for ((k = ${#xa[@]} - 1; k > 0; k--)); do [[ "${xa[k]}" != *'{}'* ]] || unset 'xa[k]'; done
-        analyze_simple ";" "$base" "$depth" "${xa[@]}"
+        # The destination of cp, ln or install, when a {} word (xdi in xa).
+        xdi=-1
+        if [[ $xk == write ]]; then
+          if [[ -n "$xt" ]]; then xdi=$xt
+          elif [[ $xc != ln ]] || ((xno >= 2)); then xdi=$xlo; fi
+          ((xdi < 0)) || [[ "${xa[xdi]}" == *'{}'* ]] || xdi=-1
+          # ln with one operand and no -t links into the current directory: under -execdir/-okdir
+          # that is each match's directory, which the hook cannot know.
+          if [[ $xc == ln && -z "$xt" ]] && ((xno == 1)); then
+            case "${a[j]}" in
+              -execdir | -okdir) glob_refuse "find ${a[j]} $xw" "ln with one operand links into each match's directory, which the hook cannot know; name the link path" ;;
+            esac
+          fi
+        fi
+        # The words holding {} (refused above when they climb with ..) are left out; a {} destination
+        # is read as each start point in turn.
+        if ((xdi >= 0)); then
+          for xs in "${starts[@]}"; do
+            xb=("${xa[@]}") xr=${xa[xdi]}
+            [[ "$xr" != './{}'* ]] || xr=${xr#./}
+            xs=${xs%/} xs=${xs:-/}
+            xb[xdi]=${xr//'{}'/$xs}
+            for ((k = ${#xb[@]} - 1; k > 0; k--)); do ((k == xdi)) || [[ "${xb[k]}" != *'{}'* ]] || unset 'xb[k]'; done
+            analyze_simple ";" "$base" "$depth" "${xb[@]}"
+          done
+        else
+          for ((k = ${#xa[@]} - 1; k > 0; k--)); do [[ "${xa[k]}" != *'{}'* ]] || unset 'xa[k]'; done
+          analyze_simple ";" "$base" "$depth" "${xa[@]}"
+        fi
       done
       if [[ $del == yes || $xdel == yes ]]; then
         destructive=yes

@@ -412,6 +412,47 @@ decide_as() {
   decide "find $LANE/build -execdir rm -rf -- {} +"; allowed
 }
 
+@test "find -exec cp/ln/install judges the command as run alone, a {} destination as each start (#468)" {
+  mkdir -p "$HOME/.ssh" "$LANE/build" "$LANE/out" "$LANE/a/b/c"
+  : >"$LANE/f"
+  # Denied in a lane: the destination outside it, as the command alone is.
+  decide "cp $LANE/build/x $HOME/.ssh/"; denied "cp $HOME/.ssh/: writes outside the lane worktree"
+  decide "find $LANE/build -exec cp {} $HOME/.ssh/ \;"; denied "cp $HOME/.ssh/: writes outside the lane worktree"
+  decide "find $LANE/build -exec ln -s {} $HOME/.ssh/x \;"; denied "outside the lane worktree"
+  decide "find $LANE/build -exec gln -s {} $HOME/.ssh/x \;"; denied "outside the lane worktree"
+  decide "find $LANE/build -exec install -t $HOME/.ssh {} +"; denied "install $HOME/.ssh: writes outside the lane worktree"
+  # A {} destination writes into the matches: each start point is judged as the destination.
+  decide "find $HOME/.ssh -exec cp $LANE/f {} \;"; denied "cp $HOME/.ssh: writes outside the lane worktree"
+  decide "find $HOME/.ssh -exec cp -t {} $LANE/f \;"; denied "cp $HOME/.ssh: writes outside the lane worktree"
+  decide "find $HOME/.ssh -name x -exec ln -sf $LANE/f {} \;"; denied "outside the lane worktree"
+  # Under -execdir a relative destination runs from each match's directory (#467's rule).
+  decide "find $LANE -mindepth 1 -maxdepth 1 -name main -execdir cp {} ../../../home/.ssh/ \;" "$LANE/a/b/c"; denied "find -execdir cp ../../../home/.ssh/: it runs in each match's directory"
+  decide "find $LANE -mindepth 1 -maxdepth 1 -name main -execdir install -t../../../home/.ssh {} \;" "$LANE/a/b/c"; denied "it runs in each match's directory"
+  # ln with one operand links into each match's directory under -execdir (review of #468).
+  decide "find $HOME/.ssh/known_hosts -execdir ln -s $LANE/x/authorized_keys \;"; denied "ln with one operand links into each match's directory"
+  decide "find $HOME/.ssh/known_hosts -execdir gln -sf -- $LANE/x/authorized_keys \;"; denied "ln with one operand links into each match's directory"
+  decide "find $LANE/build -exec ln -s $LANE/x \;"; allowed
+  decide "find $LANE/build -execdir ln -s $LANE/x $LANE/out/x \;"; allowed
+  # The same decision as run alone: asked, not denied, outside a lane.
+  decide "find $HOME/x -execdir cp {} ../.ssh/ \;" "$MAIN"; asked "find -execdir cp ../.ssh/: it runs in each match's directory"
+  decide "find $LANE/build -exec cp {} $HOME/.ssh/ \;" "$MAIN"; allowed
+  # Pins: destinations inside the lane.
+  decide "find $LANE/build -exec cp {} $LANE/out/ \;"; allowed
+  decide "find $LANE/build -exec ln -s {} $LANE/out/x \;"; allowed
+  decide "find $LANE/build -exec install -t $LANE/out {} +"; allowed
+  decide "find $LANE -name local.properties -exec cp /etc/hosts {} \;"; allowed
+  decide "find $LANE/build -execdir install -m 644 {} $LANE/out/dest \;"; allowed
+  decide "find $LANE/build -execdir install --mode 644 --target-directory $LANE/out {} +"; allowed
+  decide "find $LANE/build -execdir cp --target-directory ../x {} +"; denied "it runs in each match's directory"
+  decide "find $HOME/.ssh -exec cp --target-directory={} $LANE/f \;"; denied "writes outside the lane worktree"
+  decide "find $LANE/build -execdir install -o root -g wheel -m644 -t$LANE/out {} \;"; allowed
+  decide "find $LANE/build -execdir cp {} ./{}.bak \;"; allowed
+  # Pin: find -exec rm/mv unchanged.
+  decide "find $LANE -name x -exec mv {} $HOME/.ssh/ \;"; denied "mv $HOME/.ssh/: writes outside the lane worktree"
+  decide "find $HOME/.ssh -exec rm {} +" "$MAIN"; denied "find -exec rm $HOME/.ssh/*: protected path $HOME/.ssh"
+  decide "find $LANE -name x -exec rm {} \;"; allowed
+}
+
 @test "rsync --remove-source-files judges its sources as mv does (#467)" {
   local src want
   mkdir -p "$HOME/.ssh" "$HOME/.gradle" "$T/plain/d"
