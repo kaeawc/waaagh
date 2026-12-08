@@ -21,6 +21,9 @@ load merge_queue_gaps_setup
       queued) echo queued >"$FX/merge-mode" ;;                       # exit 8
       pending) echo 5xx >"$FX/merge-mode" ;;                         # exit 10, no outage
       stale) export ORCHESTRATE_MERGE_SENSITIVE='*.txt' ;;           # exit 11
+      const-stale) mkdir -p "$ORCHESTRATE_STATE_DIR/o__r"             # exit 11 on a version constant
+        echo 'f.txt V=([0-9]+)' >"$ORCHESTRATE_STATE_DIR/o__r/version-constants"
+        echo '5 f.txt 8' >"$ORCHESTRATE_STATE_DIR/o__r/version-constants.stale"; echo V=8 >"$FX/const-file" ;;
       busy) export ORCHESTRATE_MERGE_SENSITIVE='*.txt'                # exit 12
         d="$ORCHESTRATE_STATE_DIR/o__r/locks/sensitive-$(printf '%s' '*.txt' | cksum | cut -d' ' -f1)"
         mkdir -p "$d"; echo 99 >"$d/pr"; echo "$ORCHESTRATE_NOW" >"$d/at" ;;
@@ -38,6 +41,8 @@ load merge_queue_gaps_setup
     [[ "$(reason "$id")" == *"$why"* ]] || { echo "$name: reason '$(reason "$id")' lacks '$why'"; return 1; }
     [[ "$output" == *"$id: $want ("* ]] || { echo "$name: output $output"; return 1; }
     grep -q '^pr merge' "$FX/calls" && merged_called=yes || merged_called=no
+    # Only a stale that a base merge can clear asks the next pass to merge the base in.
+    if [[ "$name" != stale && -f "$Q/$id.refresh" ]]; then echo "$name: refresh set"; return 1; fi
     case "$rc" in
       6 | 7 | 11 | 12 | 13) [ "$merged_called" = no ] || { echo "$name: gh pr merge ran"; return 1; } ;;
       8 | 10 | 5) [ "$merged_called" = yes ] || { echo "$name: gh pr merge did not run"; return 1; } ;;
@@ -48,6 +53,7 @@ not-ready|7|waiting|pr-merge found it not ready
 queued|8|waiting|merge queued on GitHub
 pending|10|waiting|merge pending on GitHub
 stale|11|waiting|base moved past a merge-sensitive path
+const-stale|11|blocked|PR 5 sets version constant f.txt to 8
 busy|12|waiting|another merge holds a merge-sensitive path lock
 review|13|waiting|waiting for a bot review
 rejected|5|error|pr-merge exit 5

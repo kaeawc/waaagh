@@ -5,7 +5,26 @@
 #
 # Usage: supersede-check.sh [--repo OWNER/REPO] [--pr N] [--issue N] [--worktree DIR]
 #                           [--base BRANCH] [--head REV]
-#   --pr        the PR under repair (state, base branch and linked issue are read from it).
+#        supersede-check.sh --open [--repo OWNER/REPO]
+#   --open      sweep the open PRs instead (#449), report only (nothing is closed): an open PR
+#               named in another open PR's body as "Supersedes #P" (or "Supersedes: #P"; the first
+#               number only) is superseded by it, unless the claims lead back to that PR: then none
+#               in the cycle is, and one "CONFLICT pr=#A pr=#B [pr=#C...]" line (ascending) and
+#               "reason: each says it supersedes the other" (two) or "reason: their "Supersedes"
+#               lines run in a cycle" (more) are printed. Otherwise a PR is superseded by the
+#               newest (highest number) open PR on the same base branch, not itself superseded by
+#               a "Supersedes" line, whose closing issues include all of its own. A draft never
+#               supersedes a ready PR, by either rule (a draft may supersede a draft). Closing
+#               issues are GitHub's closingIssuesReferences (closing keywords and issues linked in
+#               the UI; this repository's only), so "unresolved #12" does not count.
+#               Output: per superseded PR, "SUPERSEDED-CANDIDATE pr=#P issue=#I[,#J] by=#Q" (#-:
+#               none) and one "reason: ..." line, in PR order, then the CONFLICT lines (exit 10 for
+#               any); none: "NOT-SUPERSEDED open PRs: no duplicates" (exit 0). When P's superseder
+#               is itself superseded, by=#Q names the last PR of the chain (the one nothing
+#               supersedes) and the reason ends "; #S is itself superseded: #P -> #S -> ... -> #Q".
+#               One read (`gh pr list --limit 1000`, retried by gh-read.sh); open PRs unreadable:
+#               exit 3.
+#   --pr      the PR under repair (state, base branch and linked issue are read from it).
 #               Omitted with --worktree: the open PR whose head is the worktree's branch, if any.
 #   --issue     the PR's issue (default: the first "Fixes|Closes|Resolves #N" in the PR body)
 #   --worktree  a checkout of the PR branch with origin/BASE fetched; enables the hunk check
@@ -27,8 +46,8 @@
 #   line per signal, then, when any conflict hunk overlaps later merged lines, the table
 #   "file<TAB>pr_lines<TAB>main_lines<TAB>merged_pr<TAB>same_issue" (lines are merge-base line
 #   ranges for the PR, origin/BASE line ranges for main; merged_pr is - when no PR is known).
-# Exit: 0 not a candidate | 10 SUPERSEDED-CANDIDATE | 2 usage | 3 PR or issue unreadable |
-#   4 worktree unusable (no origin/BASE, no merge base, merge-tree failed)
+# Exit: 0 not a candidate | 10 SUPERSEDED-CANDIDATE (or, --open, CONFLICT) | 2 usage |
+#   3 PR or issue unreadable | 4 worktree unusable (no origin/BASE, no merge base, merge-tree failed)
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
 case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esac
@@ -36,10 +55,11 @@ case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esa
 source "$here/_lib.sh"
 orch_gh_priority normal
 
-repo="" pr="" issue="" wt="" base="" head=HEAD
+repo="" pr="" issue="" wt="" base="" head=HEAD open=no
 while (($#)); do
   case "$1" in
     -h | --help) orch_usage; exit 0 ;;
+    --open) open=yes; shift ;;
     --repo) repo=${2:?}; shift 2 ;;
     --pr) pr=${2:?}; shift 2 ;;
     --issue) issue=${2:?}; shift 2 ;;
@@ -50,7 +70,8 @@ while (($#)); do
   esac
 done
 pr=${pr#\#} issue=${issue#\#}
-[[ -n "$pr" || -n "$wt" ]] || { orch_usage >&2; exit 2; }
+[[ "$open" == no || -z "$pr$issue$wt$base" ]] || { echo "supersede-check.sh: --open takes only --repo" >&2; exit 2; }
+[[ -n "$pr" || -n "$wt" || "$open" == yes ]] || { orch_usage >&2; exit 2; }
 [[ -z "$pr" || "$pr" =~ ^[0-9]+$ ]] || { echo "supersede-check.sh: --pr must be a number" >&2; exit 2; }
 [[ -z "$issue" || "$issue" =~ ^[0-9]+$ ]] || { echo "supersede-check.sh: --issue must be a number" >&2; exit 2; }
 [[ -z "$wt" || -d "$wt" ]] || { echo "supersede-check.sh: no worktree $wt" >&2; exit 4; }
@@ -58,6 +79,57 @@ pr=${pr#\#} issue=${issue#\#}
 repo=$(orch_repo "$repo")
 ghr() { "$here/gh-read.sh" --json -- "$@" 2>/dev/null; }
 g() { git -C "$wt" "$@"; }
+
+# --- --open: duplicate open PRs (#449) -----------------------------------------------------------
+if [[ "$open" == yes ]]; then
+  # One read: GitHub's own closing references (keywords in the body or issues linked in the UI;
+  # this repository's only) and the "Supersedes #N" claims of every open PR.
+  pages=$("$here/gh-read.sh" --json -- pr list --repo "$repo" --state open --limit 1000 \
+    --json number,baseRefName,isDraft,body,closingIssuesReferences 2>/dev/null) ||
+    { echo "supersede-check.sh: open PRs unreadable" >&2; exit 3; }
+  # Rows: "SUP<TAB>P<TAB>Q<TAB>ISSUES<TAB>REASON" (P superseded by Q) or "CONFLICT<TAB>A,B[,C...]".
+  # A "Supersedes #P" names P, unless the claims run in a cycle back to its author: then none of the
+  # cycle is, a CONFLICT. A draft's claim on a ready PR does not count. Of the rest, P (closing
+  # issues C) yields to the newest PR on its base, not itself superseded, whose closing issues
+  # include all of C, and which is not a draft unless P is one. Q is then followed to the PR that
+  # finally supersedes it (a chain ends: cover hops go to a PR nothing supersedes, cycles are out).
+  dups=$(jq -r --arg repo "$repo" '
+    [.[] | {n: .number, base: .baseRefName, d: (.isDraft == true),
+      c: ([.closingIssuesReferences[]? | select("\(.repository.owner.login)/\(.repository.name)" | ascii_downcase == ($repo | ascii_downcase)) | .number] | unique),
+      s: ([(.body // "") | scan("(?i)\\bsupersede[sd]?:? +#([0-9]+)")[0] | tonumber] | unique)}] as $prs
+    | ($prs | map({key: (.n | tostring), value: .}) | from_entries) as $P
+    | [$prs[] as $a | $a.s[] as $b | select($b != $a.n and $P[$b | tostring] != null and (($a.d and ($P[$b | tostring].d | not)) | not)) | [$a.n, $b]] as $e
+    | def reach($x): {seen: [], todo: [$x]}
+        | until(.todo == []; .todo[0] as $h | .todo |= .[1:]
+          | if any(.seen[]; . == $h) then . else .seen += [$h] | .todo += [$e[] | select(.[0] == $h) | .[1]] end)
+        | .seen;
+      ([$e[] | select(. as [$a, $b] | any(reach($b)[]; . == $a))] | map(.[0]) | unique) as $cyc
+    | [$cyc[] as $x | reach($x) as $r | [$cyc[] | select(. as $y | any($r[]; . == $y) and any(reach($y)[]; . == $x))] | sort] | unique as $groups
+    | [$e[] | select(. as [$a, $b] | any(reach($b)[]; . == $a) | not)] as $live
+    | ([$live[] | .[1]] + $cyc) as $out
+    | def issues: map("#\(.)") | join(",") | if . == "" then "#-" else . end;
+      (($live | reverse | map({key: (.[1] | tostring), value: {q: .[0], why: "open PR #\(.[0]) says \"Supersedes #\(.[1])\""}}) | from_entries)
+      + ([$prs[] | select(.c != [] and (.n as $n | any($out[]; . == $n) | not)) as $p
+        | [$prs[] | select(.n > $p.n and .base == $p.base and ($p.c - .c) == [] and ((.d and ($p.d | not)) | not) and (.n as $n | any($out[]; . == $n) | not)) | .n] | max
+        | select(. != null)
+        | {key: ($p.n | tostring), value: {q: ., why: "newer open PR #\(.) also closes \(if ($p.c | length) > 1 then "issues" else "issue" end) \($p.c | map("#\(.)") | join(", "))"}}] | from_entries)) as $nx
+    | ($nx | to_entries[] | .key as $k | .value as $v
+        | ({path: [$v.q], i: 0} | until($nx[(.path[-1] | tostring)] == null or .i > ($prs | length); .path += [$nx[(.path[-1] | tostring)].q] | .i += 1) | .path) as $path
+        | "SUP\t\($k)\t\($path[-1])\t\($P[$k].c | issues)\t\($v.why)\(if ($path | length) > 1 then "; #\($v.q) is itself superseded: #\($k) -> \($path | map("#\(.)") | join(" -> "))" else "" end)"),
+      ($groups[] | "CONFLICT\t\(map(tostring) | join(","))")' <<<"$pages" 2>/dev/null) ||
+    { echo "supersede-check.sh: open PRs unreadable" >&2; exit 3; }
+  if [[ -z "$dups" ]]; then echo "NOT-SUPERSEDED open PRs: no duplicates"; exit 0; fi
+  while IFS=$'\t' read -r kind p q i why; do
+    if [[ "$kind" == CONFLICT ]]; then
+      echo "CONFLICT pr=#${p//,/ pr=#}"
+      if [[ "$p" == *,*,* ]]; then echo "reason: their \"Supersedes\" lines run in a cycle"; else echo "reason: each says it supersedes the other"; fi
+      continue
+    fi
+    echo "SUPERSEDED-CANDIDATE pr=#$p issue=$i by=#$q"
+    echo "reason: $why"
+  done < <(sort -t$'\t' -k1,1r -k2,2n <<<"$dups")
+  exit 10
+fi
 
 # The PR: found by the worktree's branch when not given; its state, base and issue.
 if [[ -z "$pr" ]]; then
