@@ -294,7 +294,7 @@ NoLiveSweep.
 
 ### shared-build-lock
 
-`SharedBuildLock.tla`: `lock_take` and `lock_release` of `shared-build.sh`, as fixed by #523. The
+`SharedBuildLock.tla`: `lock_take` and `lock_release` of `shared-build.sh`, as fixed by #523 and #538. The
 lock is a kernel flock on `<key>.flock` and, held under it, the directory `<key>.lock` with an
 owner file (pid, start time, lane; older copies wait on the directory). Both are held for the whole
 build, and the build command runs with fd 9 closed. A run that holds the flock and finds the
@@ -314,13 +314,21 @@ into this model (no flock, no re-read) fails MutualExclusion in both again (17 a
 modelled: PID reuse (the start time compare of `device-lock/`), the finished-build check (it only
 ends a run early), and an older copy (no flock), which reads the new owner's line 2 (a start time)
 as no build start, so it breaks a new holder's lock only when its pid is gone, but can still race
-another older copy as before. Every configuration takes a second or less with one worker.
+another older copy as before. Every configuration takes a second or less with one worker. The
+removal is split as in `lane-claim-lock/` (#538, after #531): `Tomb`, the tombstone
+`<key>.lock.dead.*`, NoStrandedLock (here a pid-less dir waited on for a minute, exit 75 at
+`--wait`) and NoLiveSweep. Besides a run that takes the flock, the prune sweep (`_sb_flocks` in
+`_build_dirs.sh`) removes the tombstones of a key whose build and lock are gone, holding the
+flock for a moment (`Prune`); without the flock it would fail NoLiveSweep, which is what an older
+prune, taking a tombstone for a build with no completion marker, can do: the live run's `rm -rf`
+then finds its tombstone gone, and nothing else changes.
 
 | Configuration | Question | Result |
 |---|---|---|
-| `SharedBuildLock.cfg` | deaths, a dead run's lock (with or without its pid) at the start, no stall | passes MutualExclusion, NoLiveBreak and DeadHolderReclaimable (12,626 distinct states) |
-| `SharedBuildLock_nodeath.cfg` | nobody killed, lock free at the start | passes MutualExclusion and NoLiveBreak (68 distinct states) |
-| `SharedBuildLock_noflock.cfg` | the same break with the directory alone (`Flock = FALSE`), nobody killed | NoLiveBreak violated, 14 states: two waiters both judge the dead lock and re-read it unchanged; the first removes it and takes the path, then the second removes that new lock (race A of #523) |
+| `SharedBuildLock.cfg` | deaths, a dead run's lock (with or without its pid) at the start, no stall | passes MutualExclusion, NoLiveBreak, DeadHolderReclaimable, NoStrandedLock and NoLiveSweep (14,333 distinct states) |
+| `SharedBuildLock_nodeath.cfg` | nobody killed, lock free at the start | passes MutualExclusion, NoLiveBreak and NoLiveSweep (80 distinct states) |
+| `SharedBuildLock_twostep.cfg` | the release before #538 (`Tomb = FALSE`), deaths, the lock free at the start | NoStrandedLock violated, 7 states: a run removes its owner file and is killed before its `rmdir` |
+| `SharedBuildLock_noflock.cfg` | the same break with the directory alone (`Flock = FALSE`), nobody killed | NoLiveBreak violated, 15 states: two waiters both judge the dead lock and re-read it unchanged; the first removes it and takes the path, then the second removes that new lock (race A of #523) |
 
 ### slots-lock
 

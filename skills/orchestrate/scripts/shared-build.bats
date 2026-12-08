@@ -384,6 +384,86 @@ age_min() { perl -e '$t = time - 60 * $ARGV[1]; utime($t, $t, $ARGV[0]) or exit 
   for _ in $(seq 1 200); do kill -0 "$build" 2>/dev/null || break; sleep 0.05; done
 }
 
+# tombs KEY: how many tombstones (<key>.lock.dead.*) of KEY are left. paused: wait (10 s at most)
+# for the run paused by ORCHESTRATE_SHARED_BUILD_TEST_PAUSE=$T/p between its rename and removal.
+tombs() { find "$T/build/shared" -maxdepth 1 -name "$1.lock.dead.*" | wc -l | tr -d ' '; }
+paused() { wait_for "$T/p/buried"; }
+
+@test "a run killed between the rename and the removal of its release, or of a break, blocks nobody (#538)" {
+  F=$(fp "$T/a") R="$T/build/shared"
+  mkdir "$T/p"
+  # Killed mid-release (the EXIT trap's, after a failed build): the lock is gone, its tombstone left.
+  FAIL=1 ORCHESTRATE_SHARED_BUILD_TEST_PAUSE="$T/p" "$SCRIPTS/shared-build.sh" --class verify --name apk --dir "$T/a" -- mkapk >/dev/null 2>&1 3>&- &
+  a=$!
+  paused
+  kill -9 "$a"
+  wait "$a" || true
+  [ ! -e "$R/$F--apk.lock" ]
+  [ "$(tombs "$F--apk")" -eq 1 ]
+  # The next run takes the lock at once (--wait 0, no minute's wait on a pid-less lock), sweeps
+  # the tombstone and builds.
+  run --separate-stderr sb --class verify --name apk --dir "$T/a" --wait 0 -- mkapk
+  [ "$status" -eq 0 ]
+  [[ "$(row)" == *$'\tbuilt\t'* ]]
+  [[ "$stderr" != *breaking* ]]
+  [ "$(tombs "$F--apk")" -eq 0 ]
+  [ ! -e "$R/$F--apk.lock" ]
+  # Killed mid-break of a dead holder's lock: the same.
+  rm -f "$T/p/buried"
+  sleep 0 & dead=$!
+  wait "$dead"
+  mkdir -p "$R/$F--two.lock"
+  printf '%s\n%s\nlane-x\n' "$dead" "Thu Jan 1 00:00:00 2026" >"$R/$F--two.lock/owner"
+  ORCHESTRATE_SHARED_BUILD_TEST_PAUSE="$T/p" "$SCRIPTS/shared-build.sh" --class verify --name two --dir "$T/a" -- mkapk >/dev/null 2>&1 3>&- &
+  a=$!
+  paused
+  kill -9 "$a"
+  wait "$a" || true
+  [ ! -e "$R/$F--two.lock" ]
+  [ "$(tombs "$F--two")" -eq 1 ]
+  run --separate-stderr sb --class verify --name two --dir "$T/a" --wait 0 -- mkapk
+  [ "$status" -eq 0 ]
+  [[ "$(row)" == *$'\tbuilt\t'* ]]
+  [[ "$stderr" != *breaking* ]]
+  [ "$(tombs "$F--two")" -eq 0 ]
+  [ "$(runs)" = 3 ]
+}
+
+@test "a live run mid-release keeps its tombstone and the lock; the sweep leaves a live holder's lock (#538)" {
+  F=$(fp "$T/a") R="$T/build/shared"
+  mkdir "$T/p"
+  FAIL=1 ORCHESTRATE_SHARED_BUILD_TEST_PAUSE="$T/p" "$SCRIPTS/shared-build.sh" --class verify --name apk --dir "$T/a" -- mkapk >/dev/null 2>&1 3>&- &
+  a=$!
+  paused
+  # It holds the flock while it buries: the next run waits (exit 75) and sweeps nothing; the prune
+  # neither takes the tombstone for a build nor removes it or the flock file.
+  run sb --class verify --name apk --dir "$T/a" --wait 0 -- mkapk
+  [ "$status" -eq 75 ]
+  [ "$(tombs "$F--apk")" -eq 1 ]
+  run "$SCRIPTS/wt-cleanup.sh" --repo-dir "$S" --apply
+  [ "$status" -eq 0 ]
+  [ "$(printf '%s\n' "$output" | grep -c -e '\.lock\.dead\.' -e "--apk.flock" || true)" -eq 0 ]
+  [ "$(tombs "$F--apk")" -eq 1 ]
+  [ -f "$R/$F--apk.flock" ]
+  touch "$T/p/go"
+  rc=0
+  wait "$a" || rc=$?
+  [ "$rc" -eq 3 ]
+  [ "$(tombs "$F--apk")" -eq 0 ]
+  [ ! -e "$R/$F--apk.lock" ]
+  [ "$(runs)" = 1 ]
+  # A dead run's tombstone beside a live holder's lock: the next run sweeps the tombstone, and
+  # waits on the lock.
+  mkdir -p "$R/$F--apk.lock" "$R/$F--apk.lock.dead.1.2"
+  sleep 300 & hold_pid=$!
+  printf '%s\n%s\nlane-x\n' "$hold_pid" "$(lstart "$hold_pid")" >"$R/$F--apk.lock/owner"
+  run sb --class verify --name apk --dir "$T/a" --wait 0 -- mkapk
+  [ "$status" -eq 75 ]
+  [ "$(tombs "$F--apk")" -eq 0 ]
+  [ "$(sed -n 1p "$R/$F--apk.lock/owner")" = "$hold_pid" ]
+  [ "$(runs)" = 1 ]
+}
+
 @test "pin: a lane that takes the lock after the build it waited on finished reuses it (#523)" {
   export GO="$T/go"
   F=$(fp "$T/a")
@@ -523,6 +603,41 @@ ino() { perl -e '@s = stat($ARGV[0]) or exit 1; print "$s[0]:$s[1]\n"' "$1"; }
   [ "$(runs)" = 1 ]
 }
 
+@test "the sweep removes a gone build's tombstones with its flock file, never as builds (#538)" {
+  F=$(fp "$T/a") R="$T/build/shared"
+  run sb --class verify --name one --dir "$T/a" -- mkapk
+  [ "$status" -eq 0 ]
+  # A killed run's tombstone of a build still there, and two of a build that is gone.
+  mkdir -p "$R/$F--one.lock.dead.1.2" "$R/fp--gone.lock.dead.3.4" "$R/fp--gone.lock.dead.5.6"
+  echo 3 >"$R/fp--gone.lock.dead.3.4/owner"
+  touch "$R/fp--gone.flock"
+  run "$SCRIPTS/wt-cleanup.sh" --repo-dir "$S"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *$'build\t'"$R/fp--gone.lock.dead.3.4"$'\tremovable: tombstone of a build lock, its run killed (dry run'* ]]
+  [[ "$output" == *$'build\t'"$R/fp--gone.lock.dead.5.6"$'\tremovable: tombstone'* ]]
+  [[ "$output" == *$'build\t'"$R/fp--gone.flock"$'\tremovable: '* ]]
+  [ "$(printf '%s\n' "$output" | grep -c -e "--one.lock.dead" -e "no completion marker" || true)" -eq 0 ]
+  [ -d "$R/fp--gone.lock.dead.3.4" ]
+  # A tombstone that cannot be removed keeps the flock file, for the next sweep.
+  chmod a-w "$R"
+  run "$SCRIPTS/wt-cleanup.sh" --repo-dir "$S" --apply
+  chmod u+w "$R"
+  [[ "$output" == *$'build\t'"$R/fp--gone.lock.dead.3.4"$'\tkeep: could not remove it (tombstone of a build lock)'* ]]
+  [[ "$output" == *$'build\t'"$R/fp--gone.flock"$'\tkeep: could not remove it'* ]]
+  [ -f "$R/fp--gone.flock" ]
+  [ -d "$R/fp--gone.lock.dead.3.4" ]
+  run "$SCRIPTS/wt-cleanup.sh" --repo-dir "$S" --apply
+  [[ "$output" == *$'build\t'"$R/fp--gone.lock.dead.3.4"$'\tremoved: tombstone of a build lock, its run killed'* ]]
+  [[ "$output" == *$'build\t'"$R/fp--gone.lock.dead.5.6"$'\tremoved: '* ]]
+  [[ "$output" == *$'build\t'"$R/fp--gone.flock"$'\tremoved: '* ]]
+  [ ! -e "$R/fp--gone.lock.dead.3.4" ]
+  [ ! -e "$R/fp--gone.lock.dead.5.6" ]
+  [ ! -e "$R/fp--gone.flock" ]
+  # The build that is there keeps its tombstone (no run of the key has taken the flock since).
+  [ -d "$R/$F--one.lock.dead.1.2" ]
+  [ -d "$R/$F--one" ]
+}
+
 @test "usage errors exit 2 before building" {
   run sb --class verify --artifact /abs -- mkapk
   [ "$status" -eq 2 ]
@@ -552,4 +667,12 @@ ino() { perl -e '@s = stat($ARGV[0]) or exit 1; print "$s[0]:$s[1]\n"' "$1"; }
   [ ! -e "$R/fp--a.flock" ]
   [ ! -e "$R/fp--b.flock" ]
   [ ! -e "$R/fp--partial" ]
+}
+
+@test "a --name that reads as a lock, tombstone, lock file or staging dir is refused (#538)" {
+  for n in x.lock x.lock.dead.1 x.flock x.tmp-1; do
+    run sb --class verify --name "$n" --dir "$T/a" -- mkapk
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"--name must not contain .lock, .flock or .tmp-: $n"* ]]
+  done
 }

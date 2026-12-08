@@ -203,7 +203,8 @@ build_dirs_sweep() {
 # paths, read-only, plus .done (TAB rows: fingerprint, name, built_at, lane) and .used (the epoch
 # of its last reuse). It is built in <key>.tmp-<builder PID> and renamed into place once .done is
 # written, so a directory without .done is a failed or partial build. <key>.lock is the build lock,
-# taken under a flock on the plain file <key>.flock (shared-build.sh).
+# taken under a flock on the plain file <key>.flock (shared-build.sh); <key>.lock.dead.* are the
+# tombstones of runs killed while removing it (#538), never builds.
 
 shared_build_root() { echo "$(build_root)/shared"; }
 
@@ -260,11 +261,11 @@ _sb_drop() {
 # builder is gone and a dir with no .done (failed or partial builds); and finished builds beyond the
 # cap, newest use first: the newest is always kept, then up to ORCHESTRATE_SHARED_BUILD_KEEP builds
 # (default 3) while their total size stays within ORCHESTRATE_SHARED_BUILD_MAX_MB (default 20480).
-# PIN (a build just made) counts as the newest. Locks and a live builder's staging dir are left alone.
-# Then a <key>.flock whose build dir and <key>.lock are gone is dropped too (#533), by _sb_flocks,
-# even when no finished build is left; one whose flock is held, or whose key still has a dir or
-# lock, stays. The sweep holds each such flock for a moment (a dry run too): a run that tries it
-# then waits one poll, or with --wait 0 exits 75 busy.
+# PIN (a build just made) counts as the newest. Locks, their tombstones and a live builder's staging
+# dir are left alone here. Then a <key>.flock whose build dir and <key>.lock are gone is dropped too
+# (#533), by _sb_flocks, with the key's tombstones, even when no finished build is left; one whose
+# flock is held, or whose key still has a dir or lock, stays. The sweep holds each such flock for a
+# moment (a dry run too): a run that tries it then waits one poll, or with --wait 0 exits 75 busy.
 shared_builds_sweep() {
   local apply=$1 cwds=$2 root d name pid list="" keep cap n=0 total=0 size use
   root=$(shared_build_root)
@@ -276,7 +277,7 @@ shared_builds_sweep() {
     [[ -d "$d" ]] || continue
     name=${d##*/}
     case "$name" in
-      *.lock) continue ;;
+      *.lock | *.lock.dead.*) continue ;;
       *.tmp-*)
         pid=${name##*.tmp-}
         if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then continue; fi
@@ -313,18 +314,25 @@ shared_builds_sweep() {
 # at the path. So the file goes only while this sweep holds its flock (LOCK_NB: a held one stays),
 # the path still names the file locked, and no dir or lock of the key is there; and shared-build.sh,
 # once it has the flock, checks that the path still names its file and else opens it again. A dry
-# run takes and drops the flock to tell. fd 9 is closed for perl, as for every slow child.
+# run takes and drops the flock to tell. The flock is taken by perl on fd 7, which this shell holds
+# open until it is done (the flock is the open file's, as shared-build.sh's on fd 9); fd 9 is closed
+# for perl, as for every slow child. Holding it, the sweep first removes the key's tombstones
+# (_sb_tombs, #538), so none is left behind with no flock file for a run of the key to sweep it
+# under; a tombstone that cannot be removed keeps the file, for the next sweep to try again.
 _sb_flocks() {
   local apply=$1 f key rc
   for f in "$2"/*.flock; do
     [[ -f "$f" ]] || continue
     key=${f%.flock}
     [[ ! -e "$key" && ! -e "$key.lock" ]] || continue
+    { exec 7<"$f"; } 2>/dev/null || continue
     rc=0
-    perl -MFcntl=:flock -e 'open(my $f, "<", $ARGV[0]) or exit 3; flock($f, LOCK_EX|LOCK_NB) or exit 1;
+    perl -MFcntl=:flock -e 'open(my $f, "<&=", 7) or exit 3; flock($f, LOCK_EX|LOCK_NB) or exit 1;
       my @a = stat($f); my @b = stat($ARGV[0]); exit 3 unless @b && $a[0] == $b[0] && $a[1] == $b[1];
-      exit 3 if -e $ARGV[1] || -e "$ARGV[1].lock"; exit 0 if $ARGV[2] ne "yes"; unlink($ARGV[0]) or exit 4' \
-      "$f" "$key" "$apply" 9>&- 2>/dev/null || rc=$?
+      exit 3 if -e $ARGV[1] || -e "$ARGV[1].lock"' "$f" "$key" 9>&- 2>/dev/null || rc=$?
+    ((rc != 0)) || _sb_tombs "$apply" "$key" || rc=4
+    if ((rc == 0)) && [[ "$apply" == yes ]]; then rm -f "$f" 2>/dev/null || rc=4; fi
+    exec 7<&- # the kernel drops the flock
     case "$rc:$apply" in
       0:yes) printf 'build\t%s\tremoved: lock file of a shared build that is gone\n' "$f" ;;
       0:*) printf 'build\t%s\tremovable: lock file of a shared build that is gone (dry run: --apply removes it)\n' "$f" ;;
@@ -332,4 +340,24 @@ _sb_flocks() {
       *) : ;;   # held, replaced, or its key came back: in use
     esac
   done
+}
+
+# _sb_tombs APPLY KEY (holding KEY's flock): a build row for each tombstone KEY.lock.dead.* of a run
+# killed while it removed KEY.lock (#538), removed with APPLY = yes; 1 when one could not be. A run
+# renames KEY.lock to its tombstone only while it holds the flock on the file at the path, so a
+# tombstone seen under that flock is no live run's.
+_sb_tombs() {
+  local t rc=0
+  for t in "$2".lock.dead.*; do
+    [[ -d "$t" ]] || continue
+    if [[ "$1" != yes ]]; then
+      printf 'build\t%s\tremovable: tombstone of a build lock, its run killed (dry run: --apply removes it)\n' "$t"
+    elif rm -rf "$t" 2>/dev/null; then
+      printf 'build\t%s\tremoved: tombstone of a build lock, its run killed\n' "$t"
+    else
+      printf 'build\t%s\tkeep: could not remove it (tombstone of a build lock)\n' "$t"
+      rc=1
+    fi
+  done
+  return "$rc"
 }

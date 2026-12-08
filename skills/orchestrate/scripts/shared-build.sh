@@ -38,12 +38,19 @@
 # whose build dir and <key>.lock are gone, holding its flock (#533); a run that opened the file
 # before that unlink would lock a dead inode, so having the flock, it checks that the path still
 # names the file it locked (dev and inode) and, if not, opens the path again and retries.
+# A run frees <key>.lock (its own, or a dead holder's) by renaming it, holding the flock, to a
+# tombstone <key>.lock.dead.<pid>.<random>, then removing that, so a run killed mid-release leaves
+# no pid-less <key>.lock to wait out for a minute (#538, as #531 did for hold.sh); the next run to
+# take the flock removes the tombstones left, and so does the prune sweep with the flock file of a
+# build that is gone. Older copies ignore tombstones.
 # After a build, shared builds past $ORCHESTRATE_SHARED_BUILD_KEEP (default 3) or
 # $ORCHESTRATE_SHARED_BUILD_MAX_MB (default 20480) are pruned; wt-cleanup.sh lists them as build rows.
 # Run CMD through gate-slot.sh (shared-build.sh -- gate-slot.sh -- ./gradlew ...) to keep host load
 # bounded; the wait here holds no gate slot.
 # Env (tests): ORCHESTRATE_NOW starts a fake clock that advances SHARED_BUILD_POLL (default 5) s per
-# wait; SHARED_BUILD_SLEEP is the real sleep per wait (default the poll).
+# wait; SHARED_BUILD_SLEEP is the real sleep per wait (default the poll). With
+# ORCHESTRATE_SHARED_BUILD_TEST_PAUSE=DIR, a run that has renamed a lock to its tombstone marks
+# DIR/buried and waits (10 s at most) for DIR/go before removing it.
 # Exit: CMD's exit code | 75 another lane's build not done within --wait | 1 an --artifact missing,
 #       or the lock file cannot be opened or written | 2 usage
 set -euo pipefail
@@ -89,6 +96,9 @@ if [[ -z "$name" ]]; then
   name=${name:0:12}
 fi
 name=$(printf '%s' "$name" | tr -c 'A-Za-z0-9._-' '_')
+# The sweep and the prune read .lock, .lock.dead.*, .flock and .tmp-* names as locks, tombstones
+# and staging dirs: a name holding one would let them take another key's files for its own.
+case "$name" in *.lock* | *.flock* | *.tmp-*) echo "shared-build.sh: --name must not contain .lock, .flock or .tmp-: $name" >&2; exit 2 ;; esac
 lane=${ORCHESTRATE_LANE_ID:-${wt##*/}}
 poll=${SHARED_BUILD_POLL:-5} virt=0
 
@@ -186,13 +196,29 @@ lock_busy() {
   elif [[ "$p" =~ ^[0-9]+$ ]] && owner_alive "$p" "$s"; then
     return 0
   fi
-  # Remove it only while it is still the lock judged.
+  # Remove it only while it is still the lock judged, and holds nothing else (else leave it, and wait).
   read_owner
   [[ "$o_pid" == "$p" && "$o_start" == "$s" ]] || return 0
+  [[ -z "$(exec 9>&-; find "$lock" -mindepth 1 -maxdepth 1 ! -name owner 2>/dev/null)" ]] || return 0
   echo "shared-build.sh: breaking the stale build lock of $key (holder ${p:-unknown})" >&2
-  rm -f "$lock/owner" 9>&-
-  rmdir "$lock" 9>&- 2>/dev/null || return 0   # something else in it: leave it, and wait
+  bury || return 0
   return 1
+}
+# bury (with the flock held): rename $lock to a tombstone, $lock.dead.<pid>.<random>, in one step,
+# then remove the tombstone. A run killed between the two leaves a tombstone, which no run waits
+# on, never a pid-less $lock that blocks every run on the key for a minute (#538); the next flock
+# holder sweeps it (sweep).
+bury() {
+  local t="$lock.dead.$$.$RANDOM" d=${ORCHESTRATE_SHARED_BUILD_TEST_PAUSE:-} i
+  mv "$lock" "$t" 9>&- 2>/dev/null || return 1
+  if [[ -n "$d" ]]; then touch "$d/buried"; for ((i = 0; i < 100; i++)); do [[ -e "$d/go" ]] && break; sleep 0.1 9>&-; done; fi
+  rm -rf "$t" 9>&-
+}
+# sweep (on taking the flock): remove the tombstones of runs killed mid-bury. Every run holds the
+# flock while it buries, so a tombstone the flock holder sees is no live run's.
+sweep() {
+  local t
+  for t in "$lock".dead.*; do [[ ! -d "$t" ]] || rm -rf "$t" 9>&-; done
 }
 # take_dir (with the flock held): mkdir $lock; when it is there, judge it, and mkdir again at once
 # if it was gone or removed as dead.
@@ -210,19 +236,17 @@ lock_take() {
     ((rc <= 1)) || { echo "shared-build.sh: cannot lock $flockf (perl flock exit $rc)" >&2; exit 1; }
     ((rc == 0)) || return 1
     flocked=yes
+    sweep
   fi
   take_dir || return 1
   locked=yes
   if printf '%s\n%s\n%s\n' "$$" "$mystart" "$lane" >"$lock/owner" 2>/dev/null && own_lock; then return 0; fi
-  rm -f "$lock/owner" 9>&-; rmdir "$lock" 9>&- 2>/dev/null || true; locked=no; echo "shared-build.sh: could not write the owner of $lock" >&2; exit 1
+  bury || true; locked=no; echo "shared-build.sh: could not write the owner of $lock" >&2; exit 1
 }
-# lock_release (after the build, and in the EXIT trap): remove the directory while it is still this
-# run's; the kernel drops the flock when fd 9 closes.
+# lock_release (after the build, and in the EXIT trap): remove the directory (bury) while it is
+# still this run's; the kernel drops the flock when fd 9 closes.
 lock_release() {
-  if [[ "$locked" == yes ]] && own_lock; then
-    rm -f "$lock/owner" 9>&-
-    rmdir "$lock" 9>&- 2>/dev/null || true
-  fi
+  if [[ "$locked" == yes ]] && own_lock; then bury || true; fi
   locked=no flocked=no
   exec 9>&-
 }
