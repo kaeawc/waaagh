@@ -27,8 +27,20 @@
 # plus each PR's files only when --files is given. Closing issues come from the PR body there
 # ("Fixes #N"), not from issues linked by hand in the sidebar. =rest skips the GraphQL attempt,
 # =graphql never falls back. A refusal is remembered 12 hours (<state root>/gh-no-graphql).
+# Lock (#520): add and set run under a kernel flock on <state dir>/.lanes.flock (fd 9; the kernel
+# drops it when the run ends, SIGKILL included) and, holding it, the directory <state dir>/.lanes.lock
+# with the holder's pid and start time, which older copies (mkdir, rmdir over 5 minutes) still wait
+# on. Holding the flock, a run removes a .lanes.lock whose holder is dead (pid gone, or alive with
+# another start time) or that has no pid and is over 10 minutes old, after re-reading pid and start
+# just before the removal; only the flock holder judges or removes it, so two waiters never both
+# break it, and a live holder's lock is never broken, however long it holds it (a REST read with
+# --files can take minutes). Every child run while the lock is held gets fd 9 closed, so a gh read
+# left running by a killed holder never keeps the lock (models/lane-claim-lock). An older copy
+# does not see the flock and can overlap a new run between the new run's mkdir and its pid write;
+# it cannot break a new holder's lock (its rmdir fails on the non-empty dir), but nor can it clear
+# a dead new holder's, so it exits 4 until a new copy runs: update every copy together. Waits $ORCHESTRATE_LANE_CLAIM_WAIT seconds (default 30) for the lock, then exit 4.
 # Exit: 0 ok | 3 conflict | 4 the open PRs (check, add) or an issue (closed: the others are still
-#       printed) could not be read; no verdict, see gh-read.sh | 2 usage
+#       printed) could not be read; no verdict, see gh-read.sh; or lanes.tsv is locked | 2 usage
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
 case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esac
@@ -66,18 +78,88 @@ repo=$(orch_repo "$repo")
 state=$(orch_state_dir "$repo")
 lanes="$state/lanes.tsv"
 touch "$lanes"
-lock="$state/.lanes.lock"
-
-with_lock() { # serialize writers; a lock older than 5 minutes is a leftover
-  local i
-  for ((i = 0; i < 300; i++)); do
-    if mkdir "$lock" 2>/dev/null; then
-      trap 'rmdir "$lock" 2>/dev/null || true' EXIT
-      "$@"
-      return
+# The lock (see the header): the flock on $flockf (fd 9), then, holding it, the directory $lock with
+# files pid and start (the protocol of device-lock.sh's guard; approval-refresh.sh takes the same
+# flock). Every child run while it is held closes fd 9 (9>&-, or exec 9>&- first in a $(...)).
+lock="$state/.lanes.lock" flockf="$state/.lanes.flock" locked=no mystart="" o_pid="" o_start=""
+lock_wait=${ORCHESTRATE_LANE_CLAIM_WAIT:-30}
+case "$cmd" in add | set)
+  [[ "$lock_wait" =~ ^[0-9]+$ ]] && lock_wait=$((10#$lock_wait)) || { echo "lane-claim.sh: ORCHESTRATE_LANE_CLAIM_WAIT must be whole seconds" >&2; exit 2; } ;;
+esac
+flock_try() { perl -MFcntl=:flock -e 'open(my $f, ">&=", 9) or exit 2; flock($f, LOCK_EX|LOCK_NB) or exit 1'; }
+# proc_start PID: its start time (ps lstart, spaces squeezed), empty when it is gone.
+proc_start() { ps -o lstart= -p "$1" 2>/dev/null 9>&- | sed 's/^ *//; s/ *$//; s/  */ /g' 9>&- || true; }
+read_owner() {
+  o_pid="" o_start=""
+  { read -r o_pid <"$lock/pid"; } 2>/dev/null || true
+  { read -r o_start <"$lock/start"; } 2>/dev/null || true
+}
+own_lock() { read_owner; [[ "$o_pid" == "$$" && "$o_start" == "$mystart" ]]; }
+# owner_alive PID START: PID runs and, when START is known, still has that start time.
+owner_alive() {
+  kill -0 "$1" 2>/dev/null || ps -p "$1" >/dev/null 2>&1 9>&- || return 1
+  [[ -z "$2" || "$(exec 9>&-; proc_start "$1")" == "$2" ]]
+}
+# lock_busy (with the flock held): 0 while $lock is a live holder's, or pid-less and under 10
+# minutes old; 1 when it is gone or was just removed as dead, so the caller tries mkdir again.
+lock_busy() {
+  local p s
+  [[ -d "$lock" ]] || return 1
+  read_owner; p=$o_pid s=$o_start
+  if [[ -z "$p" ]]; then
+    [[ -n "$(exec 9>&-; find "$lock" -maxdepth 0 -mmin +10 2>/dev/null)" ]] || return 0
+  elif [[ "$p" =~ ^[0-9]+$ ]] && owner_alive "$p" "$s"; then
+    return 0
+  fi
+  # Remove it only while it is still the lock judged.
+  read_owner
+  [[ "$o_pid" == "$p" && "$o_start" == "$s" ]] || return 0
+  echo "lane-claim.sh: removing $lock, a lock whose holder is gone${p:+ (pid $p)}" >&2
+  rm -f "$lock/pid" "$lock/start" 9>&-
+  rmdir "$lock" 9>&- 2>/dev/null || return 0   # something else in it: leave it, and wait
+  return 1
+}
+# unlock (the EXIT trap): remove the directory while it is still this run's; the kernel drops the
+# flock when fd 9 closes.
+unlock() {
+  if [[ "$locked" == yes ]] && own_lock; then
+    rm -f "$lock/pid" "$lock/start" 9>&-
+    rmdir "$lock" 9>&- 2>/dev/null || true
+  fi
+  locked=no
+  exec 9>&-
+}
+# take_dir (with the flock held): mkdir $lock; when it is there, judge it, and mkdir again at once
+# if it was gone or removed as dead.
+take_dir() {
+  mkdir "$lock" 9>&- 2>/dev/null && return 0
+  lock_busy && return 1
+  mkdir "$lock" 9>&- 2>/dev/null
+}
+with_lock() { # serialize writers
+  local i rc flocked=no
+  mystart=$(proc_start $$)
+  { exec 9>>"$flockf"; } 2>/dev/null || { echo "lane-claim.sh: cannot open $flockf" >&2; exit 4; }
+  trap unlock EXIT
+  for ((i = 0; i <= lock_wait * 10; i++)); do
+    if [[ "$flocked" == no ]]; then
+      rc=0; flock_try || rc=$?
+      ((rc <= 1)) || { echo "lane-claim.sh: cannot lock $flockf (perl flock exit $rc)" >&2; exit 4; }
+      ((rc == 1)) || flocked=yes
     fi
-    [[ -z "$(find "$lock" -maxdepth 0 -mmin +5 2>/dev/null)" ]] || rmdir "$lock" 2>/dev/null || true
-    sleep 0.1
+    if [[ "$flocked" == yes ]]; then
+      if take_dir; then
+        locked=yes
+        # start first: a run killed before its pid write leaves a pid-less lock, judged by age.
+        if { printf '%s\n' "$mystart" >"$lock/start" && printf '%s\n' "$$" >"$lock/pid"; } 2>/dev/null && own_lock; then
+          "$@"
+          return
+        fi
+        rm -f "$lock/pid" "$lock/start" 9>&-; rmdir "$lock" 9>&- 2>/dev/null || true
+        echo "lane-claim.sh: could not write the owner of $lock" >&2; exit 4
+      fi
+    fi
+    ((i == lock_wait * 10)) || sleep 0.1 9>&-
   done
   echo "lane-claim.sh: lanes.tsv is locked" >&2; exit 4
 }
@@ -121,7 +203,8 @@ conflicts() {
 
 check_and() {
   local c
-  c=$(conflicts)
+  # exec 9>&- first: this subshell and the gh reads it runs must not keep the lock (see with_lock).
+  c=$(exec 9>&-; conflicts)
   if [[ "$c" == unreadable ]]; then echo "unverified: open PRs could not be read; not starting"; exit 4; fi
   if [[ -n "$c" ]]; then printf '%s\n' "$c"; exit 3; fi
   "$@"
@@ -135,8 +218,8 @@ append() {
 }
 set_status() {
   awk -F'\t' -v OFS='\t' -v wt="$worktree" -v st="$status" '$1 == wt { $NF = st; hit = 1 } { print }
-    END { if (!hit) exit 3 }' "$lanes" >"$lanes.tmp" || { rm -f "$lanes.tmp"; echo "no lane $worktree"; exit 3; }
-  mv "$lanes.tmp" "$lanes"
+    END { if (!hit) exit 3 }' "$lanes" >"$lanes.tmp" 9>&- || { rm -f "$lanes.tmp" 9>&-; echo "no lane $worktree"; exit 3; }
+  mv "$lanes.tmp" "$lanes" 9>&-
   echo "lane $worktree: $status"
 }
 
