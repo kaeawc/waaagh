@@ -31,8 +31,8 @@ start with a `- ` or `* ` bullet; the key is case-sensitive. An empty reason, or
 Every script under `skills/orchestrate/scripts/` that takes a lock has a row in `coverage.tsv` or
 a reason here. None of the six of #507 reused a modelled protocol (none took a flock, none
 compared a start time or a token on its lock), so each has its own small model; `gh-budget.sh`
-has none, for the reason below. `hold.sh` has since taken the flock protocol of `device-lock.sh`
-(#522), and its model was updated with it.
+has none, for the reason below. `hold.sh` (#522) and `shared-build.sh` (#523) have since taken the
+flock protocol of `device-lock.sh`, and their models were updated with it.
 
 | Script | Lock | Model |
 |---|---|---|
@@ -41,7 +41,7 @@ has none, for the reason below. `hold.sh` has since taken the flock protocol of 
 | `device-lock.sh` | `<path>.flock`, `<path>.guard` | `device-lock/` |
 | `lane-claim.sh` | `.lanes.lock` (mkdir, rmdir over 5 min) | `lane-claim-lock/` |
 | `hold.sh` | `holds.flock` (flock), then `holds.lock` (mkdir, owner pid and start) | `hold-lock/` |
-| `shared-build.sh` | `<key>.lock` (mkdir, owner file) | `shared-build-lock/` |
+| `shared-build.sh` | `<key>.flock` (flock), then `<key>.lock` (mkdir, owner pid and start) | `shared-build-lock/` |
 | `_slots.sh` | `POOL/.lock` and the slot dirs | `slots-lock/` |
 | `pr-merge.sh` | `locks/sensitive-*` | `merge-sensitive-lock/` |
 | `gh-budget.sh` | `gh-budget/lock` | none: best effort by design (below) |
@@ -54,7 +54,7 @@ pacing hints: the per-priority `last-<resource>-<prio>` slot time and a decremen
 or a lost update spaces two calls closer than planned or miscounts one call until the next
 refresh. GitHub's own limit, and this script's 403/429 handling, remain the bound. Its break
 (`rm -rf` after a failed `kill -0`) and its release (`rm -rf` by path, with no owner check) have the
-same races as `shared-build.sh`'s. Those races cost a mis-spaced call here, not a double build or
+same races `shared-build.sh`'s had before #523. Those races cost a mis-spaced call here, not a double build or
 a double merge.
 
 ## mkdir-lock
@@ -263,16 +263,33 @@ and an older copy (no flock), which can overlap a new run, and whose `holds.lock
 
 ### shared-build-lock
 
-`SharedBuildLock.tla`: `lock_take` and `lock_release` of `shared-build.sh`. The lock is
-`<key>.lock` with an owner file (pid, at, lane). It is stale when the pid fails `kill -0`, the at is
-over `MAX_AGE`, or the pid is empty and the dir is over 1 min old. A stale lock is moved to a
-tombstone and removed with no compare, then mkdir again. The release removes it by path when
-line 1 is `$$`.
+`SharedBuildLock.tla`: `lock_take` and `lock_release` of `shared-build.sh`, as fixed by #523. The
+lock is a kernel flock on `<key>.flock` and, held under it, the directory `<key>.lock` with an
+owner file (pid, start time, lane; older copies wait on the directory). Both are held for the whole
+build, and the build command runs with fd 9 closed. A run that holds the flock and finds the
+directory judges it the way `device-lock.sh` judges its guard (the protocol of `DeviceLock_flock.cfg`,
+and of `lane-claim-lock/` and `hold-lock/`): busy while the pid lives with the same start time, or
+while it has no pid and is under 1 minute old; else it re-reads pid and start, removes the
+directory only when they are unchanged, and runs mkdir again at once. Only the flock holder judges
+or removes, so two waiters never both break it (race A), and a waiter never acts on a pid read
+before the lock changed hands (race B): while a live lane builds, nobody else holds the flock, so
+nobody judges. A live holder's lock is never broken, however long its build runs (the old 2-hour
+`ORCHESTRATE_SHARED_BUILD_MAX_AGE` break is gone; waiters exit 75 at `--wait`). The release removes
+the directory only while its pid and start are the run's own. A build left running by a killed lane
+never keeps the flock (the question of `FlockLock_inherit_orphan.cfg`; tested in
+`shared-build.bats`, not modelled here). Before the fix (#507), `SharedBuildLock.cfg` failed
+MutualExclusion in 13 states and `SharedBuildLock_nodeath.cfg` in 14; putting the old logic back
+into this model (no flock, no re-read) fails MutualExclusion in both again (17 and 18 states). Not
+modelled: PID reuse (the start time compare of `device-lock/`), the finished-build check (it only
+ends a run early), and an older copy (no flock), which reads the new owner's line 2 (a start time)
+as no build start, so it breaks a new holder's lock only when its pid is gone, but can still race
+another older copy as before. Every configuration takes a second or less with one worker.
 
 | Configuration | Question | Result |
 |---|---|---|
-| `SharedBuildLock.cfg` | deaths, any leftover lock, no stall | MutualExclusion violated, 13 states: two waiters judge a dead run's lock stale. The first moves it away and takes the path, then the second's `mv` removes that new lock |
-| `SharedBuildLock_nodeath.cfg` | nobody killed, lock free at the start | MutualExclusion violated, 14 states: a waiter reads the holder's pid, the holder releases and exits, a third lane takes the lock, and the waiter's `kill -0` verdict on the gone pid removes it |
+| `SharedBuildLock.cfg` | deaths, a dead run's lock (with or without its pid) at the start, no stall | passes MutualExclusion, NoLiveBreak and DeadHolderReclaimable (12,626 distinct states) |
+| `SharedBuildLock_nodeath.cfg` | nobody killed, lock free at the start | passes MutualExclusion and NoLiveBreak (68 distinct states) |
+| `SharedBuildLock_noflock.cfg` | the same break with the directory alone (`Flock = FALSE`), nobody killed | NoLiveBreak violated, 14 states: two waiters both judge the dead lock and re-read it unchanged; the first removes it and takes the path, then the second removes that new lock (race A of #523) |
 
 ### slots-lock
 
