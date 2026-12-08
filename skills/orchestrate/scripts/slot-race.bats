@@ -326,3 +326,58 @@ let_through() { touch "$T/$1/lockmv.go" "$T/$1/lockbreak.go"; }
   [ "$status" -eq 0 ]
   [ "$(cat "$ORCHESTRATE_SLOT_DIR/gate/.lock/pid")" = 999999 ]
 }
+
+# tombs: how many pool lock tombstones (.lock.dead.*) the gate pool holds.
+tombs() { find "$ORCHESTRATE_SLOT_DIR/gate" -maxdepth 1 -name '.lock.dead.*' | wc -l | tr -d ' '; }
+# paused_try DIR: slot_try of the gate pool in a background shell (pid in $a) that pauses at bury,
+# marking DIR/bury.reached, and waits there for DIR/bury.go.
+paused_try() {
+  SLOT_TEST_PAUSE="bury:$1" bash -c 'source "$1/_slots.sh"; slot_try gate 1 $$ unit' _ "$SCRIPTS" >/dev/null 2>&1 3>&- &
+  a=$!
+  await "[ -e '$1/bury.reached' ]"
+}
+
+@test "a process killed between the rename and the removal of the pool lock blocks nobody (#531)" {
+  source "$SCRIPTS/_slots.sh"
+  pool="$ORCHESTRATE_SLOT_DIR/gate"
+  # Paused mid-release, alive: it holds the flock, so a waiter neither takes the lock nor sweeps
+  # its tombstone.
+  paused_try "$T/a"
+  run slot_try gate 1 "$$" unit
+  [ "$status" -eq 1 ]
+  [ "$(tombs)" -eq 1 ]
+  # Killed there: the pool lock is gone already; the next slot_try takes it at once (not after a
+  # minute), sweeps the tombstone, and the killed process's slot.
+  kill -9 "$a"
+  wait "$a" || true
+  [ ! -e "$pool/.lock" ]
+  run slot_try gate 1 "$$" unit
+  [ "$status" -eq 0 ]
+  [ "$output" = "$pool/slot-1" ]
+  [ "$(tombs)" -eq 0 ]
+  [ ! -e "$pool/.lock" ]
+  slot_release "$pool/slot-1" "$$"
+  # Killed mid-break of a dead holder's pool lock: the same.
+  mkdir "$pool/.lock"
+  dead_pid >"$pool/.lock/pid"
+  paused_try "$T/b"
+  kill -9 "$a"
+  wait "$a" || true
+  [ ! -e "$pool/.lock" ]
+  [ "$(tombs)" -eq 1 ]
+  run slot_try gate 1 "$$" unit
+  [ "$status" -eq 0 ]
+  [ "$(tombs)" -eq 0 ]
+}
+
+@test "a dead holder's pool lock with something else in it is left alone (#531)" {
+  source "$SCRIPTS/_slots.sh"
+  pool="$ORCHESTRATE_SLOT_DIR/gate"
+  mkdir -p "$pool/.lock"
+  dead_pid >"$pool/.lock/pid"
+  touch "$pool/.lock/other"
+  run slot_try gate 1 "$$" unit
+  [ "$status" -eq 1 ]
+  [ -f "$pool/.lock/other" ]
+  [ ! -e "$pool/slot-1" ]
+}

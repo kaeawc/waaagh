@@ -44,7 +44,8 @@ slot_live() {
 # both break it and a verdict on a lock that changed hands is never acted on. The directory is
 # stale when its pid is gone, or alive with another start time; a pid without a start time (an
 # older copy's lock) or no pid at all, when it is also over a minute old. A live holder with a
-# start time is never broken. The kernel drops the flock when its process ends, SIGKILL included;
+# start time is never broken. The directory is released, and broken, by renaming it to a tombstone
+# first (slot_lock_bury, #531). The kernel drops the flock when its process ends, SIGKILL included;
 # slot_unlock closes fd 8 before slot_try returns, so no wrapper's command ever holds it.
 slot_flock_try() { perl -MFcntl=:flock -e 'open(my $f, ">&=", 8) or exit 2; flock($f, LOCK_EX|LOCK_NB) or exit 1'; }
 
@@ -64,13 +65,31 @@ slot_lock_busy() {
   elif ! [[ "$p" =~ ^[0-9]+$ ]]; then
     [[ -n "$(find "$lock" -maxdepth 0 -mmin +1 2>/dev/null)" ]] || return 0
   fi
-  # Remove it only while it is still the lock judged.
+  # Remove it only while it is still the lock judged, and holds nothing else (else leave it, and wait).
   p2=$(sed -n 1p "$lock/pid" 2>/dev/null || true) s2=$(sed -n 1p "$lock/start" 2>/dev/null || true)
   [[ "$p2" == "$p" && "$s2" == "$s" ]] || return 0
+  [[ -z "$(find "$lock" -mindepth 1 -maxdepth 1 ! -name pid ! -name start 2>/dev/null)" ]] || return 0
   slot_pause lockbreak
-  rm -f "$lock/pid" "$lock/start"
-  rmdir "$lock" 2>/dev/null || return 0 # something else in it: leave it, and wait
+  slot_lock_bury "$lock" || return 0
   return 1
+}
+
+# slot_lock_bury LOCKDIR (with the flock held): rename the lock dir to a tombstone,
+# LOCKDIR.dead.<pid>.<random>, in one step, then remove the tombstone. A process killed between the
+# two leaves a tombstone, which nobody waits on, never a pid-less lock that blocks every wrapper for
+# a minute (#531); the next flock holder sweeps it (slot_lock_sweep).
+slot_lock_bury() {
+  local t="$1.dead.${slot_me:-$$}.$RANDOM"
+  mv "$1" "$t" 2>/dev/null || return 1
+  slot_pause bury
+  rm -rf "$t"
+}
+
+# slot_lock_sweep LOCKDIR (on taking the flock): remove the tombstones of processes killed mid-bury.
+# Every process holds the flock while it buries, so a tombstone the flock holder sees is no live one's.
+slot_lock_sweep() {
+  local t
+  for t in "$1".dead.*; do [[ ! -d "$t" ]] || rm -rf "$t"; done
 }
 
 # slot_lock POOLDIR: take the pool's sweep/claim lock (about 1 s of tries); 1 if still busy (fd 8
@@ -85,13 +104,13 @@ slot_lock() {
     if [[ "$flocked" == no ]]; then
       rc=0; slot_flock_try || rc=$?
       ((rc <= 1)) || break
-      ((rc == 1)) || flocked=yes
+      ((rc == 1)) || { flocked=yes; slot_lock_sweep "$lock"; }
     fi
     if [[ "$flocked" == yes ]]; then
       if mkdir "$lock" 2>/dev/null; then
         # start first: a process killed before its pid write leaves a pid-less lock, judged by age.
         { printf '%s\n' "$slot_mystart" >"$lock/start" && printf '%s\n' "$slot_me" >"$lock/pid"; } 2>/dev/null && return 0
-        rm -f "$lock/pid" "$lock/start"; rmdir "$lock" 2>/dev/null || true
+        slot_lock_bury "$lock" || true
         break
       fi
       slot_lock_busy "$lock" || continue
@@ -108,10 +127,7 @@ slot_unlock() {
   local lock="$1/.lock"
   local p s
   p=$(sed -n 1p "$lock/pid" 2>/dev/null || true) s=$(sed -n 1p "$lock/start" 2>/dev/null || true)
-  if [[ -n "${slot_me:-}" && "$p" == "$slot_me" && "$s" == "${slot_mystart:-}" ]]; then
-    rm -f "$lock/pid" "$lock/start"
-    rmdir "$lock" 2>/dev/null || true
-  fi
+  if [[ -n "${slot_me:-}" && "$p" == "$slot_me" && "$s" == "${slot_mystart:-}" ]]; then slot_lock_bury "$lock" || true; fi
   exec 8>&- # the kernel drops the flock
 }
 
@@ -227,7 +243,8 @@ slot_release() {
 # DIR/POINT.reached and, unless nowait, wait (bounded, 10 s) for DIR/POINT.go.
 # Points: sweep (stale verdict made, before the move), claim (slot dir made, before the holder),
 # lockwait (pool lock found busy; never waits), lockbreak (the flock holder judged the pool lock
-# dir dead and re-read it, before the removal).
+# dir dead and re-read it, before the removal), bury (the pool lock dir renamed to its tombstone,
+# before the tombstone's removal).
 slot_pause() {
   local spec=${SLOT_TEST_PAUSE:-} _
   [[ "$spec" == *:* && ",${spec%%:*}," == *",$1,"* ]] || return 0

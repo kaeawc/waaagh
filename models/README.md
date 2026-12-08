@@ -245,14 +245,23 @@ MutualExclusion in both again (18 and 13 states). Not modelled: PID reuse (the s
 `rmdir` fails on a new holder's non-empty `.lanes.lock`, so it cannot break one, but it also cannot
 clear a dead new holder's and exits 4 until a new copy runs (the mixed-version residual of
 `ApprovalRefreshFlock_mixed.cfg` and `_stall.cfg`). Every configuration takes a second or less with
-one worker.
+one worker. #531 splits the removal (the release's and the break's) into its two steps, with a
+kill possible between them: `Tomb = TRUE` is the script, a rename to a tombstone
+`.lanes.lock.dead.*` (the path is free at once), then its removal, and the next flock holder
+sweeps the tombstones left; `Tomb = FALSE` is the release before it, `rm -f pid start`, then
+`rmdir`. NoStrandedLock: the dir at the path is never one whose removal a kill cut in half (a
+pid-less dir that every run waits on, exit 4, for 10 minutes; DeadHolderReclaimable allows a
+pid-less dir under 10 minutes, as it must for a run killed before its pid write, so it did not
+see this). NoLiveSweep: a sweep never removes a live run's tombstone. An older copy does not know
+tombstones: it ignores them, and its own release is still the two steps.
 
 | Configuration | Question | Result |
 |---|---|---|
-| `LaneClaimLock.cfg` | deaths, a dead run's lock (with or without its pid) at the start, no holder over 10 min | passes MutualExclusion, NoLiveBreak and DeadHolderReclaimable (12,626 distinct states) |
-| `LaneClaimLock_nodeath.cfg` | nobody killed, no holder over 10 min | passes (68 distinct states) |
-| `LaneClaimLock_stall.cfg` | a live holder runs over 5 (and 10) minutes (it reads every open PR through gh-budget.sh's pacing) | passes MutualExclusion and NoLiveBreak (104 distinct states) |
-| `LaneClaimLock_noflock.cfg` | the same break with the directory alone (`Flock = FALSE`), nobody killed | NoLiveBreak violated, 14 states: two waiters both judge the dead lock and re-read it unchanged; the first removes it and takes the path, then the second removes that new lock (the race of #520) |
+| `LaneClaimLock.cfg` | deaths, a dead run's lock (with or without its pid) at the start, no holder over 10 min | passes MutualExclusion, NoLiveBreak, DeadHolderReclaimable, NoStrandedLock and NoLiveSweep (14,333 distinct states) |
+| `LaneClaimLock_nodeath.cfg` | nobody killed, no holder over 10 min | passes (80 distinct states) |
+| `LaneClaimLock_stall.cfg` | a live holder runs over 5 (and 10) minutes (it reads every open PR through gh-budget.sh's pacing) | passes MutualExclusion and NoLiveBreak (116 distinct states) |
+| `LaneClaimLock_twostep.cfg` | the release before #531 (`Tomb = FALSE`), deaths, the lock free at the start | NoStrandedLock violated, 7 states: a run removes its pid and start and is killed before its `rmdir` |
+| `LaneClaimLock_noflock.cfg` | the same break with the directory alone (`Flock = FALSE`), nobody killed | NoLiveBreak violated, 15 states: two waiters both judge the dead lock and re-read it unchanged; the first removes it and takes the path, then the second removes that new lock (the race of #520) |
 
 ### hold-lock
 
@@ -270,15 +279,18 @@ releases a hold only when the PR's row is still the one it judged. Before the fi
 DeadHolderReclaimable in 3. Not modelled: PID reuse (the start time compare of `device-lock/`),
 and an older copy (no flock), which can overlap a new run, and whose `holds.lock` held over
 10 minutes is taken for dead: the mixed-version residual of `ApprovalRefreshFlock_mixed.cfg` and
-`_stall.cfg`. Every configuration takes 5 s or less with one worker.
+`_stall.cfg`. Every configuration takes 7 s or less with one worker. The removal is split as in
+`lane-claim-lock/` (#531): `Tomb`, the tombstone `holds.lock.dead.*`, NoStrandedLock and
+NoLiveSweep.
 
 | Configuration | Question | Result |
 |---|---|---|
-| `HoldLock.cfg` | every role, starting hold and leftover lock (none, a dead holder's with or without its pid), deaths | passes MutualExclusion (686,951 distinct states) |
-| `HoldLock_release.cfg` | nobody killed: does `check --release` release only a hold whose condition is met? | passes (7,613 distinct states); with the old `release_one` (any row of the PR is released) ReleasesOnlyMet fails |
-| `HoldLock_wedge.cfg` | deaths, a dead holder's lock at the start: does a run ever exit 4 when no live process holds the lock? | passes DeadHolderReclaimable (16,054 distinct states) |
-| `HoldLock_break.cfg` | the stale break with deaths and three waiters at a dead holder's lock | passes MutualExclusion, NoLiveBreak, ReleasesOnlyMet and DeadHolderReclaimable (467,302 distinct states) |
-| `HoldLock_noflock.cfg` | the same break with the directory alone (`Flock = FALSE`), nobody killed | NoLiveBreak violated, 14 states: two waiters both judge the dead lock and re-read it unchanged; the first removes it and takes the path, then the second removes that new lock (the race of #520 and #523) |
+| `HoldLock.cfg` | every role, starting hold and leftover lock (none, a dead holder's with or without its pid), deaths | passes MutualExclusion (786,830 distinct states) |
+| `HoldLock_release.cfg` | nobody killed: does `check --release` release only a hold whose condition is met? | passes (8,627 distinct states); with the old `release_one` (any row of the PR is released) ReleasesOnlyMet fails |
+| `HoldLock_wedge.cfg` | deaths, a dead holder's lock at the start: does a run ever exit 4 when no live process holds the lock? | passes DeadHolderReclaimable, NoStrandedLock and NoLiveSweep (18,164 distinct states) |
+| `HoldLock_break.cfg` | the stale break with deaths and three waiters at a dead holder's lock | passes MutualExclusion, NoLiveBreak, ReleasesOnlyMet, DeadHolderReclaimable, NoStrandedLock and NoLiveSweep (538,117 distinct states) |
+| `HoldLock_twostep.cfg` | the release before #531 (`Tomb = FALSE`), deaths, the lock free at the start | NoStrandedLock violated, 7 states: a run removes its pid and start and is killed before its `rmdir` |
+| `HoldLock_noflock.cfg` | the same break with the directory alone (`Flock = FALSE`), nobody killed | NoLiveBreak violated, 15 states: two waiters both judge the dead lock and re-read it unchanged; the first removes it and takes the path, then the second removes that new lock (the race of #520 and #523) |
 
 ### shared-build-lock
 
@@ -325,16 +337,19 @@ its `mv` are still separate steps: they are safe because every process that make
 dir holds the flock, and `slot_release` removes only its own live claim, which no sweep judges
 stale. Not modelled: older copies (no flock; a lock with a pid and no start, which the new code
 breaks by age, over 1 min, as the old code did). With `Flock = FALSE` the flock excludes nobody:
-the directory alone (evidence).
+the directory alone (evidence). The pool lock's removal is split as in `lane-claim-lock/` (#531):
+`Tomb`, the tombstone `POOL/.lock.dead.*`, NoStrandedLock (here a pid-less dir waited on for a
+minute) and NoLiveSweep.
 
 | Configuration | Question | Result |
 |---|---|---|
-| `SlotsLock.cfg` | deaths, a dead wrapper's lock (with or without its pid) and slot at the start | passes SlotExclusion, PoolLockExclusion and NoLiveBreak (242,002 distinct states, about 3 s). Before #524 (no flock, no re-read) SlotExclusion failed in 26 states: two processes held the pool lock, both judged the dead slot stale, and the second swept the first's new claim. With `Flock = FALSE` and the re-read it still fails (NoLiveBreak in 14 states, SlotExclusion in 32) |
-| `SlotsLock_clean.cfg` | nothing left at the start, deaths | passes the same three (37,341 distinct states). Before #524 SlotExclusion failed in 31 states; with `Flock = FALSE` it fails in 39 (NoLiveBreak in 18) |
-| `SlotsLock_nodeath.cfg` | nobody killed: is the pool lock exclusive, and is a live holder's never broken? | passes (2,327 distinct states). Before #524 PoolLockExclusion failed in 18 states (an out-of-date `kill -0` verdict); with no flock and no re-read it fails in 23. The re-read alone (no flock) also passes here, since a pid read can go stale only when its holder released |
-| `SlotsLock_nodeath_slot.cfg` | nobody killed: is the slot exclusive? | passes (2,327 distinct states): with no stale slot, the slot's own mkdir keeps it exclusive |
-| `SlotsLock_deadslot.cfg` | a killed wrapper's slot at the start, nobody else killed | passes (2,354 distinct states): the first lock holder sweeps it |
-| `SlotsLock_noflock.cfg` | the same lock with the directory alone (`Flock = FALSE`), a dead wrapper's lock and slot, nobody else killed | SlotExclusion violated, 32 states: two waiters both judge the dead lock and re-read it unchanged; the first removes it and takes the path, the second removes that new lock, both judge the dead slot stale, and the second's `mv` moves the first's live claim |
+| `SlotsLock.cfg` | deaths, a dead wrapper's lock (with or without its pid) and slot at the start | passes SlotExclusion, PoolLockExclusion, NoLiveBreak, NoStrandedLock and NoLiveSweep (277,054 distinct states, about 3 s). Before #524 (no flock, no re-read) SlotExclusion failed in 26 states: two processes held the pool lock, both judged the dead slot stale, and the second swept the first's new claim. With `Flock = FALSE` and the re-read it still fails (NoLiveBreak in 14 states, SlotExclusion in 32) |
+| `SlotsLock_clean.cfg` | nothing left at the start, deaths | passes the same five (42,771 distinct states). Before #524 SlotExclusion failed in 31 states; with `Flock = FALSE` it fails in 39 (NoLiveBreak in 18) |
+| `SlotsLock_nodeath.cfg` | nobody killed: is the pool lock exclusive, and is a live holder's never broken? | passes (2,558 distinct states). Before #524 PoolLockExclusion failed in 18 states (an out-of-date `kill -0` verdict); with no flock and no re-read it fails in 23. The re-read alone (no flock) also passes here, since a pid read can go stale only when its holder released |
+| `SlotsLock_nodeath_slot.cfg` | nobody killed: is the slot exclusive? | passes (2,558 distinct states): with no stale slot, the slot's own mkdir keeps it exclusive |
+| `SlotsLock_deadslot.cfg` | a killed wrapper's slot at the start, nobody else killed | passes (2,585 distinct states): the first lock holder sweeps it |
+| `SlotsLock_twostep.cfg` | the pool lock's release before #531 (`Tomb = FALSE`), deaths, nothing left at the start | NoStrandedLock violated, 11 states: a process removes the pool lock's pid and start and is killed before its `rmdir` |
+| `SlotsLock_noflock.cfg` | the same lock with the directory alone (`Flock = FALSE`), a dead wrapper's lock and slot, nobody else killed | SlotExclusion violated, 35 states: two waiters both judge the dead lock and re-read it unchanged; the first removes it and takes the path, the second removes that new lock, both judge the dead slot stale, and the second's `mv` moves the first's live claim |
 
 With the flock on, `NoLiveBreak` holds by construction: only the flock holder judges, and a live holder keeps the flock, so the passing configurations do not exercise the live-holder, start-time and re-read logic. Only `SlotsLock_noflock.cfg` exercises it (review of #524).
 

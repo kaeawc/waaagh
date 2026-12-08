@@ -174,6 +174,77 @@ h() { "$SCRIPTS/hold.sh" "$1" --repo o/r "${@:2}"; }
   [ "$(grep -c '^1[234] until:owner' "$ST/holds")" -eq 3 ]
 }
 
+# tombs: how many tombstones (holds.lock.dead.*) are left in the state dir. paused: wait (10 s at
+# most) for the hold.sh run paused by ORCHESTRATE_HOLD_TEST_PAUSE=$BATS_TEST_TMPDIR/p mid-bury.
+tombs() { find "$ST" -maxdepth 1 -name 'holds.lock.dead.*' | wc -l | tr -d ' '; }
+paused() {
+  local i
+  for ((i = 0; i < 100; i++)); do [ -e "$BATS_TEST_TMPDIR/p/buried" ] && return 0; sleep 0.1; done
+  return 1
+}
+
+@test "a run killed between the rename and the removal of its release, or of a break, blocks nobody (#531)" {
+  mkdir "$BATS_TEST_TMPDIR/p"
+  ORCHESTRATE_HOLD_TEST_PAUSE="$BATS_TEST_TMPDIR/p" "$SCRIPTS/hold.sh" add --repo o/r --pr 12 --until owner >/dev/null 2>&1 3>&- &
+  a=$!
+  paused
+  kill -9 "$a"
+  wait "$a" || true
+  # Killed mid-release: holds.lock is gone already, only its tombstone is left.
+  [ ! -e "$ST/holds.lock" ]
+  [ "$(tombs)" -eq 1 ]
+  # The next add takes the lock at once (not exit 4 after 5 s, for 10 minutes), and sweeps it.
+  SECONDS=0
+  run h add --pr 13 --until owner
+  [ "$status" -eq 0 ]
+  [ "$SECONDS" -lt 3 ]
+  [ "$(tombs)" -eq 0 ]
+  [ ! -e "$ST/holds.lock" ]
+  # Killed mid-break of a dead holder's lock: the same.
+  rm -f "$BATS_TEST_TMPDIR/p/buried"
+  sh -c 'exit 0' &
+  dead=$!
+  wait "$dead"
+  mkdir "$ST/holds.lock"
+  echo "$dead" >"$ST/holds.lock/pid"
+  ORCHESTRATE_HOLD_TEST_PAUSE="$BATS_TEST_TMPDIR/p" "$SCRIPTS/hold.sh" add --repo o/r --pr 14 --until owner >/dev/null 2>&1 3>&- &
+  a=$!
+  paused
+  kill -9 "$a"
+  wait "$a" || true
+  [ ! -e "$ST/holds.lock" ]
+  [ "$(tombs)" -eq 1 ]
+  run h add --pr 15 --until owner
+  [ "$status" -eq 0 ]
+  [ "$(tombs)" -eq 0 ]
+  [ "$(grep -c '^1[235] until:owner' "$ST/holds")" -eq 3 ]
+}
+
+@test "a live run mid-release keeps its tombstone; a dead holder's lock with something else in it is left alone (#531)" {
+  mkdir "$BATS_TEST_TMPDIR/p"
+  ORCHESTRATE_HOLD_TEST_PAUSE="$BATS_TEST_TMPDIR/p" "$SCRIPTS/hold.sh" add --repo o/r --pr 12 --until owner >/dev/null 2>&1 3>&- &
+  a=$!
+  paused
+  # It holds the flock while it buries: the next run waits (exit 4) and sweeps nothing.
+  run h add --pr 13 --until owner
+  [ "$status" -eq 4 ]
+  [ "$(tombs)" -eq 1 ]
+  touch "$BATS_TEST_TMPDIR/p/go"
+  wait "$a"
+  [ "$(tombs)" -eq 0 ]
+  [ ! -e "$ST/holds.lock" ]
+  sh -c 'exit 0' &
+  dead=$!
+  wait "$dead"
+  mkdir "$ST/holds.lock"
+  echo "$dead" >"$ST/holds.lock/pid"
+  touch "$ST/holds.lock/other"
+  run h add --pr 14 --until owner
+  [ "$status" -eq 4 ]
+  [ -f "$ST/holds.lock/other" ]
+  [ "$(grep -c '^1[34] ' "$ST/holds" || true)" -eq 0 ]
+}
+
 @test "stale names holds past --hours, and every hold of unknown age, with its reason" {
   printf '1 until:device-recheck since:2026-09-26T03:00:00Z device recheck on the Duo\n2 until:main-green since:2026-09-27T10:00:00Z main\n3 old free text\n' >"$ST/holds"
   run h stale
