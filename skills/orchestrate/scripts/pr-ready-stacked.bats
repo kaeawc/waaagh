@@ -164,3 +164,45 @@ prs_calls() { grep -c '^api repos/o/r/pulls?head=' "$FX/calls" || true; }
   [ "$(row 7)" = $'READY\t-' ]
   [ "$(grep -c '^api repos/o/r\( --include\)\?$' "$FX/calls" || true)" -eq 0 ]
 }
+
+MERGED_BASE='[{"number":5,"state":"closed","merged_at":"2026-12-01T00:00:00Z","head":{"sha":"aaa"},"base":{"ref":"main"},"closed_at":"2026-12-01T00:00:00Z"}]'
+
+@test "a WAIT row that becomes a stacked BLOCK prints no threads= (its threads were never read)" {
+  echo "$MERGED_BASE" >"$FX/base-prs.json"
+  { pr_fixture_row 7 me false false MERGEABLE "$OKC" '[]' '{"baseRefName":"feat"}'
+    pr_fixture_row 8 me false false UNKNOWN "$OKC" '[]' '{"baseRefName":"feat"}'; } | jq -s . >"$FX/prs.json"
+  ready --base feat
+  [ "$(row 8)" = $'BLOCK\tbase-merged:#5 base=feat retarget: gh pr edit 8 --base main mergeable=UNKNOWN' ]
+  ready --base feat --no-threads
+  [[ "$(row 8)" != *threads=* ]]
+}
+
+@test "a WAIT-only pass on a finished base BLOCKs without threads=unknown" {
+  echo "$MERGED_BASE" >"$FX/base-prs.json"
+  pr_fixture_row 8 me false false UNKNOWN "$OKC" '[]' '{"baseRefName":"feat"}' | jq -s . >"$FX/prs.json"
+  ready --base feat
+  [[ "$(row 8)" == BLOCK* ]]
+  [[ "$(row 8)" != *threads=* ]]
+}
+
+@test "a held PR alone on a finished base is not ready-but-skipped, and stays held" {
+  echo "$MERGED_BASE" >"$FX/base-prs.json"
+  pr_fixture_row 7 me false false MERGEABLE "$OKC" '[{"name":"hold"}]' '{"baseRefName":"feat"}' | jq -s . >"$FX/prs.json"
+  ready --base feat
+  [ "$status" -eq 0 ]
+  [[ "$(row 7)" == SKIP* ]]
+  [[ "$output" != *ready-but-skipped* ]]
+  [ "$(prs_calls)" -eq 1 ]
+}
+
+@test "pin: a held PR on a live base is still ready-but-skipped" {
+  pr_fixture_row 7 me false false MERGEABLE "$OKC" '[{"name":"hold"}]' '{"baseRefName":"feat"}' | jq -s . >"$FX/prs.json"
+  ready --base feat
+  [[ "$output" == *ready-but-skipped=1* ]]
+}
+
+@test "pin: an ordinary stacked BLOCK on a READY row is unchanged, with no threads= next to it" {
+  echo "$MERGED_BASE" >"$FX/base-prs.json"
+  ready --base feat
+  [ "$(row 7)" = $'BLOCK\tbase-merged:#5 base=feat retarget: gh pr edit 7 --base main' ]
+}

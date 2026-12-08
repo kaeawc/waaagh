@@ -441,7 +441,9 @@ stacked="" stacked_to="" stacked_note=""
 if [[ -z "$default" && "$api" == rest ]]; then
   default=$(jq -r '[.[] | .baseDefaultBranch // empty][0] // ""' <<<"$prs" 2>/dev/null) || default=""
 fi
-if awk -F'\t' '$2 ~ /^(READY|BEHIND|WAIT|BLOCK)$/ { f = 1 } END { exit !f }' <<<"$rows"; then
+# A held or excluded row that would be READY counts too: on a finished base it must not print
+# ready-but-skipped (#511).
+if awk -F'\t' '$2 ~ /^(READY|BEHIND|WAIT|BLOCK)$/ || ($2 == "SKIP" && $7 == "READY") { f = 1 } END { exit !f }' <<<"$rows"; then
   [[ -n "$default" ]] || default=$(orch_default_branch "$repo" 2>/dev/null) || default=""
   if [[ -z "$default" ]]; then
     stacked="stacked-base=unknown"; note "default branch of $repo unreadable: stacked base $base unchecked"
@@ -478,6 +480,7 @@ while IFS=$'\t' read -r num verdict head mergeable passed detail inner tcount; d
       reason=${detail%% *}; skipped_by+="${reason%%:*}"$'\n'
     fi
   fi
+  was_wait=no; [[ "$verdict" != WAIT ]] || was_wait=yes   # WAIT rows are not in the thread query
   if [[ -n "$stacked" && "$verdict" =~ ^(READY|BEHIND|WAIT|BLOCK)$ ]]; then
     s=$stacked
     [[ "$s" == stacked-base=unknown ]] || s+=" retarget: gh pr edit $num --base $stacked_to$stacked_note"
@@ -487,7 +490,7 @@ while IFS=$'\t' read -r num verdict head mergeable passed detail inner tcount; d
   if [[ "$verdict" == READY || "$verdict" == BEHIND || "$verdict" == BLOCK ]]; then
     extra=""
     [[ "$policy" == known ]] || extra+=" policy=unknown"
-    if [[ "$threads" == yes ]]; then
+    if [[ "$threads" == yes && "$was_wait" == no ]]; then
       n=${tcount:-unknown}
       [[ "$n" == 0 ]] || extra+=" threads=$n"
     fi
