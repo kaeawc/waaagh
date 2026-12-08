@@ -26,6 +26,36 @@ start with a `- ` or `* ` bullet; the key is case-sensitive. An empty reason, or
 `<reason>`, fails. The workflow reads the body from the event, not from the shell text. See
 `skills/orchestrate/regression-gates.md`, section 5.
 
+## Lock-taking scripts and their models (#507)
+
+Every script under `skills/orchestrate/scripts/` that takes a lock has a row in `coverage.tsv` or
+a reason here. None of the six of #507 reuses a modelled protocol (none takes a flock, none
+compares a start time or a token on its lock), so each has its own small model; `gh-budget.sh`
+has none, for the reason below.
+
+| Script | Lock | Model |
+|---|---|---|
+| `main-sync.sh` | `<lock>` (flock) | `mkdir-lock/` |
+| `approval-refresh.sh` | `approval-refresh.flock` | `approval-refresh-lock/` |
+| `device-lock.sh` | `<path>.flock`, `<path>.guard` | `device-lock/` |
+| `lane-claim.sh` | `.lanes.lock` (mkdir, rmdir over 5 min) | `lane-claim-lock/` |
+| `hold.sh` | `holds.lock` (mkdir, never broken) | `hold-lock/` |
+| `shared-build.sh` | `<key>.lock` (mkdir, owner file) | `shared-build-lock/` |
+| `_slots.sh` | `POOL/.lock` and the slot dirs | `slots-lock/` |
+| `pr-merge.sh` | `locks/sensitive-*` | `merge-sensitive-lock/` |
+| `gh-budget.sh` | `gh-budget/lock` | none: best effort by design (below) |
+
+`gh-budget.sh` has no model because its lock is advisory by design. After about 10 s of
+contention the caller proceeds unlocked (`return 1  # ... proceed unlocked`), so two callers in the
+locked section are an intended outcome, not a failure a model could find. The lock protects only
+pacing hints: the per-priority `last-<resource>-<prio>` slot time and a decrement of the cached
+`remaining`. That cache is replaced from `/rate_limit` every 20 s (`GH_BUDGET_TTL`). A double hold
+or a lost update spaces two calls closer than planned or miscounts one call until the next
+refresh. GitHub's own limit, and this script's 403/429 handling, remain the bound. Its break
+(`rm -rf` after a failed `kill -0`) and its release (`rm -rf` by path, with no owner check) have the
+same races as `shared-build.sh`'s. Those races cost a mis-spaced call here, not a double build or
+a double merge.
+
 ## mkdir-lock
 
 The directory lock of `skills/orchestrate/scripts/main-sync.sh`: mkdir the lock, write `pid`,
@@ -180,3 +210,79 @@ one `--name`. Not modelled: `record`, and the device probes of `check`. Times ar
 | `DeviceLock_flock.cfg` | the fix of #503 (`FlockGuard`): a flock on `<path>.flock`, then the old guard dir as old copies expect; deaths, every kind of leftover guard dir, a dead agent's or an empty lock | passes all six properties, GuardExclusion included (536,952 states, 12 s); without the flock (the dir alone) GuardExclusion fails in 18 states |
 | `DeviceLock_flock_pidreuse.cfg` | the fix with PID reuse (2 agents), a leftover new-format or pid-less guard dir | passes all six properties (865,072 states, about 23 s) |
 | `DeviceLock_flock_mixed.cfg` | agent 1 runs the old script, 2 and 3 the fix; nobody killed | MutualExclusion violated, 53 states: the residual. The old copy's out-of-date `kill -0` verdict leads to its `rm -rf` of a new run's guard. The same race exists between two old copies |
+
+## The #507 models
+
+Five models, one per script, written as the ones above: one step per file-system operation or
+test of a value read earlier, paths resolved when the step runs, dirs named by their maker, a
+Ghost that died before the model starts, and age as a flag that may turn on for a dead maker's dir
+(or, with `Stall`, any). None models PID reuse. Run them with
+`models/mkdir-lock/check.sh models/<dir>/<config>`. The `violation` rows are the scripts as they
+are on main: known bugs found by #507, recorded and not fixed here. Times and state counts are
+with `TLC_WORKERS=1`; every configuration takes a few seconds or less except `SlotsLock.cfg`.
+
+### lane-claim-lock
+
+`LaneClaimLock.tla`: `with_lock` of `lane-claim.sh`. The lock is `.lanes.lock`, an empty dir:
+mkdir, else `rmdir` it when `find -mmin +5` says it is over 5 minutes old, and retry. The EXIT trap
+`rmdir`s it by path.
+
+| Configuration | Question | Result |
+|---|---|---|
+| `LaneClaimLock.cfg` | deaths, a dead run's lock at the start, no holder over 5 min | MutualExclusion violated, 10 states: two waiters both see the dead lock as old. The first `rmdir`s it and takes the path, then the second's `rmdir` removes that new lock and it takes the path too |
+| `LaneClaimLock_nodeath.cfg` | nobody killed, no holder over 5 min | passes (74 distinct states) |
+| `LaneClaimLock_stall.cfg` | a live holder runs over 5 minutes (it reads every open PR through gh-budget.sh's pacing) | MutualExclusion violated, 7 states |
+
+### hold-lock
+
+`HoldLock.tla`: `hold.sh`'s `holds.lock` (mkdir, the EXIT trap `rmdir`s it, never broken) and the
+hold file it guards, for one PR. The processes are `add` of a met or an unmet hold, and
+`check --release`, which parses the file before it takes the lock.
+
+| Configuration | Question | Result |
+|---|---|---|
+| `HoldLock.cfg` | every role, deaths | passes MutualExclusion (14,172 distinct states) |
+| `HoldLock_release.cfg` | does `check --release` release only a hold whose condition is met? | ReleasesOnlyMet violated, 9 states: check reads a met hold, an `add --until owner` replaces it, and check then takes the lock and releases the owner hold |
+| `HoldLock_wedge.cfg` | is a killed holder's lock ever freed? | DeadHolderReclaimable violated, 3 states: nothing removes it, so every later `add` and `release` exits 4 until someone `rmdir`s it by hand |
+
+### shared-build-lock
+
+`SharedBuildLock.tla`: `lock_take` and `lock_release` of `shared-build.sh`. The lock is
+`<key>.lock` with an owner file (pid, at, lane). It is stale when the pid fails `kill -0`, the at is
+over `MAX_AGE`, or the pid is empty and the dir is over 1 min old. A stale lock is moved to a
+tombstone and removed with no compare, then mkdir again. The release removes it by path when
+line 1 is `$$`.
+
+| Configuration | Question | Result |
+|---|---|---|
+| `SharedBuildLock.cfg` | deaths, any leftover lock, no stall | MutualExclusion violated, 13 states: two waiters judge a dead run's lock stale. The first moves it away and takes the path, then the second's `mv` removes that new lock |
+| `SharedBuildLock_nodeath.cfg` | nobody killed, lock free at the start | MutualExclusion violated, 14 states: a waiter reads the holder's pid, the holder releases and exits, a third lane takes the lock, and the waiter's `kill -0` verdict on the gone pid removes it |
+
+### slots-lock
+
+`SlotsLock.tla`: `_slots.sh` with a one-slot pool (an exclusive class, boot or heavy). It covers
+`slot_lock`, the pool lock `POOL/.lock` with a pid file, which is broken when the pid fails
+`kill -0` or the dir is over 1 min old (moved to a tombstone, no compare). It also covers
+`slot_try`'s sweep and claim (`mkdir`, then the holder file linked in) under that lock,
+`slot_unlock`, `slot_release` (no pool lock), and a waiter's exit at its deadline.
+
+| Configuration | Question | Result |
+|---|---|---|
+| `SlotsLock.cfg` | deaths, a dead wrapper's lock and slot at the start | SlotExclusion violated, 26 states (45 to 65 s with one worker, measured on two laptops): two processes hold the pool lock, both judge the dead slot stale, and the second sweeps the first's new claim |
+| `SlotsLock_clean.cfg` | nothing left at the start, deaths | SlotExclusion violated, 31 states: one wrapper is killed while it runs in the slot, and a waiter's verdict on its gone pid lets two processes into the pool lock |
+| `SlotsLock_nodeath.cfg` | nobody killed: is the pool lock exclusive? | PoolLockExclusion violated, 18 states (the same out-of-date `kill -0` verdict) |
+| `SlotsLock_nodeath_slot.cfg` | nobody killed: is the slot exclusive? | passes (32,492 distinct states): with no stale slot, the slot's own mkdir keeps it exclusive |
+| `SlotsLock_deadslot.cfg` | a killed wrapper's slot at the start, nobody else killed | passes (32,792 distinct states): the first lock holder sweeps it before any pid can go stale |
+
+### merge-sensitive-lock
+
+`MergeSensitiveLock.tla`: `pr-merge.sh`'s lock on one merge-sensitive pattern,
+`locks/sensitive-<cksum>`, with files pr, pattern and at. A run that fails the mkdir reads pr and
+at (a missing at reads as 0). Another PR's lock under the TTL means exit 12. Otherwise the run does
+`rm -rf` and mkdir again, then writes pr, pattern and at into whatever dir is at the path. A lock
+is kept after exit 8, 9 or 10; any other exit removes it by path when pr is this PR.
+
+| Configuration | Question | Result |
+|---|---|---|
+| `MergeSensitiveLock.cfg` | deaths, a kept or at-less lock at the start | MutualExclusion violated, 12 states (the trace of `_nodeath`) |
+| `MergeSensitiveLock_nodeath.cfg` | nobody killed, 2 runs | MutualExclusion violated, 12 states: run 2 reads run 1's lock between its pr write and its at write. The missing at counts as expired, so run 2 removes the lock and both merge over the pattern |

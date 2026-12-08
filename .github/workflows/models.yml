@@ -11,6 +11,11 @@ on:
       - 'skills/orchestrate/scripts/main-sync.sh'
       - 'skills/orchestrate/scripts/approval-refresh.sh'
       - 'skills/orchestrate/scripts/device-lock.sh'
+      - 'skills/orchestrate/scripts/lane-claim.sh'
+      - 'skills/orchestrate/scripts/hold.sh'
+      - 'skills/orchestrate/scripts/shared-build.sh'
+      - 'skills/orchestrate/scripts/_slots.sh'
+      - 'skills/orchestrate/scripts/pr-merge.sh'
       - '.github/workflows/models.yml'
   push:
     branches: [main]
@@ -33,7 +38,7 @@ concurrency:
 jobs:
   models:
     runs-on: ubuntu-latest
-    # The ci tier measured about 6.5 min with 4 workers on an Apple-silicon laptop; a 4-vCPU runner
+    # The ci tier measured about 8 min with 4 workers on an Apple-silicon laptop (#507); a 4-vCPU runner
     # (2 SMT cores) is estimated at 1.5 to 2.5x that, 10 to 16 min. The limit is 2x that estimate.
     # The all tier adds MkdirLock_round2 (about 200 s with 4 workers on the laptop).
     timeout-minutes: ${{ github.event.inputs.tier == 'all' && 45 || 30 }}
