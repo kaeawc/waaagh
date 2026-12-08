@@ -39,7 +39,7 @@ has none, for the reason below. `hold.sh` has since taken the flock protocol of 
 | `main-sync.sh` | `<lock>` (flock) | `mkdir-lock/` |
 | `approval-refresh.sh` | `approval-refresh.flock` | `approval-refresh-lock/` |
 | `device-lock.sh` | `<path>.flock`, `<path>.guard` | `device-lock/` |
-| `lane-claim.sh` | `.lanes.lock` (mkdir, rmdir over 5 min) | `lane-claim-lock/` |
+| `lane-claim.sh` | `.lanes.flock` (flock), then `.lanes.lock` (mkdir, owner pid and start) | `lane-claim-lock/` |
 | `hold.sh` | `holds.flock` (flock), then `holds.lock` (mkdir, owner pid and start) | `hold-lock/` |
 | `shared-build.sh` | `<key>.lock` (mkdir, owner file) | `shared-build-lock/` |
 | `_slots.sh` | `POOL/.lock` and the slot dirs | `slots-lock/` |
@@ -225,15 +225,33 @@ with `TLC_WORKERS=1`; every configuration takes a few seconds or less except `Sl
 
 ### lane-claim-lock
 
-`LaneClaimLock.tla`: `with_lock` of `lane-claim.sh`. The lock is `.lanes.lock`, an empty dir:
-mkdir, else `rmdir` it when `find -mmin +5` says it is over 5 minutes old, and retry. The EXIT trap
-`rmdir`s it by path.
+`LaneClaimLock.tla`: `with_lock` of `lane-claim.sh`, as fixed by #520. The lock is a kernel flock
+on `.lanes.flock` and, held under it, the directory `.lanes.lock` with the holder's pid and start
+time (older copies wait on the directory). A run that holds the flock and finds the directory
+judges it the way `device-lock.sh` judges its guard (the protocol of `DeviceLock_flock.cfg`, and of
+`approval-refresh.sh`'s `ApprovalRefreshFlock.cfg`): busy while the pid lives with the same start time, or while it
+has no pid and is under 10 minutes old; else it re-reads pid and start, removes the directory only
+when they are unchanged, and runs mkdir again at once. Only the flock holder judges or removes, so
+two waiters never both break it, and a live holder's lock is never broken however long it holds
+it. The EXIT trap removes the directory only while its pid and start are the run's own. The
+command's children run with fd 9 closed, so a gh read left running by a killed holder never keeps
+the flock (the question of `FlockLock_inherit_orphan.cfg`; tested in `lane-claim-gaps.bats`, not
+modelled here). Before the fix (#507), with the directory alone and the 5-minute rule,
+`LaneClaimLock.cfg` failed MutualExclusion in 10 states and `LaneClaimLock_stall.cfg` in 7; putting
+that rule back into this model (no flock, busy only while under the age limit, no re-read) fails
+MutualExclusion in both again (18 and 13 states). Not modelled: PID reuse (the start time compare of
+`device-lock/`), and an older copy (no flock), which can overlap a new run before its pid write; its age-based
+`rmdir` fails on a new holder's non-empty `.lanes.lock`, so it cannot break one, but it also cannot
+clear a dead new holder's and exits 4 until a new copy runs (the mixed-version residual of
+`ApprovalRefreshFlock_mixed.cfg` and `_stall.cfg`). Every configuration takes a second or less with
+one worker.
 
 | Configuration | Question | Result |
 |---|---|---|
-| `LaneClaimLock.cfg` | deaths, a dead run's lock at the start, no holder over 5 min | MutualExclusion violated, 10 states: two waiters both see the dead lock as old. The first `rmdir`s it and takes the path, then the second's `rmdir` removes that new lock and it takes the path too |
-| `LaneClaimLock_nodeath.cfg` | nobody killed, no holder over 5 min | passes (74 distinct states) |
-| `LaneClaimLock_stall.cfg` | a live holder runs over 5 minutes (it reads every open PR through gh-budget.sh's pacing) | MutualExclusion violated, 7 states |
+| `LaneClaimLock.cfg` | deaths, a dead run's lock (with or without its pid) at the start, no holder over 10 min | passes MutualExclusion, NoLiveBreak and DeadHolderReclaimable (12,626 distinct states) |
+| `LaneClaimLock_nodeath.cfg` | nobody killed, no holder over 10 min | passes (68 distinct states) |
+| `LaneClaimLock_stall.cfg` | a live holder runs over 5 (and 10) minutes (it reads every open PR through gh-budget.sh's pacing) | passes MutualExclusion and NoLiveBreak (104 distinct states) |
+| `LaneClaimLock_noflock.cfg` | the same break with the directory alone (`Flock = FALSE`), nobody killed | NoLiveBreak violated, 14 states: two waiters both judge the dead lock and re-read it unchanged; the first removes it and takes the path, then the second removes that new lock (the race of #520) |
 
 ### hold-lock
 

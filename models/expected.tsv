@@ -40,9 +40,10 @@ models/device-lock/DeviceLock_sharedname.cfg	violation	ci	NoForeignRelease	two a
 models/device-lock/DeviceLock_flock.cfg	pass	ci	-	the fix of #503: all six properties hold
 models/device-lock/DeviceLock_flock_pidreuse.cfg	pass	ci	-	the fix of #503 with PID reuse
 models/device-lock/DeviceLock_flock_mixed.cfg	violation	ci	MutualExclusion	documented residual: an old copy and the fix together
-models/lane-claim-lock/LaneClaimLock.cfg	violation	ci	MutualExclusion	#507, known bug (not fixed here): two waiters judge a dead run's lock over 5 min old; the second rmdir removes the first's new lock (10 states)
-models/lane-claim-lock/LaneClaimLock_nodeath.cfg	pass	ci	-	#507: nobody killed, no holder over 5 min: safety holds
-models/lane-claim-lock/LaneClaimLock_stall.cfg	violation	ci	MutualExclusion	#507, known: a live holder over 5 min is rmdir'd by a waiter (7 states)
+models/lane-claim-lock/LaneClaimLock.cfg	pass	ci	-	#520: the flock guards the stale break; deaths, a dead run's lock with or without its pid: MutualExclusion, NoLiveBreak and DeadHolderReclaimable hold (12,626 states)
+models/lane-claim-lock/LaneClaimLock_nodeath.cfg	pass	ci	-	#507, #520: nobody killed, no holder over 10 min: safety holds
+models/lane-claim-lock/LaneClaimLock_stall.cfg	pass	ci	-	#520: a live holder over 5 (and 10) min is never broken: only the flock holder judges, and a live pid is busy
+models/lane-claim-lock/LaneClaimLock_noflock.cfg	violation	ci	NoLiveBreak	#520 evidence: the same break with the dir alone, two waiters both break the dead lock (14 states)
 models/hold-lock/HoldLock.cfg	pass	ci	-	#521, #522: every role and leftover lock, deaths: MutualExclusion holds (686,951 states)
 models/hold-lock/HoldLock_release.cfg	pass	ci	-	the fix of #521: check --release releases only the row it judged, under the lock
 models/hold-lock/HoldLock_wedge.cfg	pass	ci	-	the fix of #522: a dead holder's lock is broken, never waited on to exit 4
