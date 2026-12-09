@@ -204,7 +204,7 @@ noise() { # PPID-1 processes with no evidence: an app, another user's, a by-desi
   grep -q "^75	.*	excluded=live-lane cwd-under=$W$" "$f"
   grep -q "^76	.*	excluded=live-session cwd-under=$R/.claude/worktrees$" "$f"
   grep -q "^77	.*	cwd-under=$T$" "$f"
-  grep -c "^7[789]	.*	excluded=" "$f" | grep -qx 0
+  [ "$(grep -c "^7[789]	.*	excluded=" "$f")" = 0 ]
   grep -qx "owner --under --json .*" "$BATS_TEST_TMPDIR/spectra-calls"
   run killcmd "$f"
   [ "$output" = "kill 77 78 79" ]
