@@ -11,9 +11,12 @@ setup() {
   cat >"$T/bin/gh" <<'STUB'
 #!/usr/bin/env bash
 echo "gh $*" >>"$FX/calls"
-case "$1 $2" in
-  "label list") [ ! -f "$FX/labels-fail" ] || exit 1; printf 'bug\ncloud-ready\ncloud-review\n' ;;
-  "label create") ;;
+case "$*" in
+  "api repos/o/r/labels?per_page=100&page=1 --jq .[].name")
+    [ ! -f "$FX/labels-fail" ] || exit 1
+    if [ -f "$FX/labels-two-pages" ]; then seq -f 'l%g' 100; else printf 'bug\ncloud-ready\ncloud-review\n'; fi ;;
+  "api repos/o/r/labels?per_page=100&page=2 --jq .[].name") printf 'cloud-dispatch\n' ;;
+  "api -X POST repos/o/r/labels "*) ;;
   *) echo "unexpected gh call: $*" >&2; exit 9 ;;
 esac
 STUB
@@ -92,10 +95,16 @@ ENV=env_0123abc
   run rt labels --repo o/r
   [ "$status" -eq 0 ]
   [[ "$output" == *"have cloud-ready"*"would create cloud-dispatch"*"have cloud-review"* ]]
-  [ -z "$(grep "label create" "$FX/calls" 2>/dev/null)" ]
+  [ -z "$(grep -- "-X POST" "$FX/calls" 2>/dev/null)" ]
   run rt labels --repo o/r --apply
-  [ "$(grep -c 'label create' "$FX/calls")" -eq 3 ]
-  grep -q 'label create cloud-dispatched --repo o/r' "$FX/calls"
+  [ "$(grep -c -- '-X POST' "$FX/calls")" -eq 3 ]
+  grep -q 'api -X POST repos/o/r/labels -f name=cloud-dispatched' "$FX/calls"
+  grep -vq 'label list' "$FX/calls"
+  touch "$FX/labels-two-pages"
+  run rt labels --repo o/r
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"have cloud-dispatch"*"would create cloud-dispatched"* ]]
+  rm "$FX/labels-two-pages"
   touch "$FX/labels-fail"
   run rt labels --repo o/r
   [ "$status" -eq 3 ]
