@@ -954,3 +954,83 @@ A=x\"\$0\" git clean -fdx'" "$LANE" "inside a longer word"
   expect allow 'xargs -n1 sh -c '"'"'echo out/"$0"'"'"'' "$LANE"
   done_
 }
+
+@test "a newline in a nested sh -c, bash -c, zsh -c, eval or find -exec sh -c script ends a command as ; does (#588)" {
+  mkdir -p "$HOME/.ssh"
+  local c
+  for c in $'sh -c \'true\nrm -rf ~\'' $'bash -c \'true\nrm -rf ~\'' $'zsh -c \'true\nrm -rf ~\'' \
+    $'eval \'true\nrm -rf ~\'' $'eval "true\nrm -rf ~"' $'find . -exec sh -c \'true\nrm -rf ~\' \;' \
+    $'cat l | xargs sh -c \'true\nrm -rf ~\'' $'sh -c "bash -c \'true\nrm -rf ~\'"' $'sh -c "eval \'true\nrm -rf ~\'"' \
+    $'sh -c \'true # a comment\nrm -rf ~\'' $'bash -c \'if true\nthen\nrm -rf ~\nfi\'' \
+    $'sh -c \'cat <<E\nx\nE\nrm -rf ~\''; do
+    expect deny "$c" "$LANE" "protected path $HOME"
+  done
+  expect deny $'sh -c \'true\ncp x ~/.ssh/x\'' "$LANE" "writes outside the lane worktree"
+  expect deny $'sh -c \'cd /\nrm -rf x\'' "$LANE" "outside the lane worktree"
+  # Pins: a harmless multi-line script; a newline quoted inside the script, and a heredoc body,
+  # stay text; find -exec sh -c's match as a whole rm operand on a later line is START/MATCH, as
+  # after `;` (sh_whole splits there too).
+  expect allow $'sh -c \'echo a\n\necho b\''
+  expect allow $'bash -c \'for f in a b\ndo\necho $f\ndone\''
+  expect allow $'sh -c \'echo "a\nrm -rf ~"\''
+  expect allow $'sh -c \'cat <<E\nrm -rf ~\nE\necho ok\''
+  expect allow $'find . -exec sh -c \'echo "$1"\nrm -rf "$1"\' sh {} \;'
+  expect allow 'find . -exec sh -c '"'"'echo "$1"; rm -rf "$1"'"'"' sh {} \;'
+  done_
+}
+
+@test "GIT_WORK_TREE, GIT_DIR and GIT_COMMON_DIR set for a child shell, eval or find -exec reach its git clean (#586)" {
+  mkdir -p "$HOME/.ssh"
+  git init -q "$T/evil"
+  git -C "$T/evil" config core.worktree "$HOME"
+  local c
+  for c in "GIT_WORK_TREE=~ sh -c 'git clean -fdx'" "GIT_WORK_TREE=~ bash -c 'git clean -fdx'" \
+    "GIT_WORK_TREE=~ zsh -c 'git clean -fdx'" "GIT_WORK_TREE=~ eval 'git clean -fdx'" \
+    "env GIT_WORK_TREE=~ sh -c 'git clean -fdx'" "GIT_WORK_TREE=~ sudo sh -c 'git clean -fdx'" \
+    "find . -exec env GIT_WORK_TREE=~ git clean -fdx \;" "find . -exec env GIT_WORK_TREE=~ sh -c 'git clean -fdx' \;" \
+    'GIT_WORK_TREE=~ find . -exec git clean -fdx \;' "cat l | GIT_WORK_TREE=~ xargs sh -c 'git clean -fdx'" \
+    "cat l | xargs env GIT_WORK_TREE=~ sh -c 'git clean -fdx'" "export GIT_WORK_TREE=~; sh -c 'git clean -fdx'" \
+    "GIT_DIR=$T/evil/.git sh -c 'git clean -fdx'" "GIT_DIR=$T/evil/.git eval 'git clean -fdx'"; do
+    expect deny "$c" "$LANE" "protected path $HOME"
+  done
+  for c in "GIT_COMMON_DIR=$T/evil/.git sh -c 'git clean -fdx'" "GIT_COMMON_DIR=$T/evil/.git bash -c 'git clean -fdx'" \
+    "GIT_COMMON_DIR=$T/evil/.git zsh -c 'git clean -fdx'" "GIT_COMMON_DIR=$T/evil/.git eval 'git clean -fdx'" \
+    "find . -exec env GIT_COMMON_DIR=$T/evil/.git git clean -fdx \;"; do
+    expect deny "$c" "$LANE" "GIT_COMMON_DIR"
+  done
+  # A value the hook cannot spell out, or a command named by an expansion that may export one.
+  expect deny "GIT_WORK_TREE=\$(pwd)/.. sh -c 'git clean -fdx'" "$LANE" "a work tree the hook cannot spell out"
+  expect deny 'find . -exec env GIT_DIR=$(pwd) git clean -fdx \;' "$LANE" "git dir"
+  expect deny 'find . -exec env GIT_WORK_TREE+=x git clean -fdx \;' "$LANE" "cannot follow"
+  expect deny '$(echo export GIT_WORK_TREE=~); git clean -fdx' "$LANE" "cannot follow"
+  expect ask '$(echo export GIT_WORK_TREE=~); git clean -fdx' "$MAIN" "cannot follow"
+  expect deny '$CMD; git clean -fdx' "$LANE" "cannot follow"
+  expect deny '`echo x`; git clean -fdx' "$LANE" "cannot follow"
+  # Pins: a dry run, another git command, a work tree in the lane.
+  expect allow '$CMD; git clean -n'
+  expect allow '$CMD; git status'
+  expect allow "GIT_WORK_TREE=~ sh -c 'git status'"
+  expect allow "GIT_WORK_TREE=src sh -c 'git clean -fdx'"
+  expect allow "find . -exec env A=1 git clean -fdx \;"
+  done_
+}
+
+@test "function f { BODY; } is judged as f() { BODY; } is (#587)" {
+  mkdir -p "$HOME/.ssh"
+  local c
+  for c in 'function f { rm -rf ~; }; f' 'function f() { rm -rf ~; }; f' 'function f () { rm -rf ~; }; f' \
+    'f() { rm -rf ~; }; f' $'function f\n{ rm -rf ~\n}\nf' "cat l | xargs -n1 sh -c 'function f { rm -rf ~; }; f'" \
+    "sh -c 'function f { rm -rf ~; }; f'"; do
+    expect deny "$c" "$LANE" "protected path $HOME"
+  done
+  expect deny 'function f { export GIT_WORK_TREE=~; }; f; git clean -fdx' "$LANE" "protected path $HOME"
+  expect deny 'function f { echo a >~/.ssh/x; }; f' "$LANE" "writes outside the lane worktree"
+  # A cd in its body may not run: the cwd after it is unknown, as for f() { cd /; }.
+  expect deny 'function f { cd /; }; f; rm -rf x' "$LANE" "working directory is unknown"
+  expect deny 'f() { cd /; }; f; rm -rf x' "$LANE" "working directory is unknown"
+  # Pins: a harmless body; a bare `function f` names no body.
+  expect allow 'function f { echo hi; }; f'
+  expect allow 'function f { rm -rf src/x; }; f'
+  expect allow 'function f'
+  done_
+}
