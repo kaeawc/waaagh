@@ -72,11 +72,14 @@
 #       host-orphans orphans=<n> rss_mb=<m> top=<command>(<n>),...|- | host-orphans orphans=unknown
 #                  orphaned processes anywhere on this host (orphan-sweep.sh, #562): PPID 1, this
 #                  user's, with evidence a lane, a test or a simulator left them (cwd under a lane
-#                  worktree or temp dir, or a simulator runtime whose launchd_sim is gone). Past
+#                  worktree or temp dir, a simulator runtime whose launchd_sim is gone, or a
+#                  simulator device not booted), and none live (no live child, group or session
+#                  leader, Claude session or lane in its worktree). Past
 #                  ORCHESTRATE_ORPHAN_MAX_COUNT (50) processes or ORCHESTRATE_ORPHAN_MAX_RSS_MB
 #                  (1024) MiB, two more lines follow:
 #       host-orphans-over <count|rss|count+rss> limit=<N>/<M>mb evidence=<state dir>/orphans-<stamp>.tsv
-#       host-orphans-kill kill <pid> ...   the literal command for the owner; nothing here kills
+#       host-orphans-kill <dir>/orphan-sweep.sh kill --evidence <file>   the literal command for the
+#                  owner: it re-checks each start time and prints the kill line; nothing here kills
 #       slot-stalled <pool> pid=<p> held=<m>m label=<l> | slot-stalled unknown pids=<p>,...
 #                  one line per held gate, heavy or boot slot older than
 #                  ORCHESTRATE_SLOT_STALL_MINUTES (10) whose holder and all its descendants are idle
@@ -606,7 +609,8 @@ if wtroot=$(orch_worktree_root); then
   case "$orphans" in "orphans 0 "* | "orphans unknown") ;; *) reasons+=("orphans=$(cut -d' ' -f2 <<<"$orphans")") ;; esac
 fi
 # Orphans anywhere on the host (orphan-sweep.sh, #562): read-only. Past its threshold it names an
-# evidence file and prints a literal kill line for the owner; nothing here kills.
+# evidence file and prints the owner's literal command for the start-time-checked kill line; it is
+# bounded (ORCHESTRATE_ORPHAN_TIMEOUT), and nothing here kills.
 hosto=$(orch_run orphan-sweep.sh --repo "$repo" 2>/dev/null) || true
 [[ "$hosto" == "host-orphans orphans="* ]] || hosto="host-orphans orphans=unknown"
 if [[ "$hosto" == *$'\n'"host-orphans-over "* ]]; then ho=${hosto%%$'\n'*}; ho=${ho#host-orphans orphans=}; reasons+=("host-orphans=${ho%% *}"); fi

@@ -98,10 +98,26 @@ export ORCHESTRATE_WORKTREE_ROOT="${BATS_TEST_TMPDIR:-${BATS_FILE_TMPDIR:-/nonex
 # the host-wide `orphans --root /` read (orphan-sweep.sh) prints spectra-orphans-host.json first when it exists.
 # HOST_LOAD_BUSY_CMD is a stub too, so no test measures this host's CPU for host-load.sh --lag-admit
 # (#445): it prints SPECTRA_STUB_BUSY busy cores, default every CPU (a load HOLD stays a HOLD).
-# SPECTRA_STUB_FAIL=1 makes load and orphans print an error and exit 1. Every call is appended to
+# SPECTRA_STUB_FAIL=1 makes load and orphans print an error and exit 1; SPECTRA_STUB_HANG=1 makes
+# orphans hang for 30 s (a bounded caller times out first); SPECTRA_STUB_FAIL_OWNER=1 fails owner alone. Every call is appended to
 # $BATS_TEST_TMPDIR/spectra-calls.
+# It also writes $BATS_TEST_TMPDIR/bin/ps, used by suites that put that bin first on PATH: the
+# orphan sweep's process snapshot (`ps -A -o pid=,ppid=,pgid=,sess=`) is $BATS_TEST_TMPDIR/ps-snapshot,
+# else empty, so no test sees this host's processes; `ps -o lstart= -p PID` answers from
+# $BATS_TEST_TMPDIR/ps-lstart ("PID<TAB>lstart" lines; exit 1 for a PID not there) when that file
+# exists. Every other ps call is the real ps.
 stub_spectra() {
   mkdir -p "$BATS_TEST_TMPDIR/bin"
+  cat >"$BATS_TEST_TMPDIR/bin/ps" <<'STUB'
+#!/usr/bin/env bash
+case "$*" in
+  "-A -o pid=,ppid=,pgid=,sess=") cat "$BATS_TEST_TMPDIR/ps-snapshot" 2>/dev/null; exit 0 ;;
+  "-o lstart= -p "*) if [ -f "$BATS_TEST_TMPDIR/ps-lstart" ]; then awk -F'\t' -v p="$4" '$1 == p { print $2; f = 1 } END { exit !f }' "$BATS_TEST_TMPDIR/ps-lstart"; exit; fi ;;
+esac
+for p in /bin/ps /usr/bin/ps; do if [ -x "$p" ]; then exec "$p" "$@"; fi; done
+echo "ps stub: no real ps" >&2; exit 127
+STUB
+  chmod +x "$BATS_TEST_TMPDIR/bin/ps"
   printf '#!/bin/sh\necho "${SPECTRA_STUB_BUSY:-$2}"\n' >"$BATS_TEST_TMPDIR/bin/busy"
   chmod +x "$BATS_TEST_TMPDIR/bin/busy"
   export HOST_LOAD_BUSY_CMD="$BATS_TEST_TMPDIR/bin/busy"
@@ -119,10 +135,10 @@ case "${1:-}" in
         cause: {kind: "none", detail: "host is idle"}, top_cpu: [], top_rss: [], families: []} + $o' ;;
   owner)
     # owner --under --json DIR...: the processes whose cwd is a DIR or below one. From
-    # $BATS_TEST_TMPDIR/spectra-cwds ("PID<TAB>cwd" lines) when it exists, plus spectra-late-cwds
+    # $BATS_TEST_TMPDIR/spectra-cwds ("PID<TAB>cwd[<TAB>command]" lines) when it exists, plus spectra-late-cwds
     # from call number spectra-late-at on; else this machine's own processes (lsof, else /proc), so
     # a test that parks a real process in a directory sees it. SPECTRA_STUB_FAIL=1: exit 1.
-    [ "${SPECTRA_STUB_FAIL:-0}" != 1 ] || { echo "spectra: owner failed" >&2; exit 1; }
+    [ "${SPECTRA_STUB_FAIL:-0}${SPECTRA_STUB_FAIL_OWNER:-0}" = 00 ] || { echo "spectra: owner failed" >&2; exit 1; }
     [ "${2:-}" = --under ] && [ "${3:-}" = --json ] || { echo "spectra stub: owner needs --under --json" >&2; exit 2; }
     shift 3
     t=$BATS_TEST_TMPDIR n=$(( $(cat "$t/spectra-owner-n" 2>/dev/null || echo 0) + 1 )); echo "$n" >"$t/spectra-owner-n"
@@ -135,7 +151,7 @@ case "${1:-}" in
       for p in /proc/[0-9]*; do d=$(readlink "$p/cwd" 2>/dev/null) && printf '%s\t%s\n' "${p##*/}" "$d"; done
     fi | DIRS="$(for d in "$@"; do (cd "$d" 2>/dev/null && pwd -P) || printf '%s\n' "$d"; done)" awk -F'\t' 'BEGIN { n = split(ENVIRON["DIRS"], D, "\n") }
       { for (i = 1; i <= n; i++) if (D[i] != "" && ($2 == D[i] || index($2, D[i] "/") == 1)) { print; break } }' |
-      jq -Rn '[inputs | split("\t") | {pid: (.[0] | tonumber), cwd: .[1]}] | {holders: .}' >"$t/spectra-owner.out"
+      jq -Rn '[inputs | split("\t") | {pid: (.[0] | tonumber), cwd: .[1]} + (if .[2] then {command: .[2]} else {} end)] | {holders: .}' >"$t/spectra-owner.out"
     cat "$t/spectra-owner.out"
     [ "$(jq '.holders | length' "$t/spectra-owner.out")" -gt 0 ] || exit 3 ;;
   idle) if [ -f "$BATS_TEST_TMPDIR/spectra-idle.json" ]; then cat "$BATS_TEST_TMPDIR/spectra-idle.json"; exit 3; fi
@@ -145,6 +161,7 @@ case "${1:-}" in
   jvm) if [ -f "$BATS_TEST_TMPDIR/spectra-jvm.json" ]; then cat "$BATS_TEST_TMPDIR/spectra-jvm.json"; else echo '[]'; fi ;;
   orphans)
     [ "${SPECTRA_STUB_FAIL:-0}" != 1 ] || { echo "spectra: orphans failed" >&2; exit 1; }
+    [ "${SPECTRA_STUB_HANG:-0}" != 1 ] || exec sleep 30
     case " $* " in *" --root / "*) if [ -f "$BATS_TEST_TMPDIR/spectra-orphans-host.json" ]; then cat "$BATS_TEST_TMPDIR/spectra-orphans-host.json"; exit 3; fi ;; esac
     if [ -f "$BATS_TEST_TMPDIR/spectra-orphans.json" ]; then cat "$BATS_TEST_TMPDIR/spectra-orphans.json"; exit 3; fi
     echo '{"roots":[],"groups":[],"total":0}' ;;

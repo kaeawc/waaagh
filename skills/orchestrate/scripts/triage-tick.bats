@@ -355,7 +355,7 @@ host_stub() {
   [ "$status" -eq 0 ]
   [ "${lines[0]}" = "verdict act host-orphans=2" ]
   [ "$(snap_line host-orphans-over)" = "host-orphans-over count limit=2/1024mb evidence=$ST/orphans-20260927T120000Z.tsv" ]
-  [ "$(snap_line host-orphans-kill)" = "host-orphans-kill kill 101 102" ]
+  [ "$(snap_line host-orphans-kill)" = "host-orphans-kill $SCRIPTS/orphan-sweep.sh kill --evidence $ST/orphans-20260927T120000Z.tsv" ]
   [ "$(awk -F'\t' '!/^#/ { print $1 }' "$ST/orphans-20260927T120000Z.tsv" | paste -sd' ' -)" = "101 102" ]
   ORCHESTRATE_ORPHAN_MAX_RSS_MB=2 run snap
   [ "${lines[0]}" = "verdict act host-orphans=2" ]

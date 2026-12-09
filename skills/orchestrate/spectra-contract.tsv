@@ -60,6 +60,10 @@ orphans --json --root {root} --min-age 0s	.groups[].processes[].cwd_missing	orph
 orphans --json --root {root} --min-age 0s	.groups[].processes[].command	orphan-sweep.sh	-
 orphans --json --root {root} --min-age 0s	.groups[].processes[].command_line	orphan-sweep.sh	-
 orphans --json --root {root} --min-age 0s	.groups[].processes[].daemon_by_design	orphan-sweep.sh	-
+orphans --json --root {root} --min-age 0s	.groups[].processes[].descendants	orphan-sweep.sh	-
+owner --under --json {root}	.holders[].cwd	orphan-sweep.sh	-
+owner --under --json {root}	.holders[].command	orphan-sweep.sh	-
+owner --under --json {root}	.holders[].chain[]?.command	orphan-sweep.sh	-
 owner --under --json {root}	.holders[].pid	_lib.sh	-
 owner --under --json {root}	.holders[].cwd	_lib.sh	-
 jvm --json	.[].pid	heavy-build-slot.sh	-
