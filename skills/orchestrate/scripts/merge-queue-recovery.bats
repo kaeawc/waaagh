@@ -87,6 +87,30 @@ load merge_queue_setup
   ! grep -q 'pr merge' "$FX/calls"
 }
 
+@test "an item whose known PR carries superseded-candidate is held before any fetch, base merge or push (#578)" {
+  wt a
+  enqueue a
+  mkdir -p "$ORCHESTRATE_STATE_DIR/o__r/merge-queue"
+  echo 5 >"$ORCHESTRATE_STATE_DIR/o__r/merge-queue/a.pr"
+  # The PR view answers with the label while $FX/sup exists.
+  awk 'NR == 1 { print; next } !d && /^echo "\$all" >>/ { print; print "case \"$all\" in \"pr view\"*) [ ! -f \"$FX/sup\" ] || { echo '"'"'{\"state\":\"OPEN\",\"labels\":[{\"name\":\"superseded-candidate\"}]}'"'"'; exit 0; } ;; esac"; d = 1; next } { print }' \
+    "$BATS_TEST_TMPDIR/bin/gh" >"$BATS_TEST_TMPDIR/gh.new"
+  mv "$BATS_TEST_TMPDIR/gh.new" "$BATS_TEST_TMPDIR/bin/gh"; chmod +x "$BATS_TEST_TMPDIR/bin/gh"
+  touch "$FX/sup"
+  run mqr run-once
+  [ "$status" -eq 0 ]
+  [ "$(outcome a)" = held ]
+  [[ "$(sed -n 2p "$ORCHESTRATE_STATE_DIR/o__r/merge-queue/a.outcome")" == "PR 5 carries the superseded-candidate label "* ]]
+  run grep -c 'pr merge\|pr list' "$FX/calls"
+  [ "$output" = 0 ]
+  run git -C "$BATS_TEST_TMPDIR/origin.git" rev-parse -q --verify refs/heads/a
+  [ "$status" -ne 0 ]
+  # The owner closes the other PR or removes the label: the next pass goes on, no retry needed.
+  rm "$FX/sup"
+  run mqr run-once
+  [ "$(outcome a)" = merged ]
+}
+
 @test "a transient lookup failure parks one item as waiting and the pass goes on" {
   wt a
   wt b

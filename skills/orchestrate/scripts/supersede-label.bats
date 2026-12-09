@@ -283,8 +283,9 @@ two_rivals_go() {
   [ "$status" -eq 10 ]
   [ "$output" = "exclude 6"$'\n'"superseded-candidate: PR #6 duplicates PR #8 — close #6? (held since $SINCE)" ]
   [ "$(cut -f2,3 "$REC" | sort | tr '\t\n' ': ')" = "sup:6:8:labelled sup:6:9:carried " ]
+  # sup:6:9 joined while sup:6:8 held #6: it kept that hold, so one label write in all (#578).
   count 'api -X POST'
-  [ "$output" = 2 ]
+  [ "$output" = 1 ]
 }
 
 @test "the owner removes the label in a pass where another of the PR's pairs is gone: its records drop, nothing read (#556 review)" {
@@ -366,6 +367,7 @@ two_rivals_go() {
   [ "${lines[2]}" = "superseded-conflict: PRs #6 and #7 each say they supersede the other — hold both; close one? (held since $SINCE)" ]
   [ "${#lines[@]}" -eq 3 ]
   { opr 6 "Supersedes #7" 20; opr 7 "Supersedes #9" 20; opr 9 "Supersedes #6" 20; opr 11 "Supersedes #12"; opr 12 ""; } | open_prs
+  labelled 6 7   # still held under a new pair: whether the owner removed the label is read (#578)
   sl pass
   [ "$status" -eq 10 ]
   [ "${lines[0]}" = "exclude 6" ]
@@ -375,6 +377,78 @@ two_rivals_go() {
   [ "${#lines[@]}" -eq 6 ]
   # conflict:6,7 is no longer reported while the cycle still holds 6 and 7: carried, not settled.
   [ "$(cut -f2,3 "$REC" | sort -u | tr '\t\n' ': ')" = "conflict:6,7:carried conflict:6,7,9:labelled sup:12:11:labelled " ]
+}
+
+@test "a newer PR joins the chain: the new pair keeps the hold and its since, with no second label write (#578)" {
+  { opr 5 "" 7; opr 8 "" 7; } | open_prs; route_open
+  sl pass
+  [ "$status" -eq 10 ]
+  { opr 5 "" 7; opr 8 "" 7; opr 9 "" 7; } | open_prs
+  labelled 5
+  ORCHESTRATE_NOW=$((ORCHESTRATE_NOW + 3600)) sl pass
+  [ "$status" -eq 10 ]
+  [ "${lines[0]}" = "exclude 5" ]
+  [ "${lines[1]}" = "exclude 8" ]
+  [ "${lines[2]}" = "superseded-candidate: PR #5 duplicates PR #9 for #7 — close #5? (held since $SINCE)" ]
+  [ "${lines[3]}" = "superseded-candidate: PR #8 duplicates PR #9 for #7 — close #8? (held since 2026-09-27T13:00:00Z)" ]
+  [ "$(grep -v '^8' "$REC" | cut -f2-4 | sort | tr '\t\n' ': ')" = "sup:5:8:carried:$SINCE sup:5:9:labelled:$SINCE " ]
+  count 'api -X POST repos/o/r/issues/5/labels'
+  [ "$output" = 1 ]
+}
+
+@test "a newer PR joins the chain in the pass the owner removed the label: released, not labelled back (#578)" {
+  { opr 5 "" 7; opr 8 "" 7; } | open_prs; route_open
+  sl pass
+  { opr 5 "" 7; opr 8 "" 7; opr 9 "" 7; } | open_prs
+  labelled 8
+  sl pass
+  [ "${lines[0]}" = "released 5 label removed by the owner; merges and reviews resume" ]
+  [ "${lines[1]}" = "exclude 8" ]
+  count 'api -X POST repos/o/r/issues/5/labels'
+  [ "$output" = 1 ]
+  [ "$(awk -F'\t' '$1 == 5 { print $2 ":" $3 }' "$REC")" = "sup:5:9:released" ]
+}
+
+@test "the owner released a PR, then a newer PR joins its chain: labelled again with a relabelled line (#578)" {
+  { opr 5 "" 7; opr 8 "" 7; } | open_prs; route_open
+  sl pass
+  labelled ""
+  sl pass
+  [ "$output" = "released 5 label removed by the owner; merges and reviews resume" ]
+  { opr 5 "" 7; opr 8 "" 7; opr 9 "" 7; } | open_prs
+  sl pass --dry-run
+  [ "$status" -eq 10 ]
+  run grep -c '^relabelled' <<<"$output"
+  [ "$output" = 0 ]
+  sl pass
+  [ "$status" -eq 10 ]
+  [ "${lines[0]}" = "relabelled 5 by sup:5:9; the owner released it for sup:5:8: remove the label again to release it" ]
+  [ "${lines[1]}" = "exclude 5" ]
+  [ "$(awk -F'\t' '$1 == 5 { print $2 ":" $3 }' "$REC")" = "sup:5:9:labelled" ]
+  count 'api -X POST repos/o/r/issues/5/labels'
+  [ "$output" = 2 ]
+}
+
+@test "a pass waits for the record lock: one held past the wait is exit 3, nothing changed (#578)" {
+  { opr 5 "" 7; opr 8 "" 7; } | open_prs; route_open
+  mkdir -p "$ORCHESTRATE_STATE_DIR/o__r"
+  exec 7>>"$REC.lock"
+  perl -MFcntl=:flock -e 'open(my $f, ">&=", 7) or exit 2; flock($f, LOCK_EX|LOCK_NB) or exit 1'
+  SUPERSEDE_LABEL_LOCK_WAIT=1 sl pass
+  exec 7>&-
+  [ "$status" -eq 3 ]
+  [ "$output" = "unknown: another supersede-label.sh pass holds $REC.lock; nothing changed" ]
+  [ ! -e "$REC" ]
+  count 'api -X POST'
+  [ "$output" = 0 ]
+  # Released: the next pass runs.
+  sl pass
+  [ "$status" -eq 10 ]
+  # A lock file that cannot be opened is exit 3 too.
+  rm -f "$REC.lock"; mkdir "$REC.lock"
+  sl pass
+  [ "$status" -eq 3 ]
+  [ "$output" = "unknown: cannot open $REC.lock; nothing changed" ]
 }
 
 @test "supersede status unknown: exit 3, nothing labelled or released; over REST, exit 4 with no read" {

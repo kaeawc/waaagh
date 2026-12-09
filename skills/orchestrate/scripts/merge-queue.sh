@@ -4,9 +4,12 @@
 # check command, push, open a PR if needed, wait for fresh readiness evidence, and merge it through
 # pr-merge.sh. One pass per `run-once`; there is no daemon and no sleep loop, so no role polls.
 # Base-merge conflicts (#560): regen-merge.sh runs first, as the one base merge. Only when it refuses
-# a conflict (exit 3) and every conflicted path (`git merge-tree`, nothing written) is a registry
-# file, a path matching a merge-sensitive pattern (<state dir>/merge-sensitive and
-# ORCHESTRATE_MERGE_SENSITIVE, read as registry-merge.sh reads them), does registry-merge.sh merge
+# a conflict (exit 3) and every conflicted path (`git merge-tree`, nothing written; its errors go to
+# the item's log, #576) is a registry file, a path matching a merge-sensitive pattern (<state
+# dir>/merge-sensitive and ORCHESTRATE_MERGE_SENSITIVE, read as registry-merge.sh reads them), and
+# none of them is also a generated file (a glob of generated-files.tsv, as regen-merge.sh reads it:
+# that one is parked `conflict`, "<paths>: a registry file and a generated file, not row-merged
+# without regenerating", #576), does registry-merge.sh merge
 # the base again: exit 0 continues as a clean merge; 3-6 park `conflict` with its last line as the
 # reason (after the supersede check below), 7 or anything else `error`; it has already aborted, so
 # the branch is left at its pre-merge HEAD. No pattern configured: it is never called; a clean
@@ -56,7 +59,10 @@
 #              an evidence session (roles/supersede-evidence.md), never a re-apply
 #   held       the item's PR is in the hold file (hold.sh), or its latest internal review verdict
 #              (review-ledger.sh) is not ship (also pr-merge.sh exit 14), or a release freeze is on
-#              (freeze.sh: every PR is held until `freeze.sh end`), or pr-merge.sh attempted nothing
+#              (freeze.sh: every PR is held until `freeze.sh end`), or its known PR carries the
+#              superseded-candidate label (supersede-label.sh, #578: read with the PR's state, before
+#              any fetch, base merge or check; pr-merge.sh exit 14 is the backstop for a PR
+#              labelled later or not yet known), or pr-merge.sh attempted nothing
 #              as a gate could not be verified (exit 9 and `unverified: ...; nothing was attempted`,
 #              e.g. merge-sensitive.sh paths cannot judge a version bump, #575: named, since it may
 #              never clear by itself; a transient one clears on the next pass): set aside so
@@ -234,15 +240,21 @@ park_if_held() {
   esac
 }
 
-# registry_only WORKTREE BASE: true when merging origin/BASE into WORKTREE's HEAD conflicts only in
-# registry files (#560): every conflicted path, read with `git merge-tree` (nothing written),
-# matches a merge-sensitive pattern as registry-merge.sh matches it (a `dir/` prefix, else a bash
-# glob where `*` also matches `/`). No pattern configured, or no conflicted path: false.
+# registry_only WORKTREE BASE LOG: true when merging origin/BASE into WORKTREE's HEAD conflicts only
+# in registry files (#560): every conflicted path, read with `git merge-tree` (nothing written; its
+# stderr goes to LOG, #576), matches a merge-sensitive pattern as registry-merge.sh matches it (a
+# `dir/` prefix, else a bash glob where `*` also matches `/`). No pattern configured, or no
+# conflicted path: false. Status 2, with those paths printed, when a conflicted registry file is
+# also a generated file (a glob of regen-merge.sh's spec, ORCHESTRATE_GENERATED_FILES else
+# <state dir>/generated-files.tsv, matched as regen-merge.sh matches it, #576): a row merge would
+# skip its regeneration, so the item is parked instead.
 registry_only() {
-  local pats p path hit n=0 first=yes
+  local pats gens p path hit n=0 first=yes re both=""
   pats=$({ file_of "$(orch_state_dir "$repo")/merge-sensitive"; tr ',' '\n' <<<"${ORCHESTRATE_MERGE_SENSITIVE:-}"; } |
     sed -e 's/#.*//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | awk 'NF && !seen[$0]++')
   [[ -n "$pats" ]] || return 1
+  gens=$(awk -F'\t' '$1 != "" && $1 !~ /^#/ && $2 != "" { print $1 }' \
+    "${ORCHESTRATE_GENERATED_FILES:-$(orch_state_dir "$repo")/generated-files.tsv}" 2>/dev/null || true)
   while IFS= read -r -d '' path; do
     if [[ "$first" == yes ]]; then first=no; continue; fi # the merged tree's id comes first
     hit=no
@@ -251,8 +263,13 @@ registry_only() {
       if [[ "$p" == */ ]]; then [[ "$path" != "$p"* ]] || hit=yes; elif [[ "$path" == $p ]]; then hit=yes; fi
     done <<<"$pats"
     [[ "$hit" == yes ]] || return 1
+    while IFS= read -r p; do
+      re=$(printf '%s' "$p" | sed -e 's/[.+^$(){}|\\]/\\&/g' -e 's/\*\*/@DS@/g' -e 's/\*/[^\/]*/g' -e 's/?/[^\/]/g' -e 's/@DS@/.*/g')
+      if [[ -n "$p" && "$path" =~ ^${re}$ ]]; then both+="${both:+ }$path"; break; fi
+    done <<<"$gens"
     n=$((n + 1))
-  done < <(git -C "$1" merge-tree --write-tree --name-only --no-messages -z HEAD "origin/$2" || true)
+  done < <(git -C "$1" merge-tree --write-tree --name-only --no-messages -z HEAD "origin/$2" 2>>"$3" || true)
+  if [[ -n "$both" ]]; then echo "$both"; return 2; fi
   ((n > 0))
 }
 
@@ -325,10 +342,16 @@ case "$cmd" in
       # a lost response or a retry never pushes, opens or merges a second time.
       if [[ -f "$qdir/$qid.pr" ]]; then
         known=$(<"$qdir/$qid.pr")
-        if ! kstate=$(orch_read_retry 3 gh pr view "$known" --repo "$repo" --json state | jq -re .state); then
+        if ! kstate=$(orch_read_retry 3 gh pr view "$known" --repo "$repo" --json state,labels |
+          jq -re '.state + (if [.labels[]?.name] | index("superseded-candidate") then " superseded" else "" end)'); then
           set_outcome "$qid" waiting "PR $known unreadable (transient); will re-check"; continue
         fi
-        if [[ "$kstate" == MERGED ]]; then set_outcome "$qid" merged "PR $known (confirmed on re-check)"; continue; fi
+        if [[ "$kstate" == MERGED* ]]; then set_outcome "$qid" merged "PR $known (confirmed on re-check)"; continue; fi
+        # A duplicate open PR (supersede-label.sh, #578) is held before any fetch, base merge or
+        # check; pr-merge.sh's exit 14 stays the backstop for a PR labelled since this read.
+        if [[ "$kstate" == *" superseded" ]]; then
+          set_outcome "$qid" held "PR $known carries the superseded-candidate label (a newer open PR duplicates it; supersede-label.sh report); closing one of the pair, or removing the label, clears it"; continue
+        fi
         # The head this queue last pushed stands for the PR's head here (#210).
         if park_if_held "$qid" "$known" "$(file_of "$qdir/$qid.pushed" 2>/dev/null)"; then continue; fi
       fi
@@ -381,8 +404,11 @@ case "$cmd" in
         mrc=0
         orch_run regen-merge.sh --worktree "$qwt" --base "$base" >>"$log" 2>&1 || mrc=$?
         # A conflict only in registry files goes to registry-merge.sh (#560; order: the header).
-        rwhy=""
-        if ((mrc == 3)) && registry_only "$qwt" "$base"; then
+        rwhy="" rgc=1
+        if ((mrc == 3)); then rgc=0; rgen=$(registry_only "$qwt" "$base" "$log") || rgc=$?; fi
+        # A registry file that is also generated is never row-merged: it needs regenerating (#576).
+        ((rgc != 2)) || rwhy="$rgen: a registry file and a generated file, not row-merged without regenerating; "
+        if ((rgc == 0)); then
           mrc=0
           rout=$(orch_run registry-merge.sh --repo "$repo" --worktree "$qwt" --base "$base" 2>&1) || mrc=$?
           printf '%s\n' "$rout" >>"$log"

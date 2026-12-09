@@ -153,3 +153,37 @@ CASES
   [ "$(outcome a)" = merged ]
   [ -z "$(calls)" ]
 }
+
+@test "a conflicted registry file that is also a generated file is parked as conflict, never row-merged (#576)" {
+  spy
+  sensitive 'reg/'
+  printf '# generated\nreg/gen*.txt\ttrue\n' >"$ORCHESTRATE_STATE_DIR/o__r/generated-files.tsv"
+  on_main reg/gen1.txt 'alpha\nzulu\n'
+  registry_conflict a 'alpha\nbravo\nzulu\n' 'alpha\ncharlie\nzulu\n'
+  on_lane a reg/gen1.txt 'alpha\nbravo\nzulu\n'
+  on_main reg/gen1.txt 'alpha\ncharlie\nzulu\n'
+  enqueue a
+  run mqr run-once
+  [ "$status" -eq 0 ]
+  [ "$(outcome a)" = conflict ]
+  [[ "$(reason a)" == "reg/gen1.txt: a registry file and a generated file, not row-merged without regenerating; see "* ]]
+  [ -z "$(calls)" ]
+  [ -z "$(git -C "$BATS_TEST_TMPDIR/a" status --porcelain)" ]
+}
+
+@test "git merge-tree's errors go to the item's log, not the terminal (#576)" {
+  spy
+  sensitive 'reg/'
+  registry_conflict a 'alpha\nbravo\nzulu\n' 'alpha\ncharlie\nzulu\n'
+  enqueue a
+  real=$(command -v git)
+  printf '#!/usr/bin/env bash\nfor x in "$@"; do [[ "$x" != merge-tree ]] || { echo "fatal: merge-tree spy" >&2; exit 128; }; done\nexec %s "$@"\n' "$real" >"$BATS_TEST_TMPDIR/bin/git"
+  chmod +x "$BATS_TEST_TMPDIR/bin/git"
+  run mqr run-once
+  rm "$BATS_TEST_TMPDIR/bin/git"
+  [ "$status" -eq 0 ]
+  [ "$(outcome a)" = conflict ]
+  [[ "$output" != *"merge-tree spy"* ]]
+  grep -q '^fatal: merge-tree spy$' "$ORCHESTRATE_STATE_DIR/o__r/merge-queue/logs/a.log"
+  [ -z "$(calls)" ]
+}

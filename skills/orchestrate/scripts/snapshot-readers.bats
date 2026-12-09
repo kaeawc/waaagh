@@ -66,6 +66,17 @@ calls() { grep -c "$1" "$FX/calls" || true; }
   [ -f "$ST/pr-snapshot/$H72.json" ]
 }
 
+@test "triage-tick: a PR held as a duplicate (superseded-candidate) is no review candidate (#578)" {
+  printf '72\tsup:72:80\tlabelled\tT\tline\n71\tsup:71:80\treleased\tT\tline\n' >"$ST/superseded"
+  run snap
+  [ "$status" -eq 0 ]
+  [ "$(snap_line prs)" = "prs open=3 reviews=head:1,stale:1,none:0 changes-requested=#71 superseded=#72" ]
+  # Every open PR held: the counts are zero, the held ones named.
+  printf '%s\tsup:%s:80\tcarried\tT\tline\n' 70 70 71 71 72 72 >"$ST/superseded"
+  run snap
+  [ "$(snap_line prs)" = "prs open=3 reviews=head:0,stale:0,none:0 superseded=#70,#71,#72" ]
+}
+
 @test "triage-tick: an unreadable snapshot says reviews=unknown, the rest of the line stands" {
   touch "$FX/snap-bad"   # gh-snapshot.sh exits 3 on a page without pullRequests
   run snap
