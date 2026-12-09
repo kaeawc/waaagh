@@ -3,7 +3,8 @@
 # guard left by a dead process (broken, the claim goes on), and a lock file that cannot be written
 # (exit 3). The flock guard (#503): a SIGKILLed holder's flock frees at once, concurrent claimers,
 # foreign releases, empty lock files, leftover guard dirs (live, reused, dead, pid-less), and no
-# child keeps the flock.
+# child keeps the flock. Per-device locks (#563): disjoint claims, host versus device, status,
+# dead-PID reclaim, record and release per lock.
 # Run: bats scripts/device-lock-gaps.bats
 
 setup() {
@@ -215,4 +216,97 @@ EOF
   [ "$status" -eq 0 ]
   [ -s "$BATS_TEST_TMPDIR/sleepers" ]
   kill $(cat "$BATS_TEST_TMPDIR/sleepers") 2>/dev/null || true
+}
+
+# --- per-device locks (#563) --------------------------------------------------------------------
+
+@test "claims on disjoint devices both hold; the same device is refused; check is per device" {
+  dl claim --name lane-a --pid $$ --device emulator-5554 --state-dir "${L%/*}"
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = claimed ]
+  dl claim --name lane-b --pid $$ --device 0D3C1E2A-1111-4222-8333-944455556666 --state-dir "${L%/*}"
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = claimed ]
+  dl claim --name lane-c --pid $$ --device emulator-5556 --device emulator-5554 --state-dir "${L%/*}"
+  [ "$status" -eq 3 ]
+  [[ "$output" == "held by lane-a (pid $$, 0s) on device emulator-5554" ]]
+  # All or none: the free device of the refused claim was not taken.
+  [ ! -e "$L.d/emulator-5556.lock" ]
+  dl check --name lane-b --device 0D3C1E2A-1111-4222-8333-944455556666 --state-dir "${L%/*}"
+  [ "$status" -eq 0 ]
+  dl check --name lane-b --device emulator-5554 --state-dir "${L%/*}"
+  [ "$status" -eq 4 ]
+  [ "$output" = "not owned: the lock is held by lane-a" ]
+}
+
+@test "a device id is written to a safe file name" {
+  dl claim --name a --pid $$ --device '..' --device 'host:5555' --path "$L"
+  [ "$status" -eq 0 ]
+  [ -f "$L.d/%2E%2E.lock" ]
+  [ -f "$L.d/host%3A5555.lock" ]
+  dl status --path "$L"
+  [[ "$output" == "held name=a pid=$$ age=0 live=yes devices=..,host:5555" ]]
+}
+
+@test "a host claim is refused while a device claim is live, and a device claim while a host claim is" {
+  dl claim --name lane-a --pid $$ --device emulator-5554 --path "$L"
+  [ "$status" -eq 0 ]
+  dl claim --name measure --pid $$ --host --path "$L"
+  [ "$status" -eq 3 ]
+  [ "$output" = "held by lane-a (pid $$, 0s) on device emulator-5554" ]
+  # A claim with neither --device nor --host is a host claim.
+  dl claim --name measure --pid $$ --path "$L"
+  [ "$status" -eq 3 ]
+  [ ! -e "$L" ]
+  dl release --name lane-a --path "$L"
+  [ "$output" = released ]
+  dl claim --name measure --pid $$ --host --path "$L"
+  [ "$status" -eq 0 ]
+  dl claim --name lane-b --pid $$ --device emulator-5556 --path "$L"
+  [ "$status" -eq 3 ]
+  [ "$output" = "held by measure (pid $$, 0s) for the whole host" ]
+  [ ! -e "$L.d/emulator-5556.lock" ]
+}
+
+@test "status lists every holder with its age and devices" {
+  dl status --path "$L"
+  [ "$output" = free ]
+  dl claim --name lane-a --no-pid --device emulator-5554 --device emulator-5556 --path "$L"
+  [ "$status" -eq 0 ]
+  ORCHESTRATE_NOW=$((ORCHESTRATE_NOW + 60)) dl claim --name lane-b --no-pid --device sim-1 --path "$L"
+  [ "$status" -eq 0 ]
+  ORCHESTRATE_NOW=$((ORCHESTRATE_NOW + 90)) dl status --path "$L"
+  [ "${#lines[@]}" -eq 2 ]
+  [[ " ${lines[*]} " == *" held name=lane-a pid=0 age=90 live=yes devices=emulator-5554,emulator-5556 "* ]]
+  [[ " ${lines[*]} " == *" held name=lane-b pid=0 age=30 live=yes devices=sim-1 "* ]]
+}
+
+@test "a device lock whose holder died is reclaimed; release and record work per lock" {
+  out=$( ("$SCRIPTS/device-lock.sh" claim --name lane-a --pid "$BASHPID" --device emulator-5554 --path "$L") )
+  ta=$(sed -n 's/^token //p' <<<"$out")
+  dl status --path "$L"
+  [[ "$output" == "held name=lane-a pid="*" live=no devices=emulator-5554" ]]
+  dl claim --name lane-b --pid $$ --device emulator-5554 --path "$L"
+  [ "$status" -eq 0 ]
+  tb=$(sed -n 's/^token //p' <<<"$output")
+  dl release --token "$ta" --path "$L"
+  [ "$output" = "not held by token" ]
+  # record: a new device under the same name and token; one another live holder has is refused.
+  dl claim --name lane-c --no-pid --device emulator-5558 --path "$L"
+  [ "$status" -eq 0 ]
+  dl record --token "$tb" --device emulator-5556 --path "$L"
+  [ "$output" = "recorded emulator-5554,emulator-5556" ]
+  [ "$(awk 'NR == 2 { print $1 }' "$L.d/emulator-5556.lock")" = "token=$tb" ]
+  dl record --token "$tb" --device emulator-5558 --path "$L"
+  [ "$status" -eq 3 ]
+  dl check --token "$tb" --device emulator-5556 --path "$L"
+  [ "$status" -eq 0 ]
+  dl release --token "$tb" --path "$L"
+  [ "$output" = released ]
+  dl status --path "$L"
+  [ "$output" = "held name=lane-c pid=0 age=0 live=yes devices=emulator-5558" ]
+  dl release --name lane-c --path "$L"
+  [ "$output" = released ]
+  dl status --path "$L"
+  [ "$output" = free ]
 }

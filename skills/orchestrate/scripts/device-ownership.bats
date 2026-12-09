@@ -46,12 +46,13 @@ devices() {
 lock() { "$SCRIPTS/device-lock.sh" "$@" --path "$L"; }
 has() { grep -qF -- "$2" "$1" || { echo "missing in ${1#"$ROOT"/}: $2"; return 1; }; }
 
-@test "claim records each --device; status shows them; old locks still read" {
+@test "claim records each --device in its own lock (moved there by #563); status shows them; old locks still read" {
   run lock claim --name lane-car --pid $$ --device emulator-5554 --device emulator-5556
   [ "$status" -eq 0 ]
-  [ "$(sed -n 3p "$L")" = "devices=emulator-5554,emulator-5556" ]
+  [ "$(sed -n 3p "$L.d/emulator-5556.lock")" = "devices=emulator-5556" ]
   run lock status
   [[ "$output" == "held name=lane-car pid=$$ "*" live=yes devices=emulator-5554,emulator-5556" ]]
+  lock release --name lane-car >/dev/null
   echo "$$ 1000 old" >"$L"
   ORCHESTRATE_NOW=1100 run lock status
   [ "$output" = "held name=old pid=$$ age=100 live=yes" ]
