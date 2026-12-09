@@ -101,6 +101,14 @@
 #   holding the input (the -I string, or left last), and git whose -C, --work-tree, --git-dir, -c
 #   core.worktree, GIT_WORK_TREE or GIT_DIR holds the input with a subcommand that rewrites a tree
 #   (reset, checkout, restore, clean, ...) are refused in a lane, as xargs tee is.
+#   #609 review: a wrapper whose words run out (`direnv exec`, `mise exec -j`, `timeout`, `xargs
+#   -I`) is refused, not a crash. `direnv exec WORD CMD...` runs WORD itself when it is no
+#   directory: both readings are judged (`.`, `..`, `~` and a word ending in / are only a
+#   directory), one the hook cannot spell out is refused; under find -exec the directory on disk
+#   decides, and a missing one is refused. mise/rtx global options before exec/x are read (-q, -v,
+#   -y, --silent, -j N, -E ENV, ...); -C/--cd and an unknown one are refused, in eval "$(...)" too.
+#   zsh's $~X, $=X, $^X (${~X}, ...) as the command word are expansions; no literal is used for $X
+#   when the line names IFS (bash splits on it). command -v/-V only looks a name up, as which does.
 #   stdbuf and ionice are skipped as wrappers.
 #   On a case-insensitive filesystem the protected and forbidden roots match in any case
 #   (`rm -r ~/.GRADLE`, #467): WAAAGH_LANE_CASEFOLD=yes|no, default yes when $OSTYPE is macOS or a
@@ -952,9 +960,12 @@ subst_var() {
 }
 # cmd_lit WORD: WORD is $NAME or ${NAME} and NAME holds a recorded literal (subst_var's terms) of
 # plain characters only (no quote, glob, $, backquote or backslash): prints it as written (#609).
+# Not when the line names IFS, or IFS is not the default: bash splits $X on IFS, so `X=rmx-rf;
+# IFS=x; $X ~` runs rm -rf ~ (#609 review). bash and zsh reset an IFS inherited from the
+# environment, so the hook's own (the default) is what the command's shell starts with.
 cmd_lit() {
   local name k
-  [[ "${depth:-0}" == 0 ]] || return 1
+  [[ "${depth:-0}" == 0 && "$vars_text" != *IFS* && "$IFS" == $' \t\n' ]] || return 1
   if [[ "$1" =~ ^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$ || "$1" =~ ^\$([A-Za-z_][A-Za-z0-9_]*)$ ]]; then name=${BASH_REMATCH[1]}; else return 1; fi
   for ((k = ${#var_names[@]} - 1; k >= 0; k--)); do
     [[ "${var_names[k]}" == "$name" ]] || continue
@@ -2331,7 +2342,11 @@ eval_sub() {
   local st=() w=""
   if [[ "${subn[$1]:-0}" == 1 ]]; then IFS=$US read -r -a st <<<"${subtoks[$1]}"; w=${st[0]:-}; w=${w##*/}; fi
   # direnv exec / mise exec run any command, whose output is no setup (#609).
-  case "$w ${st[1]:-}" in "direnv exec" | "mise exec" | "mise x" | "rtx exec" | "rtx x") w="$w ${st[1]}" ;; esac
+  # mise's global options come first (`mise -q exec`); one it does not know or -C/--cd counts as
+  # exec too (#609 review).
+  local r=0
+  [[ $w != mise && $w != rtx ]] || mise_pre "${st[@]:1}" || r=$?
+  if [[ $w == direnv && "${st[1]:-}" == exec ]] || [[ ($w == mise || $w == rtx) && ($r == 0 || $r == 1) ]]; then w="$w exec"; fi
   case "$w" in
     ssh-agent | gpg-agent | keychain | brew | direnv | pyenv | rbenv | nodenv | goenv | jenv | plenv | fnm | mise | rtx | zoxide | starship | opam | conda | dircolors | gdircolors | luarocks | path_helper)
       unseen_ev+=("eval \"\$($w ...)\"") ;;
@@ -3003,7 +3018,7 @@ mise_opts() {
       --) wn=$((n + 1)); return 0 ;;
       -h | --help | -V | --version) return 3 ;;
       -c | --command) wn=$((n + 1)); return 4 ;;
-      -j | --jobs | -E | --env) shift; n=$((n + 1)) ;;
+      -j | --jobs | -E | --env) if (($# < 2)); then wbad="$1 (no value)"; return 1; fi; shift; n=$((n + 1)) ;;
       --jobs=* | --env=* | -j[0-9]*) ;;
       --raw | --no-prepare | --fresh-env | -q | --quiet | --silent | -y | --yes | -v | -vv | -vvv | --verbose | --no-config | --offline | --locked) ;;
       -*) wbad=$1; return 1 ;;
@@ -3015,6 +3030,37 @@ mise_opts() {
   wn=$n
   if [[ $pos == yes ]]; then wbad="(no -- before the command)"; return 1; fi
   return 0
+}
+# mise_pre WORD...: the words after `mise` (or rtx) up to its subcommand (#609 review): its global
+# options (-q, -v, -y, --silent, --debug, ...; -j/--jobs N, -E/--env ENV, --log-level L). Sets wn
+# to the subcommand's index: 0 when it is exec or x, 5 for another one or none (mise runs no
+# command it is given), 3 for --help/--version, 1 (wbad) for -C/--cd (another directory), an option
+# it does not list or one missing its value.
+mise_pre() {
+  local n=0
+  wn=0 wbad=""
+  while (($#)); do
+    case "$1" in
+      exec | x) wn=$n; return 0 ;;
+      -h | --help | -V | --version) return 3 ;;
+      -C* | --cd | --cd=*) wbad=$1; return 1 ;;
+      -j | --jobs | -E | --env | --log-level) if (($# < 2)); then wbad="$1 (no value)"; return 1; fi; shift; n=$((n + 1)) ;;
+      --jobs=* | --env=* | --log-level=* | -j[0-9]* | -E?*) ;;
+      -q | --quiet | --silent | -y | --yes | -v | -vv | -vvv | --verbose | --debug | --trace | --no-config | --offline | --locked | --raw) ;;
+      -*) wbad=$1; return 1 ;;
+      *) wn=$n; return 5 ;;
+    esac
+    shift; n=$((n + 1))
+  done
+  wn=$n
+  return 5
+}
+# rejudge TERM BASE DEPTH INDEX...: analyze_simple on the caller's args/argx words at INDEX..., in
+# order: a second reading of a wrapper's words (direnv exec, #609 review).
+rejudge() {
+  local term=$1 base=$2 depth=$3 k w=() tok_x=""; shift 3
+  for k; do w+=("${args[k]}"); tok_x+=${argx[k]:-0}; done
+  analyze_simple "$term" "$base" "$depth" ${w[@]+"${w[@]}"}
 }
 find_excl() {
   local s=$1 b p k S
@@ -3102,6 +3148,8 @@ analyze_simple() {
         arch | sandbox-exec | chronic | exec | nohup | env)
         # env: options again after NAME=VALUE words (`env A=1 -i`: env itself runs `-i`, read as an
         # option here, which only judges more).
+        # command -v / -V only looks the name up, as which and type -P do: it runs nothing (#609 review).
+        if [[ $t == command ]]; then for v in "${args[@]:i+1}"; do [[ "$v" == -?* && "$v" != -- ]] || break; [[ "$v" != *[vV]* ]] || return 0; done; fi
         while :; do
           wrc=0
           wrap_opts "$t" "${args[@]:i+1}" || wrc=$?
@@ -3132,18 +3180,33 @@ analyze_simple() {
       '{' | '}' | '!' | then | do | else | elif | if | while | until) plain=no; ((i += 1)) ;;
       # Exec wrappers (#609): `direnv exec DIR CMD...` and `mise exec [opts] [TOOL@VER...] -- CMD...`
       # (mise x, rtx exec) run CMD, judged here; mise's -c STRING as sh -c STRING (mise_opts).
-      direnv) [[ "${args[i+1]:-}" == exec ]] || break; ((i += 3)) ;;
+      # direnv runs WORD itself when it is no directory (#609 review): the DIR reading is judged
+      # here on its own (rejudge), then the loop goes on with WORD as the command. `.`, `..`, `~`
+      # and a word ending in / are only a directory; a WORD the hook cannot spell out is refused.
+      direnv)
+        [[ "${args[i+1]:-}" == exec ]] || break
+        if ((i + 2 >= ${#args[@]})); then glob_refuse "direnv exec" "it names no directory or command; run the command directly"; return 0; fi
+        if [[ "${argx[i+2]:-0}" == 1 ]]; then glob_refuse "direnv exec ${args[i+2]}" "direnv runs this word as the command when it is no directory, and the hook cannot spell it out; run the command directly"; return 0; fi
+        unmark "${args[i+2]}"
+        case "$um" in
+          . | .. | '~' | */) if ((i + 3 >= ${#args[@]})); then glob_refuse "direnv exec $um" "it names no command; run the command directly"; return 0; fi; ((i += 3)) ;;
+          *) local dk ridx=(); for ((dk = 0; dk < i; dk++)); do ridx+=("$dk"); done; for ((dk = i + 3; dk < ${#args[@]}; dk++)); do ridx+=("$dk"); done; ((i + 3 >= ${#args[@]})) || rejudge "$term" "$base" "$depth" "${ridx[@]}"; ((i += 2)) ;;
+        esac ;;
       mise | rtx)
-        [[ "${args[i+1]:-}" == exec || "${args[i+1]:-}" == x ]] || break
         wrc=0
-        mise_opts "${args[@]:i+2}" || wrc=$?
+        mise_pre "${args[@]:i+1}" || wrc=$?
+        ((wrc != 5)) || break
+        if ((wrc == 3)); then return 0; fi
+        if ((wrc == 1)); then glob_refuse "$t $wbad" "a global option the hook does not know, one missing its value or a run in another directory (-C/--cd); run the command directly"; return 0; fi
+        local mi=$((i + 1 + wn))
+        mise_opts "${args[@]:mi+1}" || wrc=$?
         if ((wrc == 3)); then return 0; fi
         if ((wrc == 1)); then glob_refuse "$t exec $wbad" "an option the hook does not know or a run in another directory (--cd), or no -- before the command; run the command directly"; return 0; fi
         if ((wrc == 4)); then
-          if [[ "${argx[i+2+wn]:-0}" == 1 ]]; then glob_refuse "$t exec -c" "its command holds an expansion the hook cannot spell out, which the shell runs as code; run the commands directly"; else analyze "${args[i+2+wn]:-}" "$base" $((depth + 1)); fi
+          if [[ "${argx[mi+1+wn]:-0}" == 1 ]]; then glob_refuse "$t exec -c" "its command holds an expansion the hook cannot spell out, which the shell runs as code; run the commands directly"; else analyze "${args[mi+1+wn]:-}" "$base" $((depth + 1)); fi
           return 0
         fi
-        ((i += 2 + wn)) ;;
+        i=$((mi + 1 + wn)) ;;
       xargs | gxargs)
         via_xargs=yes; ((i += 1))
         while ((i < ${#args[@]})) && [[ "${args[i]}" == -* ]]; do
@@ -3162,6 +3225,9 @@ analyze_simple() {
       *) break ;;
     esac
   done
+  # A wrapper that skipped past the last word (`timeout`, `xargs -I`: a value or the command it
+  # runs is missing) is malformed: refused, not a crash under set -u (#609 review).
+  if ((i > ${#args[@]})); then glob_refuse "${args[*]}" "a wrapper is missing an option's value or the command it runs, so the hook cannot tell what runs; run the command directly"; return 0; fi
   if [[ -n "$gplus" ]] && ((i < ${#args[@]})); then
     glob_refuse "$gplus" "it appends to a GIT_WORK_TREE or GIT_DIR the hook cannot see, so it cannot tell which work tree git uses; set it with ="; return 0
   fi
@@ -3188,9 +3254,10 @@ analyze_simple() {
   # A command named by an expansion the hook cannot spell out ($X, "$X", ${X}, $(...), a backquote;
   # its name after the last / still holds one) may delete or write anything (#609): refused, unless
   # the word is $NAME or ${NAME} holding a recorded literal (cmd_lit), judged as the words it splits
-  # into. `$EDITOR file` is refused too: an editor writes.
-  if [[ "${argx[i]:-0}" == 1 ]]; then
-    unmark "${args[i]}"
+  # into. `$EDITOR file` is refused too: an editor writes. zsh's $~X, $=X and $^X (glob, split and
+  # rc-expand flags; ${~X} and the rest arrive flagged) are expansions too (#609 review).
+  unmark "${args[i]}"
+  if [[ "${argx[i]:-0}" == 1 || "$um" == *'$'[~=^]* ]]; then
     local cw=$um lit lw=() k
     if [[ "${cw##*/}" == *['$`}']* ]]; then
       if ! lit=$(cmd_lit "$cw"); then glob_refuse "$cw" "the command is named by an expansion the hook cannot spell out, so it cannot tell what runs; name the command"; return 0; fi
@@ -3541,12 +3608,27 @@ analyze_simple() {
           case "$xw" in
             busybox | toybox) xi=$((xi + 1)) ;;
             # direnv exec DIR CMD and mise exec ... -- CMD run CMD (#609); mise -c and the rest refused.
-            direnv) [[ "${a[xi+1]:-}" == exec ]] || break; xi=$((xi + 3)) ;;
+            # direnv runs WORD itself when it is no directory (#609 review): the directory on disk
+            # decides; one the hook cannot spell out or find (or relative under -execdir) is refused.
+            direnv)
+              [[ "${a[xi+1]:-}" == exec ]] || break
+              unmark "${a[xi+2]:-}"
+              case "$um" in
+                . | .. | '~' | */) xi=$((xi + 3)) ;;
+                *)
+                  if [[ -z "$um" || "$um" == *['$`']* || "$um" == *'{}'* ]]; then wrc=1 wbad="exec $um"; break; fi
+                  if [[ ( "${a[j]}" == -execdir || "${a[j]}" == -okdir ) && "$um" != /* ]]; then wrc=1 wbad="exec $um"; break; fi
+                  if ! xv=$(expand "$um" "$base") || [[ ! -e "$xv" ]]; then wrc=1 wbad="exec $um"; break; fi
+                  if [[ -d "$xv" ]]; then xi=$((xi + 3)); else xi=$((xi + 2)); fi ;;
+              esac ;;
             mise | rtx)
-              [[ "${a[xi+1]:-}" == exec || "${a[xi+1]:-}" == x ]] || break
-              mise_opts "${a[@]:xi+2}" || wrc=$?
+              mise_pre "${a[@]:xi+1}" || wrc=$?
+              if ((wrc == 5)); then wrc=0; break; fi
+              ((wrc == 0)) || break
+              xi=$((xi + 1 + wn))
+              mise_opts "${a[@]:xi+1}" || wrc=$?
               if ((wrc != 0)); then wrc=1 wbad="exec ${wbad:--c}"; break; fi
-              xi=$((xi + 2 + wn)) ;;
+              xi=$((xi + 1 + wn)) ;;
             nice | timeout | gtimeout | sudo | doas | stdbuf | gstdbuf | ionice | command | nohup | time | caffeinate | \
               arch | sandbox-exec | chronic | env)
               wrap_opts "$xw" "${a[@]:xi+1}" || wrc=$?

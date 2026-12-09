@@ -1406,3 +1406,84 @@ A=x\"\$0\" git clean -fdx'" "$LANE" "inside a longer word"
   expect allow 'cat l | xargs chmod -R 000' "$MAIN"
   done_
 }
+
+@test "a wrapper whose words run out is refused, not a crash (#609 review)" {
+  local c
+  for c in 'direnv exec; rm -rf ~' 'rm -rf ~; direnv exec' 'direnv exec && rm -rf ~' 'sudo direnv exec; rm -rf ~' \
+    'mise exec -j; rm -rf ~' 'mise exec -E; rm -rf ~' 'mise x --jobs; rm -rf ~' 'cat l | xargs mise exec -j; rm -rf ~' \
+    'timeout; rm -rf ~' 'cat l | xargs -I; rm -rf ~'; do
+    expect deny "$c" "$LANE" "rm -r ~: protected path $HOME"
+    expect deny "$c" "$MAIN" "rm -r ~: protected path $HOME"
+  done
+  expect deny 'cat l | xargs direnv exec' "$LANE" "direnv exec: it names no directory or command"
+  expect deny 'cat l | xargs -I' "$LANE" "a wrapper is missing an option's value or the command it runs"
+  done_
+}
+
+@test "direnv exec WORD runs WORD when it is no directory: both readings are judged (#609 review)" {
+  local c
+  for c in 'direnv exec /bin/rm -rf ~' "direnv exec /bin/sh -c 'rm -rf ~'" 'find . -exec direnv exec /bin/rm -rf ~ \;'; do
+    expect deny "$c" "$LANE" "rm -r ~: protected path $HOME"
+    expect deny "$c" "$MAIN" "rm -r ~: protected path $HOME"
+  done
+  expect deny 'cat l | xargs direnv exec /bin/rm -rf' "$LANE" "xargs rm -r"
+  expect deny 'direnv exec "$D" rm -rf build' "$LANE" "direnv runs this word as the command"
+  expect deny 'find . -exec direnv exec nosuch ls \;' "$LANE" "find -exec direnv exec nosuch"
+  # Pins: a directory, then a harmless command, in either reading.
+  for c in 'direnv exec . make' 'direnv exec /tmp ls' 'find . -exec direnv exec /tmp ls \;' 'direnv exec /usr/bin/true x'; do
+    expect allow "$c"
+  done
+  done_
+}
+
+@test "mise and rtx global options before exec/x are read; -C/--cd and unknown ones are refused (#609 review)" {
+  local c
+  for c in 'mise -q exec -- rm -rf ~' 'mise -y x -- rm -rf ~' "mise -v exec -c 'rm -rf ~'" 'mise --silent exec -- rm -rf ~' \
+    'rtx -q exec -- rm -rf ~' 'find . -exec mise -q exec -- rm -rf ~ \;' 'mise -j 2 -E dev exec -- rm -rf ~'; do
+    expect deny "$c" "$LANE" "rm -r ~: protected path $HOME"
+    expect deny "$c" "$MAIN" "rm -r ~: protected path $HOME"
+  done
+  expect deny 'cat l | xargs mise -q exec -- rm -rf' "$LANE" "xargs rm -r"
+  expect deny 'mise -C / exec -- rm -rf build' "$LANE" "mise -C"
+  expect deny 'mise --cd=/ x -- ls' "$LANE" "mise --cd=/"
+  expect deny 'mise --frobnicate exec -- ls' "$LANE" "mise --frobnicate"
+  expect deny 'eval "$(mise -q exec -- cat x)"' "$LANE" "\$(mise exec ...)"
+  expect deny 'eval "$(mise --cd / exec -- cat x)"' "$LANE" "\$(mise exec ...)"
+  # Pins: what they run here is harmless, another subcommand runs nothing it is given.
+  for c in 'mise -q exec -- node -v' 'mise -q install' 'mise --version' 'eval "$(mise -q activate zsh)"' \
+    'find . -exec mise -q exec -- ls \;'; do
+    expect allow "$c"
+  done
+  done_
+}
+
+@test "zsh \$~X, \$=X and \$^X as the command word are expansions (#609 review)" {
+  local c
+  for c in '$~X -rf ~' '$=X -rf ~' '$^X -rf ~' 'X=rm; $~X -rf ~' '"$~X" -rf ~' 'x/$=X -rf ~'; do
+    expect deny "$c" "$LANE" "the command is named by an expansion"
+  done
+  expect ask '$=X -rf build' "$MAIN" "the command is named by an expansion"
+  expect allow 'echo $~X'
+  done_
+}
+
+@test "no literal is used for \$X when the line names IFS: bash splits on it (#609 review)" {
+  local c
+  for c in 'X=rmx-rf; IFS=x; $X ~' 'IFS=x; X=rmx-rf; $X ~' 'X=rm,-rf; IFS=,; $X ~' 'X=ls; IFS=s; $X'; do
+    expect deny "$c" "$LANE" "the command is named by an expansion"
+  done
+  expect allow 'X=ls; $X'
+  done_
+}
+
+@test "command -v and -V look a name up, as which does: allowed (#609 review)" {
+  local c
+  for c in 'command -v "$X"' 'command -v $X >/dev/null || echo missing' \
+    'if command -v "$tool" >/dev/null 2>&1; then echo ok; fi' 'command -V "$X"' 'command -pv "$X"'; do
+    expect allow "$c" "$LANE"
+    expect allow "$c" "$MAIN"
+  done
+  # Pin: command without -v/-V runs the word, still refused.
+  expect deny 'command "$X" -rf ~' "$LANE" "the command is named by an expansion"
+  done_
+}
