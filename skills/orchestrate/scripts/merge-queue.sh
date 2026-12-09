@@ -30,8 +30,9 @@
 #   merged     done; the only outcome that satisfies a dependent
 #   waiting    pushed, but not merged yet: checks pending or not reported, mergeability unknown,
 #              GitHub not yet showing the pushed head, a merge queued on GitHub, a merge whose
-#              outcome could not be read back, a merge pending after a 5xx or "already in
-#              progress" (an outage also stops the pass: `paused:`, exit 0), a merge refused
+#              outcome could not be read back (pr-merge.sh exit 9 with no `nothing was attempted`),
+#              a merge pending after a 5xx or "already in progress" (an outage also stops the
+#              pass: `paused:`, exit 0), a merge refused
 #              because the PR touches a merge-sensitive path and the base moved past it (the next
 #              pass merges the base in again, re-runs the check and pushes, so it merges only
 #              after a fresh green run) or because another merge holds that path's lock, a merge
@@ -55,7 +56,10 @@
 #              an evidence session (roles/supersede-evidence.md), never a re-apply
 #   held       the item's PR is in the hold file (hold.sh), or its latest internal review verdict
 #              (review-ledger.sh) is not ship (also pr-merge.sh exit 14), or a release freeze is on
-#              (freeze.sh: every PR is held until `freeze.sh end`): set aside so
+#              (freeze.sh: every PR is held until `freeze.sh end`), or pr-merge.sh attempted nothing
+#              as a gate could not be verified (exit 9 and `unverified: ...; nothing was attempted`,
+#              e.g. merge-sensitive.sh paths cannot judge a version bump, #575: named, since it may
+#              never clear by itself; a transient one clears on the next pass): set aside so
 #              the rest of the queue runs, nothing pushed or merged for it. Every pass re-checks it
 #              (a known PR before any fetch or push) and resumes it once `hold.sh release` (or
 #              check --release) has cleared the hold, or a newer ship verdict is recorded; no
@@ -476,7 +480,8 @@ case "$cmd" in
           *) set_outcome "$qid" blocked "PR $pr: $verdict $detail"; continue ;;
         esac
       fi
-      rc=0
+      rc=0 lsz=0
+      [[ ! -f "$log" ]] || lsz=$(wc -c <"$log")
       ORCHESTRATE_GIT_DIR=$qwt orch_run pr-merge.sh "${margs[@]}" >>"$log" 2>&1 || rc=$?
       case "$rc" in
         0) set_outcome "$qid" merged "PR $pr" ;;
@@ -484,7 +489,11 @@ case "$cmd" in
         6) set_outcome "$qid" blocked "admin merge refused, see $log" ;;
         7) set_outcome "$qid" waiting "pr-merge found it not ready, see $log" ;;
         8) set_outcome "$qid" waiting "merge queued on GitHub; will confirm" ;;
-        9) set_outcome "$qid" waiting "merge outcome unknown; will reconcile" ;;
+        9) # A gate pr-merge.sh could not verify (`...; nothing was attempted`, this run's output only)
+          # is no unknown merge: held under its own reason, which may never clear by itself (#575).
+          uv=$(tail -c +"$((lsz + 1))" "$log" | grep '^unverified: .*; nothing was attempted$' | tail -n 1 || true)
+          if [[ -n "$uv" ]]; then set_outcome "$qid" held "PR $pr not merged, ${uv%; nothing was attempted}; pr-merge.sh attempted nothing, every pass re-checks it"; continue; fi
+          set_outcome "$qid" waiting "merge outcome unknown; will reconcile" ;;
         11) # A version constant another PR or the base already took: a base merge cannot change it.
           # Only pr-merge.sh's last `stale:` line (a warning may follow it): the log keeps earlier passes' lines.
           cst=$(grep '^stale: ' "$log" | tail -n 1 | grep '^stale: PR [0-9]* sets version constant' || true)
