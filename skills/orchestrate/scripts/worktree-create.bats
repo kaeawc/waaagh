@@ -417,6 +417,36 @@ remove() { printf '{"hook_event_name":"WorktreeRemove","cwd":"%s","worktree_path
   [ "$(git -C "$R/race" symbolic-ref --short HEAD)" = worktree-race ]
 }
 
+@test "a create that loses the branch race waits for the winner's tree and reuses it (#611)" {
+  # Widen the window git leaves between making worktree-<name> and registering the tree: a `git`
+  # first in GIT_EXEC_PATH slows the `git branch` that `worktree add -b` runs, after it succeeds.
+  # Unlocked, each loser's add fails on the existing branch, finds no tree to reuse and prints nothing.
+  local real
+  real=$(git --exec-path)
+  mkdir -p "$T/xp"
+  printf '#!/bin/bash\nexport GIT_EXEC_PATH=%q\nif [[ "$1" == branch ]]; then sleep 0.5; "$GIT_EXEC_PATH/git" "$@" || exit; sleep 2; exit 0; fi\nexec "$GIT_EXEC_PATH/git" "$@"\n' "$real" >"$T/xp/git"
+  chmod +x "$T/xp/git"
+  for k in 1 2 3; do GIT_EXEC_PATH=$T/xp create slow >"$T/out$k" 2>/dev/null & done
+  wait
+  for k in 1 2 3; do [ "$(cat "$T/out$k")" = "$R/slow" ]; done
+  [ "$(git -C "$R/slow" symbolic-ref --short HEAD)" = worktree-slow ]
+  [ ! -e "$(git -C "$M" rev-parse --path-format=absolute --git-common-dir)/waaagh-worktree-create.lock" ]
+}
+
+@test "a lock left by a create that is gone is taken over" {
+  local lock
+  lock=$(git -C "$M" rev-parse --path-format=absolute --git-common-dir)/waaagh-worktree-create.lock
+  mkdir "$lock"
+  # A PID no process has: a child that has exited.
+  sh -c 'exit 0' & local dead=$!
+  wait "$dead"
+  echo "$dead" >"$lock/pid"
+  run --separate-stderr create stale
+  [ "$status" -eq 0 ]
+  [ "$output" = "$R/stale" ]
+  [ ! -e "$lock" ]
+}
+
 @test "remove takes the trees create put in .claude/worktrees for bare, submodule and separate-git-dir layouts" {
   export WAAAGH_WORKTREE_HOOK=off
   # Bare plus a linked worktree.

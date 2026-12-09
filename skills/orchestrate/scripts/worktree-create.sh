@@ -18,7 +18,7 @@
 #   in this run: a linked worktree of this repository (never the main checkout) that has
 #   worktree-<name> checked out, is on disk, is not marked prunable and whose .git leads here,
 #   wherever it is, is reused (its path printed), also when a concurrent create of the name won the
-#   race; a kept worktree-<name> branch is checked out again; a path taken by anything (a lane on
+#   race (creates in one repository take turns, a lock in its git dir); a kept worktree-<name> branch is checked out again; a path taken by anything (a lane on
 #   its own branch in the shared root, a stray directory, any registration, even one whose directory
 #   is gone) is left untouched and <path>-2, -3 ... is used. worktree-<name> held by a tree that is
 #   not there fails with git's message, as the default does. A tree mid-rebase, -am or -bisect of
@@ -302,6 +302,34 @@ reuse_own() {
   done < <(worktrees "$top")
   return 0
 }
+
+# One create at a time per repository (#611). Without it a create that loses to a concurrent create
+# of the same name sees the winner's new branch before the winner's tree is registered and checked
+# out: its own `worktree add -b` fails, reuse_own finds no tree yet, and it fails. Holding the lock,
+# a waiter starts after the winner is done and reuses its tree. The lock is a directory in the git
+# common dir holding its owner's PID, removed on exit; one whose owner is gone is taken over. After
+# about a minute of waiting on a live owner the create goes ahead without it (this hook never fails
+# where Claude Code's default would succeed), with a note on stderr.
+lock=$common/waaagh-worktree-create.lock
+unlock() { [[ "$(cat "$lock/pid" 2>/dev/null || true)" != "$$" ]] || rm -rf "$lock"; }
+# drop_stale OWNER: remove the lock when it still names OWNER (gone); a lock another waiter took
+# over meanwhile is put back when its place is free.
+drop_stale() {
+  local held=$lock.stale.$$
+  mv "$lock" "$held" 2>/dev/null || return 0
+  if [[ "$(cat "$held/pid" 2>/dev/null || true)" == "$1" || -e "$lock" ]]; then rm -rf "$held"; else mv "$held" "$lock" 2>/dev/null || rm -rf "$held"; fi
+}
+take_lock() {
+  local i owner=""
+  for ((i = 0; i < 600; i++)); do
+    if mkdir "$lock" 2>/dev/null; then trap unlock EXIT; echo "$$" >"$lock/pid"; return 0; fi
+    owner=$(cat "$lock/pid" 2>/dev/null || true)
+    if [[ -n "$owner" ]] && ! kill -0 "$owner" 2>/dev/null; then drop_stale "$owner"; continue; fi
+    sleep 0.1
+  done
+  echo "worktree-create.sh create: $lock held by ${owner:-an unknown process} for over a minute: going ahead without it" >&2
+}
+take_lock
 reuse_own
 
 dest=""
