@@ -13,7 +13,9 @@ name: Coverage
 # dev/coverage-weights.tsv; a new suite lands in some shard by itself) and uploads its resultset.
 # The `coverage` job (the check name branch protection knows) merges them, prints the table and
 # judges the floors on the merged numbers. To add a shard, add it to the matrix and raise N in the
-# --shard line together.
+# --shard line together. bashcov is one Ruby process that reads every traced line, and it is the
+# bottleneck: at 4 shards it sat at 100% CPU and a shard of about 600 weighed seconds took 28
+# minutes, so there are 6.
 on:
   push:
     branches: [main]
@@ -41,7 +43,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # bats from its pinned release (commit checked), as in test.yml.
@@ -61,7 +63,7 @@ jobs:
           git config --global commit.gpgsign true
           git config --global gpg.program false
       - name: Coverage (this shard's suites under bashcov)
-        run: dev/coverage.sh --shard ${{ matrix.shard }}/4
+        run: dev/coverage.sh --shard ${{ matrix.shard }}/6
       # The resultset, subset.txt and test.log, for the merge (and test.log for --weights).
       - name: Upload shard coverage
         if: ${{ !cancelled() }}
