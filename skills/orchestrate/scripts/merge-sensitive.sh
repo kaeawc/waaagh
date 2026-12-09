@@ -24,8 +24,9 @@
 #           `unverified:`, exit 0, 3 or 9. With --pr N its recorded entries count and a stale
 #           verdict is recorded; without (no PR opened yet) neither, the line names `the branch of
 #           DIR` instead of `PR N`, and every open PR on B counts as earlier. Earlier open PRs are
-#           read from GitHub as for `check`; nothing else is. Only DIR's diff decides whether a
-#           constant is reached: no file configured or touched reads nothing at all.
+#           read from GitHub as for `check`; nothing else is. Only DIR's diff, its own commits
+#           (#554, below) and the PR's entries decide whether a constant is reached: no file
+#           configured reads nothing at all, and none touched reads nothing from GitHub.
 # Protected paths = the merge-sensitive patterns plus the shared manifests, one per line from
 # <state dir>/merge-manifests and ORCHESTRATE_MERGE_MANIFESTS (same syntax; either one, even
 # empty, replaces the default). Default, at the root or in any directory: package.json and the
@@ -53,18 +54,42 @@
 # `stale: the branch of DIR sets version constant`); merge-queue.sh parks the item `blocked` on
 # it: merging the base in cannot change the verdict, a new value can.
 # Recorded verdicts: each constant-stale verdict adds `<pr> <file> <value>` to
-# <state dir>/version-constants.stale (temp file + mv, every write under one flock on
-# version-constants.stale.lock, waited for up to 30 s (MERGE_SENSITIVE_LOCK_WAIT, for tests), so two writers never lose an entry). Once the base is merged in, the PR's diff
-# may no longer show the constant (git merges two equal bumps cleanly), so while a PR has an entry
-# the file stays in its `paths`, and `check` reads the constant at the PR's head: still `stale`
-# while that value is not above both the recorded value and the base's; above both, the entry is
-# dropped and the usual checks run. Delete a line by hand to clear a PR (e.g. the earlier PR it
-# waited for was closed unmerged).
+# <state dir>/version-constants.stale, then ` <rival>` when an earlier open PR (not the base) was
+# the cause (temp file + mv, every write under one flock on version-constants.stale.lock, waited
+# for up to 30 s (MERGE_SENSITIVE_LOCK_WAIT, for tests), so two writers never lose an entry). Once
+# the base is merged in, the PR's diff may no longer show the constant (git merges two equal bumps
+# cleanly), so while a PR has an entry the file stays in its `paths`, and `check` reads the
+# constant at the PR's head: still `stale` while that value is not above both the recorded value
+# and the base's; above both, the entry is dropped and the usual checks run.
+# Sweep (#555): `check` first drops the PR's entries whose rival PR is closed unmerged, so the
+# PR is no longer held for a value nobody took: one batched GraphQL read of the rivals' states
+# (paced like every read here, orch_gh_priority normal), then one edit under the same flock. A
+# failed read keeps every entry (fail safe: the PR stays held); a merged or open rival keeps its
+# entry. An entry without a rival (the base had the value) is never swept; delete a line by hand
+# to clear a PR otherwise.
+# A bump hidden before any check (#554): a branch brought up to date outside the merge queue
+# (GitHub's "Update branch", a lane's own merge of origin/B) loses a bump the base also made from
+# its diff, with nothing recorded. So with constants configured, `paths`, `check` and `constants`
+# also read the PR's commits (`gh api pulls/N/commits`; for `constants`, `git rev-list --parents
+# HEAD ^origin/B` in DIR), walk the first-parent chain from the head down to the fork point (the
+# base commit the branch was cut from, not the merge-base after a merge) and cut it at each merge
+# of the base (a merge whose second parent is not one of the PR's commits). A constant is the
+# PR's own when one of those stretches of its own commits changes its value; its value is then
+# the head's, judged as if the diff showed it. Why not the head against the fork point alone: a
+# PR that never touches the constant but merged in a base that bumped it differs from its fork
+# point just as much, and would be held for a bump it never made. Why not record each PR's value
+# the first time a check sees it: the update this is about lands before any check, so nothing
+# would be recorded. The head is compared with the fork point first; equal values read nothing
+# more. Limits: a rebase onto the base rewrites the fork point (the bump's commit then conflicts
+# or drops), and a PR of 250+ commits is unverified (GitHub lists no more).
 # Cost of a check that reaches a constant (the PR touches its file or has an entry): the PR's
 # patch (1 paginated read), per recorded entry 1 read of the file at the head, per constant hit 1
 # read of the file on the base, 1 `gh pr list` of the base's open PRs with their file names, and
 # 1 paginated patch read per earlier non-draft one whose files include a hit's file (or list
-# 100+ files). Each read is retried up to 3 times (gh-read.sh).
+# 100+ files). With constants configured, `paths` and `check` also read the PR's commits (1
+# paginated read); only when the chain has a merge of the base, per constant 2 reads of its file
+# (head, fork point) and, when those differ, 2 per merge. `check` adds 1 GraphQL read when the
+# PR's entries name a rival. Each read is retried up to 3 times (gh-read.sh).
 # Exit: 0 clear (check) or listed (paths) | 2 usage | 3 stale | 9 unverified (a read failed, or the
 #       merge-result check could not be set up): treat as not clear
 set -euo pipefail
@@ -129,23 +154,93 @@ constants() {
     printf '%s\t%s\t%s\n' "$f" "$n" "$re"
   done <"$cfg"
 }
-# record PR FILE VALUE: a constant-stale verdict, kept until the PR's head value is above it.
-# forget PR FILE: drop it. Both rewrite the file through a temp file and mv under one flock on
-# $sfile.lock (fd 9, waited for up to 30 s), so writers for any constant are serialized and none
-# loses another's entry. Status 1: the lock was not taken, nothing written.
-stale_edit() {
+# record PR FILE VALUE [RIVAL]: a constant-stale verdict, kept until the PR's head value is above
+# it; RIVAL is the earlier open PR that caused it. forget PR FILE: drop it. sweep PR "RIVAL...":
+# drop the PR's entries naming one of those rivals (#555). All rewrite the file through a temp file
+# and mv under one flock on $sfile.lock (fd 9, waited for up to 30 s), so writers for any constant
+# are serialized and none loses another's entry. Status 1: the lock was not taken, nothing written.
+stale_edit() { # PR FILE [VALUE [RIVAL [SWEPT RIVALS]]]
   local rc=0
   { exec 9>>"$sfile.lock"; } 2>/dev/null || return 1
   perl -MFcntl=:flock -e '$SIG{ALRM} = sub { exit 1 }; alarm($ENV{MERGE_SENSITIVE_LOCK_WAIT} || 30); open(my $f, ">&=", 9) or exit 1; flock($f, LOCK_EX) or exit 1' || rc=1
   if ((rc == 0)); then
-    { [[ ! -f "$sfile" ]] || awk -v p="$1" -v f="$2" '!($1 == p && $2 == f)' "$sfile"; [[ -z "${3:-}" ]] || printf '%s %s %s\n' "$1" "$2" "$3"; } >"$sfile.tmp.$$" &&
+    { [[ ! -f "$sfile" ]] || awk -v p="$1" -v f="$2" -v c=" ${5:-} " '!($1 == p && (f != "" ? $2 == f : NF > 3 && index(c, " " $4 " ") > 0))' "$sfile"; [[ -z "${3:-}" ]] || printf '%s %s %s%s\n' "$1" "$2" "$3" "${4:+ $4}"; } >"$sfile.tmp.$$" &&
       mv "$sfile.tmp.$$" "$sfile" || rc=1
   fi
   exec 9>&-
   return "$rc"
 }
-record() { stale_edit "$1" "$2" "$3" || echo "merge-sensitive.sh: warning: could not record PR $1 in $sfile" >&2; }
+record() { stale_edit "$1" "$2" "$3" "${4:-}" || echo "merge-sensitive.sh: warning: could not record PR $1 in $sfile" >&2; }
 forget() { stale_edit "$1" "$2" || echo "merge-sensitive.sh: warning: could not drop PR $1 from $sfile" >&2; }
+
+# sweep_closed: drop PR $pr's entries whose rival PR is closed unmerged (#555), from one batched
+# GraphQL read of the rivals' states. A failed read drops nothing.
+sweep_closed() {
+  local rivals q n closed
+  rivals=$([[ ! -f "$sfile" ]] || awk -v p="$pr" '$1 == p && $4 ~ /^[0-9]+$/ { print $4 }' "$sfile" | sort -nu)
+  [[ -n "$rivals" ]] || return 0
+  q='query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) {'
+  for n in $rivals; do q+=" p$n: pullRequest(number: $n) { number state }"; done
+  closed=$(orch_read_retry 3 gh api graphql -f query="$q }}" -f owner="${repo%%/*}" -f name="${repo#*/}" \
+    --jq '.data.repository[] | select(.state == "CLOSED") | .number') || return 0
+  [[ -n "$closed" ]] || return 0
+  stale_edit "$pr" "" "" "" "$(paste -sd' ' - <<<"$closed")" || echo "merge-sensitive.sh: warning: could not sweep PR $pr's entries in $sfile" >&2
+}
+
+# hidden_bumps -> "FILE<TAB>REGEX<TAB>VALUE" per configured constant the PR's own commits set but
+# a merge of the base may hide from its diff (#554, header); VALUE is the head's. Status 9 with
+# one `unverified:` line instead when a read fails.
+hidden_bumps() {
+  local rows pairs f no re tip fork hv fv s e sv ev rc
+  if [[ "$cmd" == constants ]]; then
+    rows=$(git -C "$worktree" rev-list --parents HEAD "^$bref" 2>/dev/null) || { echo "unverified: could not list the commits of HEAD in $worktree"; return 9; }
+  else
+    rows=$(orch_read_retry 3 gh api --paginate "repos/$repo/pulls/$pr/commits?per_page=100" --jq '.[] | "\(.sha) \([.parents[].sha] | join(" "))"') ||
+      { echo "unverified: the commits of PR $pr could not be read"; return 9; }
+  fi
+  [[ -n "$rows" ]] || return 0
+  # "START END" per stretch of the PR's own commits, newest first, the last one starting at the
+  # fork point; nothing when the first-parent chain has no merge of the base. The chain starts at
+  # $head, or for `paths` (no head given) at the one commit that is no other's parent.
+  pairs=$(awk -v h="$head" '
+    { in_pr[$1] = 1; p1[$1] = $2; p2[$1] = $3; for (i = 2; i <= NF; i++) child[$i] = 1; if (h != "" && index($1, h) == 1) cur = $1 }
+    END {
+      if (h == "") for (c in in_pr) if (!(c in child)) { tips++; cur = c }
+      if (cur == "" || tips > 1) exit 1
+      end = cur
+      while (cur in in_pr) {
+        if (p2[cur] != "" && !(p2[cur] in in_pr)) { out = out cur " " end "\n"; end = p1[cur]; n++ }
+        cur = p1[cur]
+      }
+      if (n && cur != "") printf "%s%s %s\n", out, cur, end
+    }' <<<"$rows") || { echo "unverified: the head${head:+ ${head:0:9}} of $who is not among its commits (250+ commits, or the head moved)"; return 9; }
+  [[ -n "$pairs" ]] || return 0
+  tip=${pairs%%$'\n'*} fork=${pairs##*$'\n'}
+  tip=${tip#* } fork=${fork%% *}
+  while IFS=$'\t' read -r f no re; do
+    rc=0; hv=$(value_at "$f" "$re" "$tip") || rc=$?
+    ((rc != 9)) || { echo "unverified: $f could not be read at ${tip:0:9}"; return 9; }
+    rc=0; fv=$(value_at "$f" "$re" "$fork") || rc=$?
+    ((rc != 9)) || { echo "unverified: $f could not be read at ${fork:0:9}"; return 9; }
+    [[ -n "$hv" && "$hv" != "$fv" ]] || continue
+    while read -r s e; do
+      rc=0; sv=$(cached_value "$f" "$re" "$s") || rc=$?
+      ((rc != 9)) || { echo "unverified: $f could not be read at ${s:0:9}"; return 9; }
+      rc=0; ev=$(cached_value "$f" "$re" "$e") || rc=$?
+      ((rc != 9)) || { echo "unverified: $f could not be read at ${e:0:9}"; return 9; }
+      if [[ "$sv" != "$ev" ]]; then printf '%s\t%s\t%s\n' "$f" "$re" "$hv"; break; fi
+    done <<<"$pairs"
+  done <<<"$consts"
+}
+# cached_value FILE REGEX REF: value_at, but the head's and the fork point's values already read
+# by hidden_bumps ($tip/$hv, $fork/$fv) are not read again.
+cached_value() {
+  case "$3" in
+    "$tip") printf '%s\n' "$hv" ;;
+    "$fork") printf '%s\n' "$fv" ;;
+    *) value_at "$@" ;;
+  esac
+}
 
 # le A B: A <= B as numbers when both are plain numbers, else A == B.
 le() { if [[ "$1" =~ ^[0-9]{1,18}$ && "$2" =~ ^[0-9]{1,18}$ ]]; then ((10#$1 <= 10#$2)); else [[ "$1" == "$2" ]]; fi; }
@@ -203,7 +298,7 @@ const_check() {
   done <<<"$consts"
   ((${#sel[@]})) || return 0
   # A recorded verdict: the value at the head, which no merge of the base can hide, decides.
-  while read -r rp rf rv; do
+  while read -r rp rf rv _; do
     [[ "$rp" == "$pr" ]] || continue
     for hit in "${sel[@]}"; do
       IFS=$'\t' read -r f re <<<"$hit"
@@ -225,7 +320,11 @@ const_check() {
   fi
   for hit in "${sel[@]}"; do
     IFS=$'\t' read -r f re <<<"$hit"
-    if hit=$(value_in "$f" "$re" "$mine"); then chits+=("$f"$'\t'"$re"$'\t'"$hit"); fi
+    if hit=$(value_in "$f" "$re" "$mine"); then chits+=("$f"$'\t'"$re"$'\t'"$hit")
+    # Not in the diff, but the PR's own commits set it and a merge of the base hides it (#554).
+    elif v=$(awk -F'\t' -v f="$f" -v r="$re" '$1 == f && $2 == r { print $3; found = 1; exit } END { exit !found }' <<<"$hidden"); then
+      chits+=("$f"$'\t'"$re"$'\t'"$v"$'\t'"its own commits at ${head:0:9}; a merge of $base hides it from the diff")
+    fi
   done
   ((${#chits[@]})) || return 0
   for hit in "${chits[@]}"; do
@@ -252,7 +351,7 @@ const_check() {
       tv=$(value_in "$f" "$re" "$theirs") || continue
       tv=${tv%%$'\t'*}
       if le "$v" "$tv"; then
-        [[ -z "$pr" ]] || record "$pr" "$f" "$v"
+        [[ -z "$pr" ]] || record "$pr" "$f" "$v" "$m"
         echo "stale: $who sets version constant $f to $v ($ln), which earlier open PR #$m sets to $tv; after #$m merges, take the next value"
         return 3
       fi
@@ -301,7 +400,7 @@ matches() {
 
 repo=$(orch_repo "$repo")
 sfile="$(orch_state_dir "$repo")/version-constants.stale"
-selfbr=
+selfbr="" hidden=""
 if [[ "$cmd" == drift ]]; then
   # Read from the caller's fetched checkout; nothing is read from GitHub.
   mb=$(git -C "$worktree" merge-base HEAD "origin/$base" 2>/dev/null) &&
@@ -330,6 +429,10 @@ if [[ "$cmd" == constants ]]; then
   while read -r rp rf _; do
     if [[ -n "$pr" && "$rp" == "$pr" && " ${touched[*]-} " != *" $rf "* ]] && grep -Fxq -- "$rf" <<<"$kfiles"; then touched+=("$rf"); fi
   done < <([[ ! -f "$sfile" ]] || cat "$sfile")
+  hidden=$(hidden_bumps) || { echo "$hidden"; exit 9; }
+  while IFS=$'\t' read -r f _; do
+    [[ -z "$f" || " ${touched[*]-} " == *" $f "* ]] || touched+=("$f")
+  done <<<"$hidden"
   if ((${#touched[@]} == 0)); then echo "clear: $who touches no version constant's file"; exit 0; fi
   vrc=0
   vout=$(const_check) || vrc=$?
@@ -354,10 +457,19 @@ while IFS= read -r p; do
   done <<<"$files"
 done <<<"$pats"
 # A recorded constant-stale verdict keeps the constant's file among the PR's paths (#449): once the
-# base is merged in, the diff may no longer show it.
+# base is merged in, the diff may no longer show it. An entry whose rival closed unmerged goes first
+# (#555); so does a constant the PR's own commits set where a merge of the base hides it (#554).
+[[ "$cmd" != check ]] || sweep_closed
 while read -r rp rf _; do
   if [[ "$rp" == "$pr" && " ${touched[*]-} " != *" $rf "* ]] && grep -Fxq -- "$rf" <<<"$pats"; then touched+=("$rf"); fi
 done < <([[ ! -f "$sfile" ]] || cat "$sfile")
+consts=$(constants) who="PR $pr"
+if [[ -n "$consts" ]]; then
+  hidden=$(hidden_bumps) || { echo "$hidden"; exit 9; }
+  while IFS=$'\t' read -r f _; do
+    [[ -z "$f" || " ${touched[*]-} " == *" $f "* ]] || touched+=("$f")
+  done <<<"$hidden"
+fi
 
 if [[ "$cmd" == paths ]]; then
   for p in ${touched[@]+"${touched[@]}"}; do printf '%s\n' "$p"; done
@@ -368,7 +480,7 @@ list=$(IFS=,; echo "${touched[*]}")
 
 base=$(orch_read_retry 3 gh api "repos/$repo/pulls/$pr" --jq .base.ref) && [[ -n "$base" ]] ||
   { echo "unverified: the base branch of PR $pr could not be read"; exit 9; }
-vrc=0 consts=$(constants) who="PR $pr" bref=$base
+vrc=0 bref=$base
 vout=$(const_check) || vrc=$?
 [[ -z "$vout" ]] || { echo "$vout"; exit "$vrc"; }
 behind=$(orch_read_retry 3 gh api "repos/$repo/compare/$base...$head" --jq .behind_by) &&

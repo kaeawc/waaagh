@@ -350,8 +350,8 @@ Everything a campaign must remember lives in one directory per repository:
 | `merges.log` | `pr-merge.sh` | every merge attempt, with admin evidence |
 | `merge-sensitive` | you | merge-sensitive path globs (optional): PRs touching one merge serially and only up to date |
 | `merge-manifests` | you | shared manifests whose drift on main re-validates a merge-sensitive PR or the queue front (optional; replaces the default package.json, lockfiles, schemas) |
-| `version-constants` | you | version constants (optional), one `<file> <extended regex>` per line, the regex's first group the value (`src/cache.ts CACHE_SCHEMA_VERSION = ([0-9]+)`); each file is merge-sensitive, and `merge-sensitive.sh check` holds a PR `stale` while an earlier non-draft open PR on its base sets the constant to the same or a higher value, or main already has its value; a regex `grep -E` rejects is `unverified` (#449) |
-| `version-constants.stale`, `.lock` | `merge-sensitive.sh` | one `<pr> <file> <value>` line per constant-stale verdict (temp file + mv, every write under one flock on the `.lock` file): the PR stays `stale` after main is merged in, judged by the value at its head, until that value is above both the recorded one and main's; then the line is dropped. Delete a line to clear a PR by hand (#449) |
+| `version-constants` | you | version constants (optional), one `<file> <extended regex>` per line, the regex's first group the value (`src/cache.ts CACHE_SCHEMA_VERSION = ([0-9]+)`); each file is merge-sensitive, and `merge-sensitive.sh check` holds a PR `stale` while an earlier non-draft open PR on its base sets the constant to the same or a higher value, or main already has its value, also when a merge of main done outside the queue hides the bump from the diff (judged from the PR's own commits since its fork point, #554); a regex `grep -E` rejects is `unverified` (#449) |
+| `version-constants.stale`, `.lock` | `merge-sensitive.sh` | one `<pr> <file> <value> [<rival>]` line per constant-stale verdict, `<rival>` the earlier open PR that caused it (temp file + mv, every write under one flock on the `.lock` file): the PR stays `stale` after main is merged in, judged by the value at its head, until that value is above both the recorded one and main's; then the line is dropped. `check` drops a line whose rival closed unmerged (one batched read; a failed read keeps it, #555). Delete a line to clear a PR by hand (#449) |
 | `locks/`, `sensitive.flock` | `pr-merge.sh` | one lock per merge-sensitive path while a merge over it is in flight; the flock is held only while a run takes, judges, breaks or releases those locks (#525) |
 | `holds`, `holds.log` | `hold.sh` | merge-loop holds, one `<pr> until:<event> since:<iso> <reason>` line each (skipped by `pr-ready.sh`, refused by `pr-merge.sh` exit 14, parked `held` by `merge-queue.sh`, aged by the tick); every hold and release, logged in the same step as the file edit |
 | `reviews.tsv` | `review-ledger.sh` | internal review verdicts, one `iso pr verdict head note [session]` row each, appended; a latest verdict other than `ship` holds the PR from merging, and a repair in flight (`repairing`) refuses `ship` |
@@ -628,7 +628,8 @@ and MCP docs tables, the `AGENTS.md` map, the `lib.rs` module lists, CLI flag ta
   whose version constant main or an earlier open PR already has is `blocked`: a base merge cannot
   clear it, a new value can; `merge-sensitive.sh constants` judges it on the worktree right before
   each base merge, which would otherwise hide an equal bump from the diff, and `pr-merge.sh`
-  judges it again; GitHub's own update-branch merges are not covered). A conflict
+  judges it again; a bump that GitHub's "Update branch" or a lane's own merge of main already hid
+  is still found, from the PR's own commits since its fork point, #554). A conflict
   that `supersede-check.sh` calls a SUPERSEDED-CANDIDATE is `superseded`: off the queue front, for a
   supersede-evidence session. Ids are never reused (`add`
   refuses). Stacked `name-N` branches: the parent of `-2` is the bare name (`parent <branch>`).
