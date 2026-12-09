@@ -51,13 +51,27 @@ the sign-in expired or was revoked under Settings → Developer → Connected ap
   a worker that chains several issues costs far more per PR than several single-issue workers.
   Chain issues from the orchestrator, end the worker once its PR is open and green, and give
   shepherding (CI waits, rebases, review replies) to a fresh, cheaper worker.
+- **Fresh workers, never reused.** A worker does one task and is then archived. New work, a
+  follow-up, or a repair of a PR whose worker has ended goes to a new worker launched from the
+  repository's Snapshot, never to an idle worker (no `queue` of a new task, no `hive_resume_session`
+  to start different work, no "while you're there"). Steering a worker that is still on its own task
+  is fine. An idle worker also holds a VM and a slot, and its machine drifts from the Snapshot.
+- **Start from the repository's Snapshot.** Each repository Hive works on has one Snapshot with its
+  toolchain and fetched dependencies, set to start that repository's workers (Repository
+  Snapshots below). Launch without `environmentSnapshotId` so it applies; `"default"` (the plain
+  base) skips it and the worker reinstalls everything. A repository with no Snapshot gets one
+  built before its workers are launched in numbers.
 - **New issues go to GitHub.** Every brief says: "File new issues and follow-ups with
   `gh issue create` on the GitHub repository." The same holds for anything you file yourself.
 - **Answers come from the owner.** Answer a worker's question with `hive_answer_question` only from
   the owner's own words in this conversation or an owner decision already recorded
   (`decision.sh`); otherwise relay the question to the user verbatim and wait.
 - **Ask before destroying.** `hive_cancel_session`, `hive_cancel_job`, `hive_delete_workspace` and
-  `hive_delete_investigation` need the user's go-ahead for that specific item.
+  `hive_delete_investigation` need the user's go-ahead for that specific item. One standing
+  exception: archive (`hive_cancel_session`) a worker that has finished without asking: its PR is
+  merged or closed (or it had no PR to make and reported), it has no open question, no running
+  turn and nothing uncommitted or unpushed (`hive_get_session_diff {scope: "uncommitted",
+  patches: false}`). Report what you archived. When unsure, keep it and say why.
 - **Bounded waits.** `hive_wait_for` and `hive_follow --waitSeconds` block; keep each wait at most
   600 seconds and never loop on them inside one turn. Between turns, report where the worker is.
 
@@ -91,10 +105,12 @@ the sign-in expired or was revoked under Settings → Developer → Connected ap
      the model to the work: mechanical steps (fix-checks triage, rebases, re-running a gate) on a
      small model or low effort; single-area fixes with a clear checklist on a mid model; design
      work, multi-area changes and reviews on the largest.
+   - `environmentSnapshotId`: leave it out, so the repository's Snapshot applies (Rules). Check
+     first with `hive_list_snapshots` that the repository has a `ready` one; if not, build it
+     (Repository Snapshots) or tell the user the workers will set up from scratch.
    - Build-heavy work on a small VM: say in the brief how to build with less disk (no incremental
-     output, no debuginfo, capped jobs) and to check spectra's `load` first. A default Hive
-     snapshot with the toolchain and warm dependencies (`hive_create_snapshot`) saves every
-     worker its setup minutes; propose one to the owner when briefs keep repeating setup steps.
+     output, no debuginfo, capped jobs) and to check spectra's `load` first. The brief need not
+     repeat setup steps the Snapshot already did; say "the toolchain is installed" instead.
 4. **Claim it locally** so no local lane or cloud routine takes the same issue:
    ```bash
    "$SCRIPTS/lane-claim.sh" add --repo OWNER/REPO --worktree hive:<sessionId> \
@@ -104,6 +120,33 @@ the sign-in expired or was revoked under Settings → Developer → Connected ap
    `abandoned`).
 5. Report the session id, its name and the link the launch result gives.
 
+## Repository Snapshots
+
+A repository's Snapshot is its workers' starting machine: Hive keeps `/usr`, `/opt`, `/etc`,
+`/root`, `/home`, `/srv` and `/var/lib` (never the checkout), so the toolchain and dependency
+caches go under `/root`. Hive's docs say a committed `.hive/environment.yml` is run and saved for
+you; as of 2026-12-09 that never ran for simee (no environment row, no launch notice; filed with
+Hive), so build it by hand and check it:
+
+1. Launch one worker on the repository with `environmentSnapshotId: "default"` and a goal that runs
+   the repository's declared setup (`.hive/environment.yml`'s `setup`, or its setup script) by
+   hand, logs to a file under `/root`, prints each tool's version, changes no repository files and
+   makes no PR.
+2. When it reports every tool present, `hive_create_snapshot {sessionId, name}`. Name it
+   `<repo>-<YYYY-MM-DD>`. Wait for `ready` in `hive_list_snapshots` (a few minutes for GBs); a
+   capture with only a few files (KB, not GB) means the machine had lost its install: rebuild it.
+3. Set it to start the repository's workers: Hive → Settings → Computers → Snapshots → the
+   Snapshot's **Repositories…** → tick the repository → **Save** (no API; Claude in Chrome). Leave
+   the account **Default** on the plain base image, so other repositories don't carry this one's
+   toolchain.
+4. Verify with a fresh worker launched without `environmentSnapshotId`: it prints the tool versions
+   and builds one small package offline, and nothing is installed.
+5. Archive the build and check workers, and delete superseded Snapshots of that repository (with
+   the user's go-ahead).
+
+Rebuild when the setup file, the pinned toolchain or the lockfiles' dependencies change enough
+that workers spend minutes catching up.
+
 ## Follow, answer, steer
 
 | Need | Tool |
@@ -112,12 +155,12 @@ the sign-in expired or was revoked under Settings → Developer → Connected ap
 | One worker's state, branch, open question, PR and new activity | `hive_follow` with `session`, then again with `after` from its last answer |
 | Block until it finishes, idles or asks | `hive_wait_for` with `until: "needs_input"` or `"finished"`, `timeoutSeconds` ≤ 600 |
 | Answer its question | `hive_answer_question` (`sessionId`, `questionId`, `answer`), owner's words only |
-| Add work for its next turn / redirect the running turn | `hive_message_session` with `to`, `text` and `intent: "queue"` / `"steer"` |
+| Redirect or correct the running turn on its own task | `hive_message_session` with `to`, `text` and `intent: "steer"` (new work goes to a new worker) |
 | What it changed | `hive_get_session_diff` (`scope: "session"`; `patches: false` first) |
 | Its transcript | `hive_read_session` (`format: "markdown"`, `from: "end"`, a `maxChars` cap) |
 | Keep it alive past its expiry | `hive_update_session_lifecycle` (`extendMs`) |
-| Stop it (with the user's go-ahead) | `hive_cancel_session` |
-| Start a completed or expired one again | `hive_resume_session` (HTTP 400 on a running one) |
+| Stop it (user's go-ahead), or archive it once finished (Rules) | `hive_cancel_session` |
+| Restart its own interrupted task (never new work) | `hive_resume_session` (HTTP 400 on a running one) |
 | What all sessions did lately | `hive_standup` (`hours`) |
 
 `manage-hive-worker` has the cheap triage loop, the taxonomy of what a worker needs, and the known
@@ -125,8 +168,8 @@ delivery problems (unread messages to idle sessions, digests that skip activity)
 
 A worker's PR is a lane PR like any other: it gets the campaign's independent review
 (`../orchestrate/roles/review.md`) and goes through the merge loop. Review findings go back to the
-worker with `hive_message_session` (`intent: "steer"` while it runs, `"queue"` only for one that
-will take another turn) while it is still alive, or to a repair lane when it has ended.
+worker with `hive_message_session` (`intent: "steer"`) while it still runs on that PR. Once it
+has ended or gone idle, they go to a fresh worker on the PR's branch, or to a repair lane.
 
 ## Handoff to and from this machine
 
