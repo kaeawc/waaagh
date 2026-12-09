@@ -315,18 +315,19 @@ EOF
 
 # --- older copies, rollback, usage errors (#563 review) -----------------------------------------
 
-# 33fffac: the last device-lock.sh before per-device locks (origin/main when #563 was written).
+# testdata/pre563: device-lock.sh and its _lib.sh at 33fffac, the last version before per-device
+# locks, checked in so this runs in CI's shallow clone too.
 old_copy() {
   local o="$BATS_TEST_TMPDIR/old"
   mkdir -p "$o"
-  git -C "$SCRIPTS" show 33fffac:skills/orchestrate/scripts/device-lock.sh >"$o/device-lock.sh" 2>/dev/null || return 1
-  cp "$SCRIPTS/_lib.sh" "$o/"
+  cp "$SCRIPTS/testdata/pre563/device-lock.sh.txt" "$o/device-lock.sh"
+  cp "$SCRIPTS/testdata/pre563/_lib.sh.txt" "$o/_lib.sh"
   chmod +x "$o/device-lock.sh"
 }
 old() { run "$BATS_TEST_TMPDIR/old/device-lock.sh" "$@"; }
 
 @test "an older copy reads a live device lock as a live holder: its device and host claims wait for the release" {
-  old_copy || skip "the pre-#563 device-lock.sh (33fffac) is not in this clone"
+  old_copy
   dl claim --name lane1 --pid $$ --device emulator-5554 --path "$L"
   [ "$status" -eq 0 ]
   old claim --name old --pid $$ --device emulator-5554 --path "$L"
