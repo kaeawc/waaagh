@@ -181,7 +181,7 @@ open_pr() { jq -nc --argjson n "$1" --argjson d "$2" '{number: $n, isDraft: $d, 
   [ "$output" = "src/cache.ts" ]
   run ms check --head "$HEAD"
   [ "$status" -eq 3 ]
-  [ "$output" = "stale: PR 5 sets version constant src/cache.ts to 8 at abcdef123, recorded stale at 8 (main has 8); take a value above both and wait for a green run" ]
+  [ "$output" = "stale: PR 5 sets version constant src/cache.ts to 8 at abcdef123, recorded stale at 8 (main has 8); take a value above both and wait for a green run (to drop the bump instead, delete the PR's line from $STATE/version-constants.stale by hand)" ]
   run merge
   [ "$status" -eq 11 ]
   run ! grep -q "pr merge" "$FX/calls"
@@ -506,6 +506,32 @@ at() { printf 'export const CACHE_SCHEMA_VERSION = %s;\n' "$2" >"$FX/file-$1"; }
   run ms check --head "$HEAD"
   [ "$status" -eq 3 ]
   [ "$(cat "$STATE/version-constants.stale")" = "5 src/cache.ts 8" ]
+}
+
+@test "no patch: a constant's file GitHub lists without a patch is unverified, never read as setting nothing" {
+  version_constants
+  printf '5 src/cache.ts 8\n' >"$STATE/version-constants.stale"
+  printf 'export const CACHE_SCHEMA_VERSION = 9;\n' >"$FX/main-file"
+  printf 'export const CACHE_SCHEMA_VERSION = 9;\n' >"$FX/head-file"
+  # The PR sets 9 in a file whose diff is too large for a patch: not a dropped bump.
+  printf '\tsrc/cache.ts\n' >"$FX/added-5"
+  run ms check --head "$HEAD"
+  [ "$status" -eq 9 ]
+  [ "$output" = "unverified: GitHub lists src/cache.ts in PR 5 with no patch (a large diff), so whether the PR still sets the constant cannot be read" ]
+  [ "$(cat "$STATE/version-constants.stale")" = "5 src/cache.ts 8" ]
+  # With no entry, the usual checks cannot read its value either.
+  rm "$STATE/version-constants.stale"
+  run ms check --head "$HEAD"
+  [ "$status" -eq 9 ]
+  [ "$output" = "unverified: GitHub lists src/cache.ts in PR 5 with no patch (a large diff), so whether it sets a version constant cannot be read" ]
+  # An earlier open PR whose file has no patch: its value is unknown, so not clear.
+  printf 'src/cache.ts\texport const CACHE_SCHEMA_VERSION = 10;\n' >"$FX/added-5"
+  printf 'export const CACHE_SCHEMA_VERSION = 10;\n' >"$FX/head-file"
+  printf '[{"number":4,"isDraft":false,"headRefName":"b4","files":[{"path":"src/cache.ts"}]}]' >"$FX/open.json"
+  printf '\tsrc/cache.ts\n' >"$FX/added-4"
+  run ms check --head "$HEAD"
+  [ "$status" -eq 9 ]
+  [ "$output" = "unverified: GitHub lists src/cache.ts in earlier open PR #4 with no patch (a large diff), so whether it sets the constant cannot be read" ]
 }
 
 @test "dropped bump: set to main's value after merging main, or a merge resolved to main's, is not its own; one main outgrew later still is (#575)" {

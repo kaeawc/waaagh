@@ -71,7 +71,13 @@
 # its bump, or took the base's value), the entry is dropped too and the usual checks judge the PR
 # afresh; they still hold a bump of its own that a merge of the base hides (below). At the
 # recorded value it stays: a bump the base also made, which a rebase removed from the PR's
-# history, leaves exactly that.
+# history, leaves exactly that. Two limits of that rule: a PR that drops its bump to the base's
+# value while the base is still at the recorded value stays held (it needs a new bump above both,
+# or its line deleted by hand); and once the base has moved past the recorded value, a rebase that
+# resolved the PR's bump to the base's value (no merge commit, no diff line) reads as a dropped
+# bump and clears. A constant's file that GitHub lists with no patch (it leaves `patch` out of a
+# large diff) is `unverified`, in the PR's own diff or an earlier open PR's: what it adds is
+# unknown, not nothing.
 # Sweep (#555): `check` first drops the PR's entries whose rival PR is closed unmerged, so the
 # PR is no longer held for a value nobody took: one batched GraphQL read of the rivals' states
 # (paced like every read here, orch_gh_priority normal), then one edit of both files under the
@@ -338,11 +344,16 @@ cached_value() {
 # le A B: A <= B as numbers when both are plain numbers, else A == B.
 le() { if [[ "$1" =~ ^[0-9]{1,18}$ && "$2" =~ ^[0-9]{1,18}$ ]]; then ((10#$1 <= 10#$2)); else [[ "$1" == "$2" ]]; fi; }
 
-# added N -> "FILE<TAB>LINE" for each line PR N's patch adds.
+# added N -> "FILE<TAB>LINE" for each line PR N's patch adds, and "<TAB>FILE" (an empty first
+# field, which value_in never matches) for each file listed with no patch: GitHub leaves `patch` out
+# of a large or binary diff, so what that file adds is unknown, not nothing (see no_patch).
 added() {
   orch_read_retry 3 gh api --paginate "repos/$repo/pulls/$1/files?per_page=100" \
-    --jq '.[] | .filename as $f | (.patch // "") | split("\n")[] | select(startswith("+") and (startswith("+++") | not)) | "\($f)\t\(.[1:])"'
+    --jq '.[] | .filename as $f | if .patch == null then "\t\($f)" else .patch | split("\n")[] | select(startswith("+") and (startswith("+++") | not)) | "\($f)\t\(.[1:])" end'
 }
+
+# no_patch FILE ROWS: status 0 when ROWS (added's) list FILE with no patch.
+no_patch() { grep -Fxq -- $'\t'"$1" <<<"$2"; }
 
 # value_in FILE REGEX ROWS -> "VALUE<TAB>LINE" for the first of ROWS ("FILE<TAB>LINE") in FILE
 # whose line matches REGEX; status 1 when none does.
@@ -416,9 +427,15 @@ const_check() {
         # the PR's history, leaves just that.
         if [[ -n "$hv" && "$hv" != "$rv" ]]; then
           read_mine || return 9
-          if ! value_in "$f" "$re" "$mine" >/dev/null; then forget "$pr" "$f"; continue; fi
+          if ! value_in "$f" "$re" "$mine" >/dev/null; then
+            if no_patch "$f" "$mine"; then echo "unverified: GitHub lists $f in PR $pr with no patch (a large diff), so whether the PR still sets the constant cannot be read"; return 9; fi
+            forget "$pr" "$f"; continue
+          fi
         fi
-        echo "stale: $who sets version constant $f to ${hv:-nothing} at ${head:0:9}, recorded stale at $rv ($base has ${mv:-none}); take a value above both and wait for a green run"
+        # Dropping the bump to the base's value while the base is still at the recorded one stays
+        # here: only a new bump above both, or deleting the line by hand, clears it.
+        ln=""; [[ "$mv" != "$rv" ]] || ln=" (to drop the bump instead, delete the PR's line from $sfile by hand)"
+        echo "stale: $who sets version constant $f to ${hv:-nothing} at ${head:0:9}, recorded stale at $rv ($base has ${mv:-none}); take a value above both and wait for a green run$ln"
         return 3
       fi
       forget "$pr" "$f"
@@ -428,6 +445,7 @@ const_check() {
   for hit in "${sel[@]}"; do
     IFS=$'\t' read -r f re <<<"$hit"
     if hit=$(value_in "$f" "$re" "$mine"); then chits+=("$f"$'\t'"$re"$'\t'"$hit")
+    elif no_patch "$f" "$mine"; then echo "unverified: GitHub lists $f in PR $pr with no patch (a large diff), so whether it sets a version constant cannot be read"; return 9
     # Not in the diff, but the PR's own commits set it and a merge of the base hides it (#554).
     # ENVIRON, not awk -v: -v would run escape processing on the regex (`\.` becomes `.`).
     elif v=$(F="$f" R="$re" awk -F'\t' '$1 == ENVIRON["F"] && $2 == ENVIRON["R"] { print $3; found = 1; exit } END { exit !found }' <<<"$hidden"); then
@@ -456,7 +474,10 @@ const_check() {
     theirs=$(added "$m") || { echo "unverified: the patch of PR $m could not be read"; return 9; }
     for hit in "${chits[@]}"; do
       IFS=$'\t' read -r f re v ln <<<"$hit"
-      tv=$(value_in "$f" "$re" "$theirs") || continue
+      if ! tv=$(value_in "$f" "$re" "$theirs"); then
+        if no_patch "$f" "$theirs"; then echo "unverified: GitHub lists $f in earlier open PR #$m with no patch (a large diff), so whether it sets the constant cannot be read"; return 9; fi
+        continue
+      fi
       tv=${tv%%$'\t'*}
       if le "$v" "$tv"; then
         [[ -z "$pr" ]] || record "$pr" "$f" "$v" "$m"
