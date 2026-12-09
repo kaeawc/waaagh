@@ -137,7 +137,7 @@ process, and if they have not decided after 6 seconds the hook stops the worker 
 with "the check took too long; split the command or name the paths" (deny in a known lane or for a
 subagent's call, ask otherwise). And `hooks/hooks.json` sets `"onFailure": "block"` on the hook
 (Claude Code v2.1.295 or later), so a hook that fails or times out blocks the call instead of
-letting it through. Brace expansion is done by the hook itself, by bash's rule, without running anything. A
+letting it through; the wrapper described below (#598) does not rely on that key. Brace expansion is done by the hook itself, by bash's rule, without running anything. A
 glob or brace in a `cd` target counts when it makes exactly one directory; otherwise the working
 directory is unknown for the rest of the command. `ln -tDIR` and `ln -sfTtDIR` read DIR as `-t DIR`.
 `busybox` and `toybox` run their first argument as that tool, and the GNU tools by their
@@ -195,6 +195,18 @@ restore -- <files>` for exactly those files), and correct that lane's brief.
 
 `WAAAGH_LANE_SAFETY=off` disables the hook for a session that needs it off; the owner sets it, never
 a lane.
+
+The hook fails closed when the script itself breaks (#598). Claude Code reads a hook's exit 0 with
+no output as allow and any exit but 0 or 2 as a non-blocking error, and `"onFailure"` may not be
+honoured, so a broken `lane-safety.sh` would let every command through: a stray apostrophe inside
+an embedded awk program leaves bash parsing the script while awk judges nothing (exit 0, no output),
+and a runtime error exits 1. So `hooks/hooks.json` runs `scripts/lane-safety-hook.sh`, which runs
+`lane-safety.sh` on the payload and passes exit 0 and exit 2 through; any other exit, a crash or no
+answer within 8 seconds becomes an ask naming the failure. Once per version of `lane-safety.sh`
+(keyed by its `cksum`, stamped under `<state root>/lane-safety-canary/`) it first runs a canary,
+`rm -rf ~` with a fake HOME in a temp dir; if that is not denied, every call is asked with "the
+hook failed its self-check". After the first call the wrapper costs a `cksum` and a file test on
+top of the shell that runs it.
 
 Limits: the hook cannot see writes made by an interpreter's own file API (`python -c "open(…)"`),
 paths read from files or stdin other than through `xargs rm`, or deletions inside a script file
