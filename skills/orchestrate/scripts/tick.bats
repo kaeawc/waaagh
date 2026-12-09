@@ -117,11 +117,18 @@ tick() { "$SCRIPTS/tick.sh" "$@" --repo o/r; }
 }
 
 @test "init falls back to a short prompt for a long state path, and refuses a hopeless one" {
-  export ORCHESTRATE_STATE_DIR="$BATS_TEST_TMPDIR/$(printf 'd%.0s' {1..60})"
-  run tick init
-  [ "$status" -eq 0 ]
-  [ "${#output}" -lt 200 ]
-  [[ "$output" == tick:* ]]
+  # The padding that pushes the long form past 199 characters depends on BATS_TEST_TMPDIR's own
+  # length, so the state dir is grown until init falls back: every prompt stays under 200.
+  short="" pad=d
+  while ((${#pad} < 200)); do
+    export ORCHESTRATE_STATE_DIR="$BATS_TEST_TMPDIR/$pad"
+    run tick init
+    [ "$status" -eq 0 ]
+    [ "${#output}" -lt 200 ]
+    if [[ "$output" == tick:* ]]; then short=$output; break; fi
+    pad+=dddddddddd
+  done
+  [[ "$short" == "tick: follow "*"/tick.md first."* ]]
   export ORCHESTRATE_STATE_DIR="$BATS_TEST_TMPDIR/$(printf 'e%.0s' {1..250})"
   run tick init
   [ "$status" -eq 3 ]
