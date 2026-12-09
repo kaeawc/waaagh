@@ -64,6 +64,9 @@
 #       recorded --head R holds a PR whose head moved past R, unless every commit after R that is
 #       not on the base is a GitHub-made update-branch merge (orch_review_covers in _lib.sh, #210;
 #       local git in ORCHESTRATE_GIT_DIR, default the current directory)
+#       Also a PR carrying the superseded-candidate label (supersede-label.sh, #556: a newer open
+#       PR duplicates it), read from the PR view already made here, in every mode; the owner
+#       closing one of the pair, or removing the label, clears it
 #       | 15 stacked base finished: the PR's base is not the default branch and that base's own PR
 #       already merged or closed, or the branch is gone (#410): merging would strand the PR's
 #       changes off the default branch. The message gives `gh pr edit N --base <the base PR's own base>`; retarget
@@ -278,9 +281,14 @@ if [[ "$admin" == yes ]]; then
   fi
 fi
 
-pr_view state,isDraft,isCrossRepository,headRefOid,baseRefName,author,mergeable ||
+pr_view state,isDraft,isCrossRepository,headRefOid,baseRefName,author,mergeable,labels ||
   { echo "unverified: PR $pr could not be read; nothing was attempted"; exit 9; }
 info=$got
+# A duplicate open PR (supersede-label.sh, #556) is never merged, in any mode, like a hold.
+if jq -e '[.labels[]?.name] | index("superseded-candidate") != null' <<<"$info" >/dev/null 2>&1; then
+  log "refused held: label superseded-candidate"
+  echo "held: PR $pr carries the superseded-candidate label (a newer open PR duplicates it; supersede-label.sh report); closing one of the pair, or removing the label, clears it"; exit 14
+fi
 # Eligibility, the full head and the base in one jq (#112), separated by US (\x1f).
 elig=$(jq -r --arg head "$head" --args '[
   (.state == "OPEN" and (.isDraft | not) and (.isCrossRepository | not)
@@ -342,7 +350,7 @@ if [[ "$admin" == yes || "${ORCHESTRATE_DIRECT_MERGE:-0}" != 1 ]]; then
       if [[ "$token" == fail:* ]]; then
         IFS=, read -r -a failed <<<"${token#fail:}"
         for f in "${failed[@]}"; do
-          printf '%s\n' "${excepts[@]}" | grep -qxF -- "$f" || why+=" fail:$f (not excepted)"
+          grep -qxF -- "$f" < <(printf '%s\n' "${excepts[@]}") || why+=" fail:$f (not excepted)"
         done
       else
         why+=" $token"

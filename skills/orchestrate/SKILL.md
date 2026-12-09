@@ -355,7 +355,7 @@ Everything a campaign must remember lives in one directory per repository:
 | `locks/`, `sensitive.flock` | `pr-merge.sh` | one lock per merge-sensitive path while a merge over it is in flight; the flock is held only while a run takes, judges, breaks or releases those locks (#525) |
 | `holds`, `holds.log` | `hold.sh` | merge-loop holds, one `<pr> until:<event> since:<iso> <reason>` line each (skipped by `pr-ready.sh`, refused by `pr-merge.sh` exit 14, parked `held` by `merge-queue.sh`, aged by the tick); every hold and release, logged in the same step as the file edit |
 | `reviews.tsv` | `review-ledger.sh` | internal review verdicts, one `iso pr verdict head note [session]` row each, appended; a latest verdict other than `ship` holds the PR from merging, and a repair in flight (`repairing`) refuses `ship` |
-| `superseded` | `supersede-label.sh` | duplicate open PRs the merge pass labelled `superseded-candidate` (or the owner released), one `pr key status since line` row (status labelled or released) per PR and pair; swept when the pair is no longer reported (#556) |
+| `superseded` | `supersede-label.sh` | duplicate open PRs the merge pass labelled `superseded-candidate` (or the owner released), one `pr key status since line` row (status labelled or released) per PR and pair; swept when the pair is no longer reported, unless the rival merged and the PR is still open and labelled (then kept until the owner closes it or removes the label) (#556) |
 | `reruns.log`, `merge-loop.beat`, `triage-cron` | `triage-tick.sh` | known-flake reruns of default-branch runs (one per run; a full rerun once per head SHA for a needs dependency that did not succeed); the merge loop's heartbeat and why it ended; when the session cron was created |
 | `bin/`, `loops/` | `loops.sh` | long-lived loop scripts (merge loop, tick, review snapshot), never in a session scratchpad; one `<name>.heartbeat` per loop, beaten every pass |
 | `merge-queue/` | `merge-queue.sh` | queue rows, one outcome file per item, check and error logs |
@@ -423,8 +423,10 @@ whenever an agent reports or a PR changes. Do not tick on a timer unless the own
    and review dispatch; never start a review or repair for a labelled PR. Nothing is closed
    automatically: report its `superseded-candidate: PR #A duplicates PR #B for #N — close #A?`
    lines (the tick reads them with `supersede-label.sh report`) for the owner. The owner removing
-   the label, or the rival closing, releases the PR on the next pass. A failed read holds that
-   merge pass. Failing or feedback-blocked PRs → the
+   the label, or the rival being closed without merging, releases the PR on the next pass; a rival
+   that merged keeps it held (`duplicates merged PR #B`) until the owner closes it. `pr-merge.sh`
+   refuses a labelled PR (exit 14). A failed read is a warning: the pass goes on with only the
+   PRs already labelled held. Failing or feedback-blocked PRs → the
    PR doctor, at most one writer per PR branch. Do not hand-roll merge or watch loops
    (`merge-green.sh`, `mergeloop.sh`, `watch-prs.sh` were rewritten in scratchpads session after
    session): `pr-ready.sh`, `pr-merge.sh` and `merge-queue.sh run-once` already do it with the

@@ -48,8 +48,10 @@ it and run the `gh pr edit N --base <branch>` it prints (the finished base PR's 
    label; pass `--hold <n>` for it below, merge it never, and ask no review for it. Report every
    `superseded-candidate: ...`, `superseded-conflict: ...`, `released <n> ...` and `warn: ...`
    line as printed. You close nothing: the owner closes the duplicate, or removes the label to
-   release it. Exit 3 (`unknown: ...`, the read failed): merge nothing this pass and report it;
-   exit 4 (no GraphQL): report it and go on (the labels already on PRs still exclude them).
+   release it; its rival being closed without merging releases it too, and a rival that merged
+   keeps it held (`duplicates merged PR #B`). Exit 3 (`unknown: ...`, the read failed) or 4 (no
+   GraphQL): report the line once and go on; the labels already on PRs still exclude them, and
+   pr-merge.sh refuses a labelled PR (exit 14).
    `{{SCRIPTS}}/pr-ready.sh --repo {{REPO}} {{AUTHORS}} {{IGNORE_CHECKS}} {{EXCLUDE_LABELS}} --exclude-label superseded-candidate [--hold N]...`
    Save the rows to a file and run `{{SCRIPTS}}/shipped-blocked.sh --repo {{REPO}} --rows <file>`:
    each `shipped-blocked #<pr> verdict=<v> reason=<detail>` line is a PR with a ship verdict that
@@ -70,7 +72,7 @@ it and run the `gh pr edit N --base <branch>` it prints (the finished base PR's 
    --workflow NAME]` each pass, then sleep. It runs `hold.sh check --release`, pr-ready (the
    priority file's PRs in PR_READY_EXTRA), `shipped-blocked.sh`, `device-recheck.sh check` and
    pr-merge.sh as above, and reports `merged`, `hold`, `released`, `note` and `refresh` lines
-   (and supersede-label.sh's lines: it runs that step too, exit 3 when the read failed). A `refresh <n> <head> only red check: <name>` row is a PR blocked only by an approval-file gate: run `{{SCRIPTS}}/approval-refresh.sh --repo {{REPO}} --pr <n>` (the approve command comes from `<state dir>/approval-refresh.env`), and report its result line and its `next:` command like a `shipped-blocked` line; it commits and pushes nothing, and `failed` is reported with its reason (`regression-gates.md` section 4). Still yours:
+   (and supersede-label.sh's lines: it runs that step too; a failed read is one `warn supersede` line and the pass goes on). A `refresh <n> <head> only red check: <name>` row is a PR blocked only by an approval-file gate: run `{{SCRIPTS}}/approval-refresh.sh --repo {{REPO}} --pr <n>` (the approve command comes from `<state dir>/approval-refresh.env`), and report its result line and its `next:` command like a `shipped-blocked` line; it commits and pushes nothing, and `failed` is reported with its reason (`regression-gates.md` section 4). Still yours:
    the review request for an exit 13 hold (below), the `fast`-mode steps 4 and later, and
    reporting each `shipped-blocked` line. `--main-sync <main checkout>` (or ORCHESTRATE_MAIN_SYNC)
    also fast-forwards the owner's checkout after each merge (`main-sync.sh`, best effort).

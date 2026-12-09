@@ -28,8 +28,10 @@
 #      (and both sides of a CONFLICT) is labelled superseded-candidate and held out of pr-ready.sh
 #      with --hold, and its `superseded-candidate: ...` / `superseded-conflict: ...` line, any
 #      `released <n> ...` line and any `warn: ...` line are printed as they come. Its read failing
-#      holds the pass (`hold supersede unknown: ...`, exit 3); GraphQL refused prints
-#      `note supersede unknown: ...` and goes on. Nothing is closed. Then pr-ready.sh
+#      prints one `warn supersede unknown: ...` line naming the failure and goes on, as GraphQL
+#      refused does (`note supersede unknown: ...`): only the PRs already labelled are held (by the
+#      label). Any other failure of the step holds the pass (`hold supersede ...`, exit 3). Nothing
+#      is closed. Then pr-ready.sh
 #      with --author, --ignore-check and --exclude-label (needs-device-recheck and
 #      superseded-candidate always), the
 #      priority file's PRs and every approved PR (review-ledger.sh shipped) in PR_READY_EXTRA; a short page is reported (`note pr-ready ...`), and
@@ -50,8 +52,8 @@
 #   then `pass merged=<n> held=<n> ready=<n> cap=<n> untested=<k|->`.
 # Env: ORCHESTRATE_SCRIPTS_DIR (tests stub the scripts it runs).
 # Exit: 0 the pass ran (even with nothing to merge) | 2 usage (also an invalid serial-groups REGEX)
-#       | 3 pr-ready.sh failed, the titles serial-groups needs could not be read, or the supersede
-#         read failed (a duplicate is not merged on a guess)
+#       | 3 pr-ready.sh failed, the titles serial-groups needs could not be read, or
+#         supersede-label.sh failed other than its read (exit 3) or GraphQL refused (exit 4)
 #       | 4 held: main is red or unknown, or the untested cap is used up | 5 Pull Requests outage
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
@@ -134,11 +136,13 @@ orch_run hold.sh check --repo "$repo" --release 2>/dev/null | grep -E '^released
 # Duplicate open PRs (#556): labelled and held out of this pass; the owner closes one, never this.
 sl_args=(pass --repo "$repo"); [[ "$dry" == no ]] || sl_args+=(--dry-run)
 src=0; sl=$(orch_run supersede-label.sh "${sl_args[@]}" 2>/dev/null) || src=$?
-if ((src != 0 && src != 10 && src != 4)); then echo "hold supersede ${sl:-unknown: supersede-label.sh exit $src}" | head -n 1; beat; summary; exit 3; fi
+if ((src != 0 && src != 10 && src != 4 && src != 3)); then echo "hold supersede ${sl:-unknown: supersede-label.sh exit $src}" | head -n 1; beat; summary; exit 3; fi
+# A failed read (3) is a warning, GraphQL refused (4) a note: the label alone holds the PRs labelled.
+sev=note; ((src != 3)) || sev=warn
 while IFS=' ' read -r w n; do
   case "$w" in
     exclude) ready_args+=(--hold "$n") ;;
-    unknown:) echo "note supersede $w $n" ;;
+    unknown:) echo "$sev supersede $w $n" ;;
     *) [[ -z "$w" ]] || echo "$w $n" ;;
   esac
 done <<<"$sl"

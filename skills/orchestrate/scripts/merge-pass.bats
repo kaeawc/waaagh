@@ -147,14 +147,16 @@ mp() { run "$SCRIPTS/merge-pass.sh" --repo o/r "$@"; }
   grep -qx 'pr-ready --repo o/r --exclude-label needs-device-recheck --exclude-label superseded-candidate --hold 12' "$FX/calls"
 }
 
-@test "duplicates (#556): an unknown supersede read holds the pass (exit 3); no GraphQL is a note" {
+@test "duplicates (#556): a failed supersede read is one warning and the pass goes on; no GraphQL is a note; other failures hold" {
   echo "unknown: supersede-check.sh --open exit 3: open PRs unreadable; nothing changed" >"$FX/supersede"
   echo 3 >"$FX/supersede-rc"
   mp
-  [ "$status" -eq 3 ]
-  [ "${lines[0]}" = "hold supersede unknown: supersede-check.sh --open exit 3: open PRs unreadable; nothing changed" ]
-  run grep -c '^pr-ready' "$FX/calls"
-  [ "$output" = 0 ]
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "warn supersede unknown: supersede-check.sh --open exit 3: open PRs unreadable; nothing changed" ]
+  [ "${lines[1]}" = "merged 7" ]
+  run grep -c '^warn supersede' <<<"$output"
+  [ "$output" = 1 ]
+  grep -qx 'pr-ready --repo o/r --exclude-label needs-device-recheck --exclude-label superseded-candidate' "$FX/calls"
   : >"$FX/supersede"; echo 1 >"$FX/supersede-rc"
   mp
   [ "$status" -eq 3 ]

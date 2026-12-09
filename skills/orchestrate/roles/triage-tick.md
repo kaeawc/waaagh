@@ -137,8 +137,9 @@ from memory (advisory workflows, ready label, device slot types).
    - Duplicate open PRs (#556), every tick: `"{{SCRIPTS}}/supersede-label.sh" report --repo
      {{REPO}}` (local, no GitHub call) prints one line per pair the merge pass labelled
      `superseded-candidate` and holds from merge and review:
-     `superseded-candidate: PR #A duplicates PR #B for #N — close #A?`, or
-     `superseded-conflict: PRs #A and #B each say they supersede the other — hold both; close one?`.
+     `superseded-candidate: PR #A duplicates PR #B for #N — close #A? (held since ISO)` (`merged
+     PR #B` once the rival merged: still held), or
+     `superseded-conflict: PRs #A and #B each say they supersede the other — hold both; close one? (held since ISO)`.
      Report each for the owner. Close nothing and remove no label: the owner closes the duplicate,
      or removes the label to release the PR (the merge pass then leaves it alone for that pair).
      Dispatch no review or repair for a PR in these lines.
