@@ -65,10 +65,13 @@
 #   `cd ~ && GIT_DIR=LANE/.git git clean` cleans ~, #580; a git dir the hook
 #   cannot spell out or read is refused) and each pathspec as rm -r, one naming the lane root as
 #   ROOT/* (`git -C src clean -- ..`, #580). GIT_WORK_TREE / GIT_DIR exported or assigned earlier on
-#   the same line (export, declare -x, an assignment alone; in sh -c or eval too) are judged as
-#   well as the command without them; one the hook cannot spell out or follow (+=, read, for) is
-#   refused, as is GIT_WORK_TREE+= / GIT_DIR+= for a command; one exported before the command is
-#   not visible to the hook (#580). GIT_COMMON_DIR for the command or earlier on the line (git reads
+#   the same line (export, declare -x, an assignment alone; in sh -c or eval too), or set for a
+#   child sh/bash/zsh -c, eval or find (an assignment or env before it; env under find -exec), are
+#   judged as well as the command without them, for the rest of the line (#586); one the hook
+#   cannot spell out or follow (+=, read, for, $(...)) is refused, as is GIT_WORK_TREE+= / GIT_DIR+=
+#   for a command, and any git clean after a command named by an expansion (`$(echo export
+#   GIT_WORK_TREE=~); git clean`, #586); one exported before the command is not visible to the
+#   hook (#580). GIT_COMMON_DIR for the command, a child or earlier on the line (git reads
 #   the work tree's config from it) is refused without --work-tree / GIT_WORK_TREE (#580 review). Under xargs,
 #   rmdir, shred and rsync --delete are asked (denied in a lane), as xargs rm is; tee, truncate and
 #   dd are refused in a lane; sh -c whose script deletes or moves (rm, unlink, rmdir, mv, rsync,
@@ -128,6 +131,9 @@
 #   literal numbers above 1; a silenced stop of one named device (`adb -s SERIAL emu kill`,
 #   `simctl shutdown UDID`), which loses nothing. Never a kill: signal 0 (kill -0, -s 0, -n 0)
 #   and kill -l. A literal-PID kill is not "fed by a search", and ps -p/-q PID is a check, not one.
+# A newline in a nested sh/bash/zsh -c or eval script (any depth; under find -exec and xargs too) ends
+#   a command as `;` does; one quoted inside that script stays text (#588). `function f { BODY; }`
+#   is judged by BODY, as `f() { BODY; }` is (#587).
 # The cwd is followed only where the shell is sure to move (#385): a subshell's cd ends at its `)`,
 #   pushd/popd are tracked as a stack, and after a cd that may fail or not run (past `||`, at the
 #   end of its list), in a pipeline, a backgrounded list or eval, zsh's `cd OLD NEW`, or a relative
@@ -1596,7 +1602,10 @@ analyze() {
   local sv_cur=() sv_lost=() sv_ch=() sv_n=() sv_stk=() sub_cur=() sub_lost=() id made=()
   ((depth < 4)) || return 0
   # A bash -c or eval body arrives with its quoted characters marked: the shell reads it afresh.
+  # A newline in it arrives as \035 (tokenize): a newline again, which ends a command as `;`
+  # does (#588); one quoted inside the script is \035 once more when it is tokenized here.
   unmark "$text"; text=$um
+  [[ "$text" != *$'\035'* ]] || text=${text//$'\035'/$'\n'}
   if ((depth == 0)); then
     vars_text=$text var_names=() var_vals=() env_gwt=() env_gdir=() env_gbad="" env_gcom=""
     local o1='$(' o2='<(' o3='>('
@@ -2029,7 +2038,8 @@ find_sh() {
   ((${#hw[@]})) || return 0
   sh_cidx "${hw[@]}"
   ((shc >= 0 && shc < ${#hw[@]})) || return 0
-  unmark "${hw[shc]}"; text=$um
+  # A newline in the script (\035, tokenize) ends a command, for sh_whole and the count (#588).
+  unmark "${hw[shc]}"; text=${um//$'\035'/$'\n'}
   ((shc + 1 >= ${#hw[@]})) || hp=("${hw[@]:shc+1}")
   [[ "$text" != *'{}'* ]] || matchy=yes
   for ((k = 0; k < ${#hp[@]}; k++)); do
@@ -2367,7 +2377,7 @@ find_excl() {
 
 analyze_simple() {
   local term=$1 base=$2 depth=$3; shift 3
-  local args=() t i v wrc gwt="" gdir="" gcom="" gplus="" via_xargs=no xrepl="" silenced=no nredir=0 only_err=no kill_quiet=no kill_literal=no filered=no stop_named=no
+  local args=() t i v wrc gwt="" gdir="" gcom="" gplus="" gpre=() via_xargs=no xrepl="" silenced=no nredir=0 only_err=no kill_quiet=no kill_literal=no filered=no stop_named=no
   # split redirections from words
   while (($#)); do
     t=$1; shift
@@ -2400,6 +2410,7 @@ analyze_simple() {
         # NAME+=VALUE appends, an assignment too (#580).
         [[ "${t%%=*}" =~ ^[A-Za-z_][A-Za-z0-9_]*\+?$ ]] || break
         # GIT_WORK_TREE / GIT_DIR set for the command: git clean cleans there (#566).
+        [[ "$t" != GIT_* ]] || gpre+=("$t")
         case "$t" in
           GIT_WORK_TREE=*) gwt=${t#*=} ;;
           GIT_DIR=*) gdir=${t#*=} ;;
@@ -2429,6 +2440,7 @@ analyze_simple() {
           [[ "$t" != *timeout ]] || ((i += 1))
           [[ "$t" == env ]] || break
           while ((i < ${#args[@]})) && [[ "${args[i]}" == *=* ]]; do
+            [[ "${args[i]}" != GIT_* ]] || gpre+=("${args[i]}")
             case "${args[i]}" in
               GIT_WORK_TREE=*) gwt=${args[i]#*=} ;;
               GIT_DIR=*) gdir=${args[i]#*=} ;;
@@ -2479,6 +2491,12 @@ analyze_simple() {
   local n=${#a[@]} low j
   # GIT_WORK_TREE / GIT_DIR set here for the rest of the line (git_env_note, #580).
   case "$c" in export | declare | typeset | local | readonly | unset | read | for | select | getopts | mapfile | readarray | printf) git_env_note "$c" "${a[@]:-}" ;; esac
+  # Set for a child shell, eval or find, they reach the git clean it runs (#586): noted for the rest
+  # of the line, as an export is. A command named by an expansion (`$(echo export
+  # GIT_WORK_TREE=~)`, `$CMD`; a backquote arrives as $(...)) may set them, the hook cannot see how:
+  # a git clean after it is refused.
+  case "$c" in bash | sh | zsh | dash | ksh | eval | find) ((${#gpre[@]} == 0)) || git_env_note "" "${gpre[@]}" ;; esac
+  [[ "$c" != *'$'* ]] || env_gbad=$c
 
   case "$c" in
     cd | pushd)
@@ -2580,6 +2598,10 @@ analyze_simple() {
     for | case | select | function | source | .)
       plain=no
       [[ "$c" != function ]] || func_seen=yes
+      # `function f { BODY; }`: BODY judged as written, as `f() { BODY; }` is; its `{` is skipped as
+      # a keyword (#587). `function f() {` reaches here as `function f` alone: the tokenizer splits
+      # it at the parenthesis and judges the body after it.
+      if [[ "$c" == function ]] && ((n > 1)); then analyze_simple "$term" "$base" "$depth" "${a[@]:1}"; fi
       [[ "$c" != source && "$c" != . ]] || { var_names=() var_vals=(); } ;;
     grep | egrep | fgrep | head | tail | cut | cat | echo | printf | ls | wc | tr | sleep | date | pwd)
       # Read-only with no file redirection, wrapper or substitution: it cannot write a pidfile or
@@ -2814,7 +2836,8 @@ analyze_simple() {
               xi=$((xi + 1 + wn))
               [[ "$xw" != *timeout ]] || xi=$((xi + 1))
               if [[ "$xw" == env ]]; then
-                while ((xi < n)) && [[ "${a[xi]}" == *=* ]]; do xi=$((xi + 1)); done
+                # GIT_* reach the git clean it runs, directly or in sh -c (#586): noted as above.
+                while ((xi < n)) && [[ "${a[xi]}" == *=* ]]; do git_env_note "" "${a[xi]}"; xi=$((xi + 1)); done
                 # Options again after NAME=VALUE words, as at the top level.
                 if [[ $wdd == no && "${a[xi]:-}" == -?* ]]; then xi=$((xi - 1)) xw=env; continue; fi
               fi ;;
