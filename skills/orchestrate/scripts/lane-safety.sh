@@ -129,8 +129,18 @@
 #   grep, tail or ls before it) when the hook has read PIDFILE and it holds only PIDs above 1 (a
 #   missing or malformed pidfile is asked, naming the path); a silenced kill whose PIDs are all
 #   literal numbers above 1; a silenced stop of one named device (`adb -s SERIAL emu kill`,
-#   `simctl shutdown UDID`), which loses nothing. Never a kill: signal 0 (kill -0, -s 0, -n 0)
-#   and kill -l. A literal-PID kill is not "fed by a search", and ps -p/-q PID is a check, not one.
+#   `simctl shutdown UDID`), which loses nothing; `rm [-rf] PATH... 2>/dev/null` (#569: stderr its
+#   only redirect; no wrapper, xargs, pipe, nested shell or `&` anywhere on the line) when every
+#   PATH is literal and absolute (no variable, ~ or brace, a glob only in its last component) and
+#   lies physically strictly below /tmp, /private/tmp, /var/folders, $TMPDIR, the state root or a
+#   $WAAAGH_QUIET_RM_OK entry (colon list; none at or above $HOME counts for a path in $HOME), or
+#   a level or more below a lane worktree root (the lane, ~/worktrees.noindex/<repo>/<lane>,
+#   ~/worktrees/<repo>/<lane>); the deletion checks still judge it. Never a kill: signal 0 (kill
+#   -0, -s 0, -n 0) and kill -l. A literal-PID kill is not "fed by a search", and ps -p/-q PID is
+#   a check, not one.
+# A subagent (payload agent_id) has no one to answer an ask: every ask above, and every "asked"
+#   elsewhere in this header, is a deny for it, its reason prefixed "a subagent has no one to ask,
+#   so this is denied" (#568). WAAAGH_SUBAGENT_ASK=ask keeps the ask. The main session still asks.
 # A newline in a nested sh/bash/zsh -c or eval script (any depth; under find -exec and xargs too) ends
 #   a command as `;` does; one quoted inside that script stays text (#588). `function f { BODY; }`
 #   is judged by BODY, as `f() { BODY; }` is (#587).
@@ -810,7 +820,7 @@ forbidden() {
 }
 forbid_why() { printf '%s' "$1 is in the orchestrator's checkout $2 ($state_root/lane-forbidden): never edit, check out, pull, commit or build there; work in your own worktree"; }
 
-denies="" asks=""
+denies="" asks="" line_bg=no
 deny() { denies="${denies:+$denies; }$1"; }
 ask() { asks="${asks:+$asks; }$1"; }
 # lane_deny MSG: a lane-mode rule; denied in a known lane, asked in the owner's own worktree session.
@@ -963,6 +973,44 @@ check_delete() {
   # its symlinks as any literal is (#542).
   [[ "${#denies}.${#asks}" == "$mk" ]] || return 0
   if globbed "$ww"; then judge_delete "$ww" "$base" "$what $w (as the literal path)" "$rec" lit; fi
+}
+# quiet_ok WORD: an rm target whose `2>/dev/null` hides only "No such file" (#569): a literal absolute
+# path (no variable, brace, or glob above its last component) that lies, by the physical path rm
+# acts on (`..` and symlinks resolved as judge_delete resolves them), strictly below /tmp,
+# /private/tmp, /var/folders, $TMPDIR, the state root or a $WAAAGH_QUIET_RM_OK entry (for a path in
+# $HOME, a root at or above $HOME never counts), or a level or more below a lane worktree root (the lane, or
+# ~/worktrees.noindex/<repo>/<lane>, ~/worktrees/<repo>/<lane>). A glob in the last component is
+# judged by the directory it lists. The deletion checks run apart from this, and a deny still wins.
+quiet_ok() {
+  local w t d r r2 h hp rest th=no roots=() ok=()
+  unmark "$1"; w=$um
+  # A leading ~/ is as literal as an absolute path: the shell expands it to $HOME, nothing else (#569).
+  # shellcheck disable=SC2088 # the word's own text, compared, not a path to expand
+  [[ "$w" != '~/'* ]] || w=$home/${w#'~/'}
+  [[ "$w" == /* && "$w" != *[\$\`{}]* && "${w%/*}" != *[*?[]* ]] || return 1
+  t=$(resolve "$w")
+  if [[ "${w##*/}" == *[*?[]* ]]; then d=${t%/*}; t=$(real "${d:-/}")
+  elif [[ "$w" == */ || "$w" == */. || "$w" == */.. ]]; then t=$(real "$t")
+  elif [[ "$t" != / ]]; then d=${t%/*}; t=$(norm "$(phys "${d:-/}")/${t##*/}"); fi
+  [[ "$t" != / ]] || return 1
+  hp=$(phys "$home")
+  if inside "$t" "$home" || inside "$t" "$hp"; then th=yes; fi
+  IFS=: read -r -a ok <<<"${WAAAGH_QUIET_RM_OK:-}"
+  roots=(/tmp /private/tmp /var/folders "${TMPDIR:-}" "$state_root" "$lane" "$lane_phys" ${ok[@]+"${ok[@]}"})
+  for r in "${roots[@]}"; do
+    [[ "$r" == /* ]] || continue
+    for r2 in "$(norm "$r")" "$(phys "$(norm "$r")")"; do
+      if [[ $th == yes ]] && { inside "$home" "$r2" || inside "$hp" "$r2"; }; then continue; fi
+      if [[ "$r2" != / && "$t" == "$r2"/?* ]]; then return 0; fi
+    done
+  done
+  for h in "$home" "$hp"; do
+    for r in worktrees.noindex worktrees; do
+      rest=${t#"$h/$r/"}
+      if [[ "$rest" != "$t" && "$rest" == ?*/?*/?* ]]; then return 0; fi
+    done
+  done
+  return 1
 }
 # take_source WORD BASE WHAT: a source a command takes away (mv #465, rsync --remove-source-files
 # #467), judged as a deletion: like rm -r for a directory, like rm for anything else: a file, a
@@ -2833,7 +2881,7 @@ find_excl() {
 
 analyze_simple() {
   local term=$1 base=$2 depth=$3; shift 3
-  local args=() t i v wrc gwt="" gdir="" gcom="" gplus="" gpre=() via_xargs=no xrepl="" silenced=no nredir=0 only_err=no kill_quiet=no kill_literal=no filered=no stop_named=no
+  local args=() t i v wrc gwt="" gdir="" gcom="" gplus="" gpre=() via_xargs=no xrepl="" silenced=no nredir=0 only_err=no kill_quiet=no kill_literal=no filered=no stop_named=no rm_quiet=no
   # argx: each word's flag (tokenize: 1, an expansion the hook cannot spell out); sin: where stdin
   # comes from, for a shell that reads its script there (#594): "\001H" L|X TEXT for a heredoc
   # or here-string (L: literal), psub for a process substitution (`<(...)`), file for `< FILE`.
@@ -3167,6 +3215,12 @@ analyze_simple() {
         [[ $via_xargs == no ]] || xargs_refuse rm
         # Without -r: one entry each, judged as a write is but by the entry rm removes (#384).
         for t in "${files[@]:-}"; do [[ -z "$t" ]] || check_delete "$t" "$base" "rm" no; done
+      fi
+      # Only stderr silenced on a plain top-level rm of literal paths below a scratch root (#569).
+      if [[ $nredir == 1 && $only_err == yes && $i == 0 && $depth == 0 && $cursub == 0 && $via_xargs == no && $line_bg == no &&
+        ${#files[@]} -gt 0 && "$term" =~ ^(\;|nl|\&\&|\|\||end)$ ]]; then
+        rm_quiet=yes
+        for t in "${files[@]}"; do quiet_ok "$t" || rm_quiet=no; done
       fi ;;
     unlink)
       destructive=yes
@@ -3872,6 +3926,7 @@ analyze_simple() {
     elif [[ $silenced == yes && $kill_literal == yes ]]; then :
     elif [[ $silenced == yes && $kill_quiet == yes ]]; then quiet_kills+=("$base"$'\036'"$cmd_subs")
     elif [[ $silenced == yes && $stop_named == yes ]]; then :
+    elif [[ $silenced == yes && $rm_quiet == yes ]]; then :
     elif [[ $silenced == yes ]]; then ask "silenced destructive command ($c ... >/dev/null): let its output show"; fi
   fi
   destructive=no
@@ -3893,6 +3948,9 @@ elif [[ "$tool" == Bash ]]; then
   # CDPATH set in the environment, or set anywhere in the command (CDPATH=, export, zsh cdpath=( )).
   [[ -z "${CDPATH:-}" ]] || cdpath=yes
   case "$cmd" in *[Cc][Dd][Pp][Aa][Tt][Hh]*) cdpath=yes ;; esac
+  # line_bg: a `&` that backgrounds something anywhere on the line (#569); a quoted one counts too.
+  t=${cmd//&&/} t=${t//>&/} t=${t//&>/} t=${t//<&/} t=${t//|&/}
+  if [[ "$t" == *'&'* ]]; then line_bg=yes; fi
   analyze "$cmd" "$cwd"
   if ((${#unseen_ev[@]})) && [[ $line_dw == yes ]]; then
     glob_refuse "${unseen_ev[0]}" "it runs code the hook cannot see, and the line also writes or deletes, whose paths that code can change (cd, variables, functions); keep the setup apart from writes and deletions"
@@ -3902,7 +3960,10 @@ elif t=$(expand "$cmd" "$cwd") && f=$(forbidden "$t"); then
 fi
 
 decision="" reason=""
+# A subagent (payload agent_id) has no one to answer an ask and would park until the owner looks:
+# it gets a deny with the same reasons instead (#568); WAAAGH_SUBAGENT_ASK=ask keeps the ask.
 if [[ -n "$denies" ]]; then decision=deny reason="lane safety (lane-safety.md): $denies"
+elif [[ -n "$asks" && -n "$agent" && "${WAAAGH_SUBAGENT_ASK:-deny}" != ask ]]; then decision=deny reason="lane safety (lane-safety.md; a subagent has no one to ask, so this is denied): $asks"
 elif [[ -n "$asks" ]]; then decision=ask reason="lane safety (lane-safety.md): $asks"; fi
 [[ -n "$decision" ]] || exit 0
 unmark "$reason"

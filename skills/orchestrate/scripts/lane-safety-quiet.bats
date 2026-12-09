@@ -174,3 +174,108 @@ rm -rf $W/scratch/batch'; allowed
   decide "rm -rf $T/lnk/batch" "$OWN"; allowed
   decide "echo x > $T/lnk/build.log" "$OWN"; allowed
 }
+
+@test "#568 a subagent's ask is a deny with the ask's reason; the main session still asks" {
+  local pre="lane safety (lane-safety.md; a subagent has no one to ask, so this is denied): "
+  decide "rm -rf $LANE/scratch/x >/dev/null 2>&1" "$LANE" agent-1; is deny "${pre}silenced destructive command (rm ... >/dev/null)"
+  decide "rm -rf $LANE/scratch/x >/dev/null 2>&1" "$LANE"; is ask "lane safety (lane-safety.md): silenced destructive command (rm"
+  decide 'kill $P 2>/dev/null' "$MAIN" agent-1; is deny "${pre}silenced destructive command (kill"
+  decide 'kill $P 2>/dev/null' "$MAIN"; is ask "silenced destructive command (kill"
+  decide 'rm -rf /tmp/x/1 &' "$MAIN" agent-1; is deny "${pre}backgrounded destructive command"
+  # WAAAGH_SUBAGENT_ASK=ask restores the ask; any other value keeps the deny.
+  WAAAGH_SUBAGENT_ASK=ask decide "rm -rf $LANE/scratch/x >/dev/null 2>&1" "$LANE" agent-1; is ask "lane safety (lane-safety.md): silenced"
+  WAAAGH_SUBAGENT_ASK=bogus decide "rm -rf $LANE/scratch/x >/dev/null 2>&1" "$LANE" agent-1; is deny "$pre"
+  WAAAGH_SUBAGENT_ASK=deny decide 'kill $P 2>/dev/null' "$MAIN"; is ask "silenced destructive command (kill"
+}
+
+@test "#568 a deny still wins over an ask, with the deny reason, in both sessions" {
+  local c="rm -rf $MAIN/x; rm -rf $LANE/scratch/x >/dev/null"
+  decide "$c" "$LANE" agent-1; is deny "lane safety (lane-safety.md): rm -r $MAIN/x: outside the lane worktree"
+  [[ "$(reason)" != *"no one to ask"* ]] || { echo "deny took the subagent prefix: $(reason)"; return 1; }
+  decide "$c" "$LANE"; is deny "lane safety (lane-safety.md): rm -r $MAIN/x: outside the lane worktree"
+  WAAAGH_SUBAGENT_ASK=ask decide "$c" "$LANE" agent-1; is deny "rm -r $MAIN/x: outside the lane worktree"
+}
+
+@test "#569 rm PATH 2>/dev/null below a temp, state, lane or listed root is not asked" {
+  decide 'rm -rf /tmp/x/1 /tmp/x/2 2>/dev/null' "$MAIN"; allowed
+  decide 'rm -f /private/tmp/x/1 2>/dev/null' "$MAIN"; allowed
+  decide 'rm -rf /var/folders/zz/x/build-* 2>/dev/null' "$MAIN"; allowed
+  decide 'rm -rf /tmp/x/1 2>/dev/null && echo ok' "$MAIN"; allowed
+  decide "rm -rf $HOME/worktrees.noindex/r/lane/target/sub 2>/dev/null" "$MAIN"; allowed
+  decide "rm -rf $HOME/worktrees/r/lane/target/debug/build/foo-* 2>/dev/null" "$MAIN"; allowed
+  # The issue's own spelling: a leading ~/ is as literal as $HOME; ~user is not.
+  decide 'rm -rf ~/worktrees.noindex/r/lane/target/debug/build/foo-* 2>/dev/null' "$MAIN"; allowed
+  decide 'rm -rf ~/worktrees.noindex/r/lane 2>/dev/null' "$MAIN"; is ask "silenced"
+  decide 'rm -rf ~user/worktrees.noindex/r/lane/target/x 2>/dev/null' "$MAIN"; is ask "silenced"
+  ORCHESTRATE_STATE_DIR="$HOME/.claude/orchestrate" decide "rm -rf $HOME/.claude/orchestrate/o__r/tmp/x 2>/dev/null" "$MAIN"; allowed
+  decide "rm -rf $ORCHESTRATE_STATE_DIR/o__r/tmp/x 2>/dev/null" "$MAIN"; allowed
+  decide "rm -rf $LANE/scratch/x 2>/dev/null" "$LANE"; allowed
+  decide "rm -rf $LANE/scratch/x 2>/dev/null" "$LANE" agent-1; allowed
+  decide "rm -rf $HOME/scr/x 2>/dev/null" "$MAIN"; is ask "silenced"
+  WAAAGH_QUIET_RM_OK="/nonexistent:$HOME/scr" decide "rm -rf $HOME/scr/x 2>/dev/null" "$MAIN"; allowed
+}
+
+@test "#569 any other redirect, a background, xargs, a wrapper or a pipe keeps the silenced ask" {
+  decide 'rm -rf /tmp/x/1 >/dev/null' "$MAIN"; is ask "silenced destructive command (rm"
+  decide 'rm -rf /tmp/x/1 >/dev/null 2>&1' "$MAIN"; is ask "silenced destructive command (rm"
+  decide 'rm -rf /tmp/x/1 &>/dev/null' "$MAIN"; is ask "silenced destructive command (rm"
+  decide 'rm -rf /tmp/x/1 2>&1 >/dev/null' "$MAIN"; is ask "silenced destructive command (rm"
+  decide 'rm -rf /tmp/x/1 2>/dev/null 2>/dev/null' "$MAIN"; is ask "silenced destructive command (rm"
+  decide 'rm -rf /tmp/x/1 2>/dev/null &' "$MAIN"; is ask "backgrounded destructive command"
+  decide '(rm -rf /tmp/x/1 2>/dev/null) &' "$MAIN"; is ask "silenced destructive command (rm"
+  decide '{ rm -rf /tmp/x/1 2>/dev/null; } & wait' "$MAIN"; is ask "silenced destructive command (rm"
+  decide 'echo /tmp/x | xargs rm -f 2>/dev/null' "$MAIN"; is ask "xargs"
+  decide 'echo /tmp/x | xargs rm -rf 2>/dev/null' "$MAIN"; is deny "xargs rm -r"
+  decide 'sudo rm -rf /tmp/x/1 2>/dev/null' "$MAIN"; is ask "silenced destructive command (rm"
+  decide "bash -c 'rm -rf /tmp/x/1 2>/dev/null'" "$MAIN"; is ask "silenced destructive command (rm"
+  decide 'rm -rf /tmp/x/1 2>/dev/null | cat' "$MAIN"; is ask "silenced destructive command (rm"
+  decide 'unlink /tmp/x/1 2>/dev/null' "$MAIN"; is ask "silenced destructive command (unlink"
+}
+
+@test "#569 a variable, glob or brace above the last component, or a relative target keeps the ask" {
+  mkdir -p "$HOME/scr/a/y"
+  export WAAAGH_QUIET_RM_OK="$HOME/scr"
+  decide 'rm -rf "$X" 2>/dev/null' "$MAIN"; is ask "silenced destructive command (rm"
+  decide 'rm -rf $X/y 2>/dev/null' "$MAIN"; is ask "silenced destructive command (rm"
+  decide 'rm -rf $TMPDIR/x 2>/dev/null' "$MAIN"; is ask "silenced destructive command (rm"
+  decide 'rm -rf ~/other/x 2>/dev/null' "$MAIN"; is ask "silenced destructive command (rm"   # ~/ is $HOME, outside every root
+  decide 'rm -rf ~/scr/x 2>/dev/null' "$MAIN"; allowed   # ~/ is $HOME/: below the listed $HOME/scr
+  decide "rm -rf $HOME/scr/*/y 2>/dev/null" "$MAIN"; is ask "silenced destructive command (rm"
+  decide "rm -rf $HOME/scr/{a,b}/y 2>/dev/null" "$MAIN"; is ask "silenced destructive command (rm"
+  decide 'cd /tmp/x && rm -rf y 2>/dev/null' "$MAIN"; is ask "silenced destructive command (rm"
+  decide 'rm -rf /tmp/x/1 build 2>/dev/null' "$MAIN"; is ask "silenced destructive command (rm"
+}
+
+@test "#569 a root itself, a lane root, home and paths that resolve outside every root keep the ask" {
+  mkdir -p "$HOME/scr/a"
+  ln -s "$HOME" "$T/scratch/hl"
+  export WAAAGH_QUIET_RM_OK="$HOME/scr"
+  decide "rm -rf $HOME/scr 2>/dev/null" "$MAIN"; is ask "silenced destructive command (rm"
+  decide "rm -rf $HOME/scr/ 2>/dev/null" "$MAIN"; is ask "silenced destructive command (rm"
+  decide "rm -rf $HOME/scr/* 2>/dev/null" "$MAIN"; is ask "silenced destructive command (rm"
+  decide "rm -rf $HOME/worktrees.noindex/r 2>/dev/null" "$MAIN"; is ask "silenced destructive command (rm"
+  decide "rm -rf $HOME/worktrees.noindex/r/lane 2>/dev/null" "$MAIN"; is ask "silenced destructive command (rm"
+  decide "rm -rf $HOME/worktrees.noindex/r/lane/* 2>/dev/null" "$MAIN"; is ask "silenced destructive command (rm"
+  decide 'rm -rf ~/x 2>/dev/null' "$MAIN"; is ask "silenced destructive command (rm"
+  decide "rm -rf $HOME/x 2>/dev/null" "$MAIN"; is ask "silenced destructive command (rm"
+  decide "rm -rf $HOME/src/x 2>/dev/null" "$MAIN"; is ask "silenced destructive command (rm"
+  # .. and symlinks resolve as the deletion checks resolve them: /tmp/.. is not below /tmp.
+  decide 'rm -rf /tmp/../home/u/x 2>/dev/null' "$MAIN"; is ask "silenced destructive command (rm"
+  decide "rm -rf $HOME/scr/a/../../x 2>/dev/null" "$MAIN"; is ask "silenced destructive command (rm"
+  decide "rm -rf $T/scratch/hl/x 2>/dev/null" "$MAIN"; is ask "silenced destructive command (rm"
+  decide "rm -rf $T/scratch/hl/src/../x 2>/dev/null" "$MAIN"; is ask "silenced destructive command (rm"
+  decide 'rm -rf /usr/local/share/x 2>/dev/null' "$MAIN"; is deny "protected path /usr"
+  # A root at or above $HOME never covers a path in $HOME.
+  WAAAGH_QUIET_RM_OK="$(dirname "$HOME")" decide "rm -rf $HOME/x 2>/dev/null" "$MAIN"; is ask "silenced destructive command (rm"
+}
+
+@test "#569 a target the deletion checks refuse is still denied" {
+  decide 'rm -rf /etc/x 2>/dev/null' "$MAIN"; is deny "protected path /etc"
+  decide 'rm -rf /tmp/* 2>/dev/null' "$MAIN"; is deny "protected path /tmp"
+  decide 'rm -rf /tmp 2>/dev/null' "$MAIN"; is deny "protected path /tmp"
+  decide 'rm -rf /tmp/../etc 2>/dev/null' "$MAIN"; is deny "protected path"
+  decide "rm -rf $LANE 2>/dev/null" "$LANE"; is deny "lane worktree itself"
+  decide "rm -rf $MAIN/x 2>/dev/null" "$LANE"; is deny "outside the lane worktree"
+  decide "rm -rf $MAIN/x 2>/dev/null" "$LANE" agent-1; is deny "outside the lane worktree"
+  decide 'rm -rf /tmp/x/1 2>/dev/null' "$LANE"; is deny "outside the lane worktree"
+}
