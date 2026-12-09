@@ -453,7 +453,8 @@ fi
 # passing merge-result check. Locks are taken before the check so no other merge moves the base
 # over the same path between the check and this merge.
 src=0
-spats=$(orch_run merge-sensitive.sh paths --repo "$repo" --pr "$pr") || src=$?
+# The head it judges goes along: a PR of 250+ commits is walked from it (#575).
+spats=$(orch_run merge-sensitive.sh paths --repo "$repo" --pr "$pr" --head "$full") || src=$?
 if ((src)); then
   log "refused: $spats"; echo "$spats; nothing was attempted"; exit 9
 fi

@@ -48,7 +48,8 @@ once):
   merges; `{{SCRIPTS}}/merge-sensitive.sh` holds the later PR `stale` when the constant is in
   `<state dir>/version-constants`, and keeps it `stale` after main is merged in (where the diff no
   longer shows a bump both PRs made, even when that merge came before any check) until its head
-  takes a higher value or the other PR closes unmerged (`<state dir>/version-constants.stale`).
+  takes a higher value, drops its bump, or the other PR closes unmerged
+  (`<state dir>/version-constants.stale`).
 - **Every target platform.** Code under `cfg` or platform gates still compiles and is used on the
   other targets the repo builds (unused fields and imports under one `cfg` fail clippy there).
 

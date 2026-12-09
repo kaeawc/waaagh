@@ -35,7 +35,10 @@ case "$all" in
   "api graphql"*) [ ! -f "$FX/graphql-fail" ] || { echo "HTTP 502" >&2; exit 1; }
     q=""; while (($#)); do [ "$1" != --jq ] || q=$2; shift; done; jq -r "$q" "$FX/graphql.json" ;;
   "api --paginate repos/o/r/pulls/5/files"*) [ ! -f "$FX/files-fail" ] || { echo "HTTP 404" >&2; exit 1; }; cat "$FX/files" ;;
-  "api repos/o/r/pulls/5 "*) echo main ;;
+  "api repos/o/r/pulls/5 "*) [ ! -f "$FX/base-fail" ] || { echo "HTTP 502" >&2; exit 1; }; echo main ;;
+  # All of a 250+ commit PR's commits from its head (#575): "SHA PARENT..." rows.
+  "api --paginate repos/o/r/compare/main..."*) [ ! -f "$FX/compare-fail" ] || { echo "HTTP 502" >&2; exit 1; }
+    cat "$FX/compare-commits" 2>/dev/null || true ;;
   "api repos/o/r/compare/main..."*) cat "$FX/behind" ;;
   "api repos/o/r/compare/"*"...main "*) [ ! -f "$FX/drift-fail" ] || { echo "HTTP 502" >&2; exit 1; }
     cat "$FX/drift" 2>/dev/null || cat "$FX/files" ;; # the base's drift (default: the PR's files)
@@ -128,7 +131,9 @@ open_pr() { jq -nc --argjson n "$1" --argjson d "$2" '{number: $n, isDraft: $d, 
   [ "$status" -eq 3 ]
   [ "$output" = "stale: PR 5 sets version constant src/cache.ts to 8 (export const CACHE_SCHEMA_VERSION = 8;), which earlier open PR #4 sets to 8; after #4 merges, take the next value" ]
   grep -q -- "pr list --repo o/r --state open --base main --limit 1000" "$FX/calls"
-  [ "$(cat "$STATE/version-constants.stale")" = "5 src/cache.ts 8 4" ]
+  # The rival goes to the sidecar; the stale file keeps three fields for older readers (#573).
+  [ "$(cat "$STATE/version-constants.stale")" = "5 src/cache.ts 8" ]
+  [ "$(cat "$STATE/version-constants.rivals")" = "5 src/cache.ts 8 4" ]
   # pr-merge.sh reaches the same verdict through the recorded entry: refused stale, nothing merged.
   printf 'export const CACHE_SCHEMA_VERSION = 8;\n' >"$FX/head-file"
   run merge
@@ -375,16 +380,22 @@ two_merges() {
   [ "$output" = "unverified: src/cache.ts could not be read at e1e1e1e1e" ]
 }
 
-@test "version constants: paths with a capped commit list, two tips, an octopus or a merge onto main is unverified, never clear (#554)" {
+@test "version constants: paths with a capped commit list and no --head, two tips, an octopus that changes it or a merge onto main is unverified, never clear (#554, #575)" {
   hidden_chain 8
   # 250 commits, the most GitHub lists: the head may be past them, so pr-merge attempts nothing.
   for i in $(seq 1 250); do printf '%040d %040d\n' "$i" "$((i - 1))"; done >"$FX/commits"
   run ms paths
   [ "$status" -eq 9 ]
-  [ "$output" = "unverified: PR 5 has 250+ commits (GitHub lists no more), so a version bump hidden by a merge of the base cannot be ruled out" ]
+  [ "$output" = "unverified: PR 5 has 250+ commits (GitHub lists no more) and no --head was given, so a version bump hidden by a merge of the base cannot be ruled out" ]
+  # pr-merge.sh passes its head (#575): the walk reads the compare, and a failed one attempts nothing.
+  touch "$FX/compare-fail"
+  run ms paths --head "$HEAD"
+  [ "$status" -eq 9 ]
+  [ "$output" = "unverified: the commits of PR 5 (250+) could not be read from abcdef123" ]
   run merge
   [ "$status" -eq 9 ]
   run ! grep -q "pr merge" "$FX/calls"
+  grep -q -- "api --paginate repos/o/r/compare/main...$HEAD?per_page=100" "$FX/calls"
   sed -i.bak '$d' "$FX/commits"
   run ms paths
   [ "$status" -eq 0 ]
@@ -393,10 +404,20 @@ two_merges() {
   run ms paths
   [ "$status" -eq 9 ]
   [ "$output" = "unverified: the head of PR 5 is not among its commits (250+ commits, or the head moved)" ]
+  # An octopus in which the constant changes (7 at its first parent C1, 8 at it): which parent
+  # brought the 8 cannot be told (#575).
   printf '%s %s %s %s\n%s %s\n' "$HEAD" "$C1" "$B" b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3 "$C1" "$F" >"$FX/commits"
+  printf 'export const CACHE_SCHEMA_VERSION = 7;\n' >"$FX/file-$C1"
   run ms check --head "$HEAD"
   [ "$status" -eq 9 ]
-  [ "$output" = "unverified: PR 5 has an octopus merge abcdef123 on its first-parent chain, so whether its own commits set a version constant cannot be judged" ]
+  [ "$output" = "unverified: PR 5 has an octopus merge abcdef123 that changes src/cache.ts on its first-parent chain, so whether its own commits set a version constant cannot be judged" ]
+  for r in "$HEAD" "$C1"; do
+    touch "$FX/file-fail-$r"
+    run ms check --head "$HEAD"
+    [ "$status" -eq 9 ]
+    [ "$output" = "unverified: src/cache.ts could not be read at ${r:0:9}" ]
+    rm "$FX/file-fail-$r"
+  done
   # `git merge <the PR's branch>` on top of main, pushed to the branch: main is the first parent.
   printf '%s %s %s\n%s %s\n' "$HEAD" "$B" "$C1" "$C1" "$F" >"$FX/commits"
   run ms paths
@@ -407,6 +428,157 @@ two_merges() {
   printf '%s %s\n%s %s %s\n' "$HEAD" "$C1" "$C1" "$F" b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3 >"$FX/commits"
   run ms paths
   [ "$status" -eq 0 ]
+}
+
+@test "version constants: an octopus that leaves the constant as its first parent had it is read like a merge (#575)" {
+  hidden_chain 8
+  # C1 bumped 7->8; the octopus merges main (8) and another branch, still 8: C1's bump is its own.
+  printf '%s %s %s %s\n%s %s\n' "$HEAD" "$C1" "$B" b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3 "$C1" "$F" >"$FX/commits"
+  run ms paths
+  [ "$status" -eq 0 ]
+  [ "$output" = "src/cache.ts" ]
+  run ms check --head "$HEAD"
+  [ "$status" -eq 3 ]
+  [[ "$output" == "stale: PR 5 sets version constant src/cache.ts to 8 (its own commits at abcdef123; a merge of main hides it from the diff) and main already has 8;"* ]]
+  # C1 never set it: the octopus is a merge like any other, and the PR is clear.
+  rm "$STATE/version-constants.stale"
+  printf 'export const CACHE_SCHEMA_VERSION = 8;\n' >"$FX/file-$F"
+  run ms check --head "$HEAD"
+  [ "$status" -eq 0 ]
+  [ "$output" = "clear: PR 5 touches no merge-sensitive path" ]
+}
+
+@test "version constants: paths --head walks a PR of 250+ commits from its head through the compare (#575)" {
+  hidden_chain 8
+  for i in $(seq 1 250); do printf '%040d %040d\n' "$i" "$((i - 1))"; done >"$FX/commits"
+  # The full list, newest first as git would walk it: the hidden chain on top of 250 own commits.
+  { printf '%s %s %s\n%s %040d\n' "$HEAD" "$C1" "$B" "$C1" 250; cat "$FX/commits"; } >"$FX/compare-commits"
+  F=$(printf '%040d' 0)
+  printf 'export const CACHE_SCHEMA_VERSION = 7;\n' >"$FX/file-$F"
+  run ms paths --head "$HEAD"
+  [ "$status" -eq 0 ]
+  [ "$output" = "src/cache.ts" ]
+  grep -q "^api repos/o/r/pulls/5 " "$FX/calls"
+  run ms check --head "$HEAD"
+  [ "$status" -eq 3 ]
+  [[ "$output" == "stale: PR 5 sets version constant src/cache.ts to 8 (its own commits at abcdef123;"* ]]
+  run merge
+  [ "$status" -eq 11 ]
+  run ! grep -q "pr merge" "$FX/calls"
+  # An unreadable base branch is unverified too; a short --head is a usage error.
+  touch "$FX/base-fail"
+  run ms paths --head "$HEAD"
+  [ "$status" -eq 9 ]
+  [ "$output" = "unverified: the base branch of PR 5 could not be read" ]
+  run ms paths --head abc
+  [ "$status" -eq 2 ]
+}
+
+# at REF N: cache.ts holds N at REF.
+at() { printf 'export const CACHE_SCHEMA_VERSION = %s;\n' "$2" >"$FX/file-$1"; }
+
+@test "dropped bump: a PR held stale that reverts its bump, or no longer sets it at the recorded value, is judged afresh; still setting it stays stale (#575)" {
+  version_constants
+  printf '5 src/cache.ts 8\n' >"$STATE/version-constants.stale"
+  printf 'export const CACHE_SCHEMA_VERSION = 9;\n' >"$FX/main-file"
+  # Its diff still sets the constant (to 9, main's): stale, take a value above both.
+  printf 'src/cache.ts\texport const CACHE_SCHEMA_VERSION = 9;\n' >"$FX/added-5"
+  printf 'export const CACHE_SCHEMA_VERSION = 9;\n' >"$FX/head-file"
+  run ms check --head "$HEAD"
+  [ "$status" -eq 3 ]
+  [[ "$output" == "stale: PR 5 sets version constant src/cache.ts to 9 at abcdef123, recorded stale at 8 (main has 9)"* ]]
+  touch "$FX/patch-fail-5"
+  run ms check --head "$HEAD"
+  [ "$status" -eq 9 ]
+  [ "$output" = "unverified: the patch of PR 5 could not be read" ]
+  rm "$FX/patch-fail-5"
+  # Reverted to the fork point's 7: no line of the diff sets it, so the entry goes, and it is clear.
+  printf 'src/cache.ts\tconst x = 1;\n' >"$FX/added-5"
+  printf 'export const CACHE_SCHEMA_VERSION = 7;\n' >"$FX/head-file"
+  run ms check --head "$HEAD"
+  [ "$status" -eq 0 ]
+  [ "$output" = "clear: PR 5 touches src/cache.ts and its head contains main" ]
+  [ ! -s "$STATE/version-constants.stale" ]
+  # At the recorded value with main's (a bump a rebase dropped looks just like it): stays stale.
+  printf '5 src/cache.ts 8\n' >"$STATE/version-constants.stale"
+  printf 'export const CACHE_SCHEMA_VERSION = 8;\n' >"$FX/head-file"
+  printf 'export const CACHE_SCHEMA_VERSION = 8;\n' >"$FX/main-file"
+  run ms check --head "$HEAD"
+  [ "$status" -eq 3 ]
+  [ "$(cat "$STATE/version-constants.stale")" = "5 src/cache.ts 8" ]
+}
+
+@test "dropped bump: set to main's value after merging main, or a merge resolved to main's, is not its own; one main outgrew later still is (#575)" {
+  hidden_chain 8
+  printf '5 src/cache.ts 8\n' >"$STATE/version-constants.stale"
+  printf 'export const CACHE_SCHEMA_VERSION = 9;\n' >"$FX/main-file"
+  at "$B" 9
+  # The merge of main (9) into C1 (8) resolved to 9: the PR took main's value.
+  printf 'export const CACHE_SCHEMA_VERSION = 9;\n' >"$FX/head-file"
+  run ms paths
+  [ "$status" -eq 0 ]
+  [ "$output" = "src/cache.ts" ]
+  run ms check --head "$HEAD"
+  [ "$status" -eq 0 ]
+  [ "$output" = "clear: PR 5 touches src/cache.ts and its head contains main" ]
+  [ ! -s "$STATE/version-constants.stale" ]
+  run ms paths
+  [ -z "$output" ]
+  touch "$FX/file-fail-$B"
+  run ms paths
+  [ "$status" -eq 9 ]
+  [ "$output" = "unverified: src/cache.ts could not be read at b0b0b0b0b" ]
+  rm "$FX/file-fail-$B"
+  # The merge M1 kept C1's 8; the PR's own commit after it (the head) sets main's 9.
+  M1=e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1
+  printf '%s %s\n%s %s %s\n%s %s\n' "$HEAD" "$M1" "$M1" "$C1" "$B" "$C1" "$F" >"$FX/commits"
+  at "$M1" 8
+  printf '5 src/cache.ts 8\n' >"$STATE/version-constants.stale"
+  run ms check --head "$HEAD"
+  [ "$status" -eq 0 ]
+  [ ! -s "$STATE/version-constants.stale" ]
+  touch "$FX/file-fail-$B"
+  run ms check --head "$HEAD"
+  [ "$status" -eq 9 ]
+  [ "$output" = "unverified: src/cache.ts could not be read at b0b0b0b0b" ]
+  rm "$FX/file-fail-$B"
+  # C1's 8 merged with a main at 8 (both bumped), then main went to 9 and was merged again, git
+  # taking it unasked: C1's bump is still its own, held at the head's 9.
+  B2=b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2
+  printf '%s %s %s\n%s %s %s\n%s %s\n' "$HEAD" "$M1" "$B2" "$M1" "$C1" "$B" "$C1" "$F" >"$FX/commits"
+  at "$B" 8; at "$B2" 9
+  printf '5 src/cache.ts 8\n' >"$STATE/version-constants.stale"
+  run ms check --head "$HEAD"
+  [ "$status" -eq 3 ]
+  [ "$output" = "stale: PR 5 sets version constant src/cache.ts to 9 (its own commits at abcdef123; a merge of main hides it from the diff) and main already has 9; take the next value, merge main in and wait for a green run" ]
+  [ "$(cat "$STATE/version-constants.stale")" = "5 src/cache.ts 9" ]
+}
+
+@test "version-constants.stale stays three fields for older readers; the rival lives in the sidecar (#573)" {
+  version_constants
+  printf 'src/cache.ts\texport const CACHE_SCHEMA_VERSION = 8;\n' >"$FX/added-4"
+  jq -s . <(open_pr 4 false src/cache.ts) <(open_pr 5 false src/cache.ts) >"$FX/open.json"
+  printf '6 src/cache.ts 8\n' >"$STATE/version-constants.stale"
+  run ms check --head "$HEAD"
+  [ "$status" -eq 3 ]
+  # What a reader of three fields gets: every value is the value, nothing more.
+  while read -r p f v; do [[ "$v" =~ ^[0-9]+$ ]]; done <"$STATE/version-constants.stale"
+  [ "$(cat "$STATE/version-constants.stale")" = "$(printf '6 src/cache.ts 8\n5 src/cache.ts 8')" ]
+  [ "$(cat "$STATE/version-constants.rivals")" = "5 src/cache.ts 8 4" ]
+  # An older writer drops PR 5's entry by its three fields and leaves the sidecar line: an orphan
+  # names no entry, so it is never swept or used, and the next write drops it.
+  awk '!($1 == 5)' "$STATE/version-constants.stale" >"$STATE/s.tmp"; mv "$STATE/s.tmp" "$STATE/version-constants.stale"
+  printf '5 src/cache.ts 9\n' >>"$STATE/version-constants.stale"
+  printf 'export const CACHE_SCHEMA_VERSION = 9;\n' >"$FX/head-file"
+  : >"$FX/calls"
+  run ms check --head "$HEAD"
+  run ! grep -q graphql "$FX/calls"
+  printf 'src/cache.ts\texport const CACHE_SCHEMA_VERSION = 10;\n' >"$FX/added-5"
+  printf 'export const CACHE_SCHEMA_VERSION = 10;\n' >"$FX/head-file"
+  run ms check --head "$HEAD"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$STATE/version-constants.stale")" = "6 src/cache.ts 8" ]
+  [ ! -s "$STATE/version-constants.rivals" ]
 }
 
 @test "sweep: an entry whose rival closed unmerged is dropped and the PR released; merged, open or unreadable keeps it (#555)" {
@@ -442,7 +614,9 @@ two_merges() {
   run ms check --head "$HEAD"
   [ "$status" -eq 0 ]
   [ "$output" = "clear: PR 5 touches src/cache.ts and its head contains main" ]
-  [ "$(cat "$STATE/version-constants.stale")" = "$(printf '5 other.ts 3 7\n6 src/cache.ts 8 4')" ]
+  # The legacy 4-field lines are split on this write: three fields stay, the rivals go aside.
+  [ "$(cat "$STATE/version-constants.stale")" = "$(printf '5 other.ts 3\n6 src/cache.ts 8')" ]
+  [ "$(cat "$STATE/version-constants.rivals")" = "$(printf '5 other.ts 3 7\n6 src/cache.ts 8 4')" ]
   # Entries with no rival (the base had the value) are never swept and cost no read.
   printf '5 src/cache.ts 8\n' >"$STATE/version-constants.stale"
   : >"$FX/calls"
@@ -1021,6 +1195,27 @@ STUB
   [ "$status" -eq 0 ]
   [[ "$output" == *"qa: waiting (base moved past a merge-sensitive path"* ]]
   [ -f "$STATE/merge-queue/qa.refresh" ]
+}
+
+@test "merge-queue: exit 9 with an unverified gate and nothing attempted is held under its reason; any other exit 9 is an unknown outcome (#575)" {
+  const_repos
+  queue_stubs
+  rm -rf "$BATS_TEST_TMPDIR/b"
+  sed -i.bak '/\tb\t/d' "$STATE/merge-queue/queue.tsv"
+  echo 9 >"$FX/pm-rc-4"
+  echo "unverified: PR 4 has 250+ commits (GitHub lists no more) and no --head was given, so a version bump hidden by a merge of the base cannot be ruled out; nothing was attempted" >"$FX/pm-out"
+  run "$SCRIPTS/merge-queue.sh" run-once --repo o/r
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"qa: held (PR 4 not merged, unverified: PR 4 has 250+ commits (GitHub lists no more) and no --head was given, so a version bump hidden by a merge of the base cannot be ruled out; pr-merge.sh attempted nothing, every pass re-checks it)"* ]]
+  run "$SCRIPTS/merge-queue.sh" status --repo o/r
+  [[ "$output" == *"qa"*"held"* ]]
+  # Held, not parked: the next pass tries again. Its own exit 9 with no such line (the merge's
+  # readback failed) is an unknown outcome, though an earlier pass's line is still in the log.
+  echo "unverified: the merge of PR 4 may or may not have happened (exit 1, readback failed); run again to reconcile" >"$FX/pm-out"
+  run "$SCRIPTS/merge-queue.sh" run-once --repo o/r
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"qa: waiting (merge outcome unknown; will reconcile)"* ]]
+  [ "$(grep -c -- '--pr 4' "$FX/pm-calls")" -eq 2 ]
 }
 
 @test "headers: -h prints exactly the header comment" {
