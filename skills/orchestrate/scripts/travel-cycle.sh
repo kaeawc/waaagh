@@ -102,7 +102,10 @@ say "main $main"
 prs=$(orch_run gh-issues.sh prs-open --repo "$repo" --limit 300 \
   --fields number,headRefName,labels,updatedAt,body,closingIssuesReferences,isDraft 2>/dev/null) ||
   { echo "travel-cycle.sh: open PRs unreadable" >&2; exit 3; }
-rows=$(orch_run pr-ready.sh --repo "$repo" 2>/dev/null) || rows=""
+# orchestrate/review is what this pass asks for (step 5) and checks itself (step 4: App success at
+# the head), so it is no gate on readiness here: with the travel guard on it is a required check,
+# and counting it would leave every PR BLOCK, never labelled for review, never merged (#610).
+rows=$(orch_run pr-ready.sh --repo "$repo" --ignore-check orchestrate/review 2>/dev/null) || rows=""
 held=$(orch_run hold.sh prs --repo "$repo" 2>/dev/null || true)
 has_label() { jq -e --argjson n "$1" --arg l "$2" '.[] | select(.number == $n) | any(.labels[]?; .name == $l)' <<<"$prs" >/dev/null 2>&1; }
 # app_state SHA: the newest orchestrate/review the App posted on SHA (success, failure, ...), or none.
