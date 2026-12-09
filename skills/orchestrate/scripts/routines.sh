@@ -20,8 +20,9 @@
 #            schedule (hook wires its GitHub trigger). --update prints the body for RemoteTrigger
 #            update instead (prompt, sources, model, schedule; never the name or enabled), which is
 #            how a template change reaches a routine that exists.
-#   hook     the body for RemoteTrigger create_webhook_trigger: implement fires on `issues`,
-#            repair and review on `pull_request` filtered to their label. The orchestrator has none.
+#   hook     the body for RemoteTrigger create_webhook_trigger: implement fires on
+#            `issues.labeled` for cloud-dispatch, repair and review on `pull_request.labeled` for
+#            their label (filter clauses, scope_id github.com/OWNER/REPO, #599). The orchestrator has none.
 #   record   append ROLE and ID to routines.tsv in the repository's state dir; forget removes one
 #   list     the recorded routines: role, trigger id, recorded at
 #   labels   the labels the routines use; --apply creates the missing ones
@@ -101,8 +102,8 @@ case "$op" in
   hook)
     case "$role" in
       orchestrator) bad "the orchestrator runs on its schedule: it has no webhook trigger" ;;
-      implement) jq -n --arg t "$trigger" --arg r "$repo" '{routine_trigger_id: $t, hook_type: "app", source: "github", scope_id: $r, events: ["issues"]}' ;;
-      *) jq -n --arg t "$trigger" --arg r "$repo" --arg l "cloud-$role" '{routine_trigger_id: $t, hook_type: "app", source: "github", scope_id: $r, events: ["pull_request"], filter: {labels: [$l]}}' ;;
+      implement) jq -n --arg t "$trigger" --arg r "github.com/$repo" --arg l cloud-dispatch '{routine_trigger_id: $t, hook_type: "app", source: "github", scope_id: $r, events: ["issues.labeled"], filter: {clauses: [{field: "issue.labels", op: "FILTER_OP_IN", values: [$l]}]}}' ;;
+      *) jq -n --arg t "$trigger" --arg r "github.com/$repo" --arg l "cloud-$role" '{routine_trigger_id: $t, hook_type: "app", source: "github", scope_id: $r, events: ["pull_request.labeled"], filter: {clauses: [{field: "pr.labels", op: "FILTER_OP_IN", values: [$l]}]}}' ;;
     esac ;;
   record)
     f="$(orch_state_dir "$repo")/routines.tsv"

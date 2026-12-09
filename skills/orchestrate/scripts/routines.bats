@@ -62,15 +62,30 @@ ENV=env_0123abc
   [ "$(jq -r '.job_config.ccr.session_context.model' <<<"$output")" = claude-sonnet-5-5 ]
 }
 
-@test "hook: implement on issues, repair and review on pull_request filtered to their label; none for the orchestrator" {
+@test "hook: workers get github.com scope_id, a labeled event and a filter clause on their label; none for the orchestrator" {
   run rt hook --role implement --repo o/r --trigger-id trig_01A
-  [ "$(jq -c . <<<"$output")" = '{"routine_trigger_id":"trig_01A","hook_type":"app","source":"github","scope_id":"o/r","events":["issues"]}' ]
+  [ "$(jq -r '.scope_id' <<<"$output")" = github.com/o/r ]
+  [ "$(jq -c '[.routine_trigger_id, .hook_type, .source]' <<<"$output")" = '["trig_01A","app","github"]' ]
+  [ "$(jq -c '.events' <<<"$output")" = '["issues.labeled"]' ]
+  [ "$(jq -c '.filter' <<<"$output")" = '{"clauses":[{"field":"issue.labels","op":"FILTER_OP_IN","values":["cloud-dispatch"]}]}' ]
   run rt hook --role review --repo o/r --trigger-id trig_01B
-  [ "$(jq -c '[.events, .filter]' <<<"$output")" = '[["pull_request"],{"labels":["cloud-review"]}]' ]
+  [ "$(jq -r '.scope_id' <<<"$output")" = github.com/o/r ]
+  [ "$(jq -c '.events' <<<"$output")" = '["pull_request.labeled"]' ]
+  [ "$(jq -c '.filter' <<<"$output")" = '{"clauses":[{"field":"pr.labels","op":"FILTER_OP_IN","values":["cloud-review"]}]}' ]
   run rt hook --role repair --repo o/r --trigger-id trig_01C
-  [ "$(jq -r '.filter.labels[0]' <<<"$output")" = cloud-repair ]
+  [ "$(jq -r '.scope_id' <<<"$output")" = github.com/o/r ]
+  [ "$(jq -c '.events' <<<"$output")" = '["pull_request.labeled"]' ]
+  [ "$(jq -c '.filter' <<<"$output")" = '{"clauses":[{"field":"pr.labels","op":"FILTER_OP_IN","values":["cloud-repair"]}]}' ]
   run rt hook --role orchestrator --repo o/r --trigger-id trig_01D
   [ "$status" -eq 2 ]
+}
+
+@test "hook #599: no bare owner/repo scope, no bare event name, no old labels filter, no draft event on repair" {
+  run rt hook --role repair --repo o/r --trigger-id trig_01E
+  [ "$(jq -r '.scope_id | startswith("github.com/")' <<<"$output")" = true ]
+  [ "$(jq -r '.events | map(contains(".")) | all' <<<"$output")" = true ]
+  [ "$(jq -r '.filter | has("labels")' <<<"$output")" = false ]
+  [ "$(jq -r '.events | index("pull_request.labeled.draft")' <<<"$output")" = null ]
 }
 
 @test "record, list and forget keep the teardown's list" {

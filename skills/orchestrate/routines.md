@@ -42,7 +42,7 @@ Checked on 2026-11-21.
 | Need | How |
 |---|---|
 | Create | `RemoteTrigger create` with `routines.sh render`'s body. The response's `trigger.id` (`trig_…`) is the routine |
-| Wire a worker to GitHub | `RemoteTrigger create_webhook_trigger` with `routines.sh hook`'s body: `{routine_trigger_id, hook_type: "app", source: "github", scope_id: "owner/repo", events: [...], filter: {labels: [...]}}`. Other shapes are refused (`scope: {repository}`, `events: ["issues.labeled"]`, `filter: {label}`). The `labels` filter is accepted but not echoed back, so treat it as unverified until [Check the label filter](#check-the-label-filter-361) records a result: every worker prompt checks its own label first and exits on any other event. `implement` has no filter (`issues` events), on purpose |
+| Wire a worker to GitHub | `RemoteTrigger create_webhook_trigger` with `routines.sh hook`'s body, as the API documented it on 2026-12-09 (#599): `{routine_trigger_id, hook_type: "app", source: "github", scope_id: "github.com/owner/repo", events: [...], filter: {clauses: [{field, op: "FILTER_OP_IN", values: [...]}]}}`. `implement`: `events: ["issues.labeled"]`, field `issue.labels`, values `["cloud-dispatch"]`. `repair` and `review`: `events: ["pull_request.labeled"]`, field `pr.labels`, values `["cloud-repair"]` or `["cloud-review"]`. Other event names may be saved and never fire, and unknown keys, inside `filter` too, are dropped. The 2026-12-09 creates echoed every field back, filter included, with `warnings: []`. Whether `pr.labels` matches the PR's labels at event time is still to be measured ([Check the label filter](#check-the-label-filter-361)); every worker prompt checks its own label first and exits on any other event. `repair` does not list `pull_request.labeled.draft`: nothing shows a repair is labelled while its PR is a draft (the orchestrator labels, then holds the PR as draft while the repair runs) |
 | Change a prompt, model, sources or schedule | `RemoteTrigger update` with `routines.sh render --update`'s body, a partial update that never touches `name` or `enabled` |
 | Enable or disable | `RemoteTrigger update` with `{"enabled": true}` or `{"enabled": false}` |
 | Delete | **Not in the tool.** The claude.ai page deletes a routine with `DELETE /v1/code/triggers/<id>`: open `https://claude.ai/code/routines/<id>`, open the menu beside the routine's name, choose **Delete**, then confirm. This deletes its webhook triggers and run history too. A session can do this in a browser where the owner is signed in to claude.ai (Claude in Chrome), or the owner does it |
@@ -134,13 +134,14 @@ routine.
 
 ## Check the label filter (#361)
 
-Does `filter: {labels: ["cloud-review"]}` stop a worker firing on every `pull_request` event? If
-it does not, each event (opened, synchronize, labeled, ...) costs a worker start that exits at its
+The filter is now echoed back (#599), so it is known to be saved. What remains to measure: does
+`pr.labels` match the PR's labels at event time, so that a later `labeled` event for another label
+still fires the worker while ours is on? If it does, each such event costs a worker start that exits at its
 label check, and counts toward the routine's hourly cap of GitHub events. The docs say the Labels
 filter matches "Labels applied to the PR", the PR's labels at the time of the event, not only the
 label just added
-([Add a GitHub trigger](https://code.claude.com/docs/en/routines#add-a-github-trigger)). If so, a
-push to a PR that still carries the label fires it too. Step 7 measures that.
+([Add a GitHub trigger](https://code.claude.com/docs/en/routines#add-a-github-trigger)). Step 7
+measures that.
 
 Run this from a Claude Code session on the owner's account, where `RemoteTrigger list` works. A
 Hive worker session gets `Remote triggers unavailable: essential-traffic-only` (2026-11-25).
@@ -172,10 +173,12 @@ events stay separate and each run can be matched to its step.
 6. **Add `cloud-review`** (`labeled`, ours):
    `gh pr edit lf-check --repo T --add-label cloud-review`. Wait until `RemoteTrigger list_runs ID`
    shows a run for it.
-7. **Push while the PR carries `cloud-review`** (`synchronize`, labelled):
+7. **Add another label while the PR carries `cloud-review`** (`labeled`, not ours, PR labelled):
    `gh pr view lf-check --repo T --json labels` must list `cloud-review`. If the review run
    removed it, add it again and wait for that run first. Then
-   `date >>lf.txt && git commit -am push2 && git push`.
+   `gh pr edit lf-check --repo T --remove-label other` and
+   `gh pr edit lf-check --repo T --add-label other`. This is the case #599 left open. Steps 3 and
+   4 cannot fire the narrowed `pull_request.labeled` trigger; they stay as a control.
 8. **Read the runs, then tear down.** `RemoteTrigger list_runs ID`, then `get_run_log` on each run:
    its prompt shows the event that fired it. Then `RemoteTrigger update ID {"enabled": false}`,
    delete the routine on claude.ai (`travel-routines-teardown`),
@@ -184,24 +187,22 @@ events stay separate and each run can be matched to its step.
 `list_runs` lists only fires that created a session, which is exactly the cost in question. Read
 which steps got a run:
 
-| Steps 3, 4, 5 | Step 6 (and any re-add) | Step 7 | Reading |
+| Step 5 | Step 6 (and any re-add) | Step 7 | Reading |
 |---|---|---|---|
 | none | one each | none | the filter applies to the label just added |
-| none | one each | one | the filter applies to the PR's labels: a push to a labelled PR fires the worker |
-| one each | one each | one | the filter is ignored: every `pull_request` event fires the worker |
+| none | one each | one | the filter applies to the PR's labels: another label added while ours is on fires the worker |
+| one | one each | one | the filter is ignored: every `labeled` event fires the worker |
 | none | none | none | nothing fired: check webhook delivery and that the routine is enabled |
 
 Post which steps got a run, and each run's event, on #361. Then add a dated line under
 [Record](#record), and update the "Wire a worker to GitHub" cell above.
 
-If the filter is ignored, decide one of these:
-- narrow the event, e.g. `events: ["pull_request.labeled"]` if the API takes it (the refusal list
-  above names only `issues.labeled`), then do steps 2–8 again with that body;
-- or accept the cost: each worker fire exits at its label check.
+The event is already narrowed to `pull_request.labeled`. If the filter is ignored, accept the cost:
+a worker fires on every `labeled` event and exits at its label check.
 
-If the filter applies to the PR's labels, a worker also fires on every push made while its label
-is on, e.g. repair's own pushes before it removes `cloud-repair`. Those runs exit at the prompt's
-label check, but each one counts toward the hourly cap.
+If the filter applies to the PR's labels, a worker also fires when another label is added while its
+own is on, e.g. the orchestrator adding `cloud-review` during a repair. Those runs exit at the
+prompt's label check, but each one counts toward the hourly cap.
 
 ## Record
 
