@@ -342,8 +342,8 @@ Everything a campaign must remember lives in one directory per repository:
 | File | Written by | Purpose |
 |---|---|---|
 | `campaign.json` | `campaign.sh` | start time, last verification time and SHA, wrap-up, `close_policy` (`owner-decisions.md`) |
-| `tick.md`, `owner-settings.md` | you | the tick's steps (short, see "Tick file"); the owner's current standing settings, one line each, replaced in place |
-| `queue.md`, `device-queue.md` | you | next work in order with its gate (`#858 after #857 merges`); post-merge device checks, one line each (`#PR sha platform: check`) |
+| `tick.md`, `owner-settings.md` | `tick.sh` | the tick's steps (short, see "Tick file"); the owner's current standing settings, one line each, replaced in place |
+| `queue.md`, `device-queue.md` | `tick.sh` | next work in order with its gate (`#858 after #857 merges`); post-merge device checks, one line each (`#PR sha platform: check`) |
 | `MAIN_RED` | `main-health.sh` | present while the default branch is red; holds merges |
 | `GITHUB_OUTAGE` | `pr-merge.sh` | present while githubstatus.com reports Pull Requests down; pauses merges |
 | `FREEZE`, `freeze-disarmed`, `freeze.log` | `freeze.sh` | present during a release freeze: every PR held on every merge path; the auto-merges it disarmed (method, head, who armed it) to re-arm at `end`; every disarm and re-arm (`release-freeze.md`) |
@@ -484,6 +484,16 @@ authority, focus milestone), **replace** its line in `owner-settings.md`, quotin
 date. Never append an override below the old rule. One campaign's `tick.md` grew to 295 lines of
 stacked overrides (4 lanes, then 6, then 4, then 5) and dated tick logs, and later ticks misread
 which rule was current. Tick history goes to `tick.log` and is never read back into the prompt.
+
+`"$SCRIPTS/tick.sh"` enforces it (#456; a script of its own, since `campaign.sh` takes no free-form
+arguments): `init` writes the `tick.md` skeleton (never over an existing one without `--force`),
+creates the three other files empty and prints the one-line prompt (under 200 characters, an absolute
+path to `tick.md`, never the plugin cache); `set KEY VALUE --quote "<owner words>"` replaces the
+`key: VALUE — YYYY-MM-DD "<owner words>"` line in place, and `get KEY` prints the value; `queue` and
+`device-queue` take `add ITEM`, `done ITEM` and `list`, one line per item, no duplicates; `lint`
+warns (exit 1) when `tick.md` passes 60 lines, holds a dated line, or names a setting such as
+`lanes:` that belongs in `owner-settings.md`. A scope change (`decision.sh --kind scope`) is a `set` of the changed
+setting: the prompt points at the file and never needs editing.
 
 ### Lane cap
 
