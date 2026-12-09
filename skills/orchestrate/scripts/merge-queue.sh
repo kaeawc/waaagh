@@ -3,6 +3,18 @@
 # regen-merge.sh, so conflicts only in generated files are regenerated, not parked), run a
 # check command, push, open a PR if needed, wait for fresh readiness evidence, and merge it through
 # pr-merge.sh. One pass per `run-once`; there is no daemon and no sleep loop, so no role polls.
+# Base-merge conflicts (#560): regen-merge.sh runs first, as the one base merge. Only when it refuses
+# a conflict (exit 3) and every conflicted path (`git merge-tree`, nothing written) is a registry
+# file, a path matching a merge-sensitive pattern (<state dir>/merge-sensitive and
+# ORCHESTRATE_MERGE_SENSITIVE, read as registry-merge.sh reads them), does registry-merge.sh merge
+# the base again: exit 0 continues as a clean merge; 3-6 park `conflict` with its last line as the
+# reason (after the supersede check below), 7 or anything else `error`; it has already aborted, so
+# the branch is left at its pre-merge HEAD. No pattern configured: it is never called; a clean
+# merge never calls it. Why this order: each script makes its own whole merge from a clean
+# worktree and aborts on any conflicted path outside its own set, so they cannot be chained on one
+# merge. Regenerating first keeps today's path for generated-only conflicts and keeps
+# registry-merge.sh's row merge off generated files; a conflict spanning generated and registry
+# files (or any other file) is parked `conflict` as before, for a conflict lane.
 #
 # Usage: merge-queue.sh <add|run-once|status|retry|parent> [--repo OWNER/REPO] [options]
 #   add       --id ID --worktree DIR --branch B --title T --body-file F [--requires ID,ID|-|auto]
@@ -218,6 +230,28 @@ park_if_held() {
   esac
 }
 
+# registry_only WORKTREE BASE: true when merging origin/BASE into WORKTREE's HEAD conflicts only in
+# registry files (#560): every conflicted path, read with `git merge-tree` (nothing written),
+# matches a merge-sensitive pattern as registry-merge.sh matches it (a `dir/` prefix, else a bash
+# glob where `*` also matches `/`). No pattern configured, or no conflicted path: false.
+registry_only() {
+  local pats p path hit n=0 first=yes
+  pats=$({ file_of "$(orch_state_dir "$repo")/merge-sensitive"; tr ',' '\n' <<<"${ORCHESTRATE_MERGE_SENSITIVE:-}"; } |
+    sed -e 's/#.*//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | awk 'NF && !seen[$0]++')
+  [[ -n "$pats" ]] || return 1
+  while IFS= read -r -d '' path; do
+    if [[ "$first" == yes ]]; then first=no; continue; fi # the merged tree's id comes first
+    hit=no
+    while IFS= read -r p; do
+      # shellcheck disable=SC2053  # the pattern is a glob on purpose
+      if [[ "$p" == */ ]]; then [[ "$path" != "$p"* ]] || hit=yes; elif [[ "$path" == $p ]]; then hit=yes; fi
+    done <<<"$pats"
+    [[ "$hit" == yes ]] || return 1
+    n=$((n + 1))
+  done < <(git -C "$1" merge-tree --write-tree --name-only --no-messages -z HEAD "origin/$2" || true)
+  ((n > 0))
+}
+
 # unmet_deps REQUIRES -> the ids in the list whose outcome is not `merged`.
 unmet_deps() {
   local dep missing=() deps
@@ -234,7 +268,7 @@ case "$cmd" in
   add)
     [[ "$id" =~ ^[A-Za-z0-9._-]+$ && -n "$worktree" && -n "$branch" && -n "$title" && -n "$body" ]] ||
       { orch_usage >&2; exit 2; }
-    if cut -f1 "$queue" | grep -Fxq -- "$id"; then
+    if grep -Fxq -- "$id" < <(cut -f1 "$queue"); then
       echo "refused: id '$id' is already queued; ids are never reused" >&2; exit 3
     fi
     if [[ "$requires" == auto ]]; then
@@ -342,6 +376,15 @@ case "$cmd" in
         # Merge the base right before the push; generated-file conflicts are regenerated.
         mrc=0
         orch_run regen-merge.sh --worktree "$qwt" --base "$base" >>"$log" 2>&1 || mrc=$?
+        # A conflict only in registry files goes to registry-merge.sh (#560; order: the header).
+        rwhy=""
+        if ((mrc == 3)) && registry_only "$qwt" "$base"; then
+          mrc=0
+          rout=$(orch_run registry-merge.sh --repo "$repo" --worktree "$qwt" --base "$base" 2>&1) || mrc=$?
+          printf '%s\n' "$rout" >>"$log"
+          rwhy="registry-merge exit $mrc: $(awk 'END { print }' <<<"$rout"); "
+          case "$mrc" in 0) ;; 3 | 4 | 5 | 6) mrc=3 ;; *) set_outcome "$qid" error "${rwhy}see $log"; continue ;; esac
+        fi
         case "$mrc" in
           0) ;;
           3) # Superseded by later merges? Then it needs an evidence session, not a conflict lane.
@@ -349,7 +392,7 @@ case "$cmd" in
             [[ ! -f "$qdir/$qid.pr" ]] || sargs+=(--pr "$(<"$qdir/$qid.pr")")
             src=0; orch_run supersede-check.sh "${sargs[@]}" >>"$log" 2>&1 || src=$?
             if ((src == 10)); then set_outcome "$qid" superseded "route to an evidence session, see $log"; continue; fi
-            set_outcome "$qid" conflict "see $log"; continue ;;
+            set_outcome "$qid" conflict "${rwhy}see $log"; continue ;;
           5) set_outcome "$qid" conflict "generated files did not regenerate cleanly, see $log"; continue ;;
           *) set_outcome "$qid" error "base merge failed, see $log"; continue ;;
         esac

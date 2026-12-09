@@ -611,7 +611,10 @@ and MCP docs tables, the `AGENTS.md` map, the `lib.rs` module lists, CLI flag ta
   cross-target lint). Any failure aborts the merge and names
   the files and reasons; the worktree is left clean at its pre-merge HEAD (exit 3 conflict, 4
   duplicate, 5 check, 6 budget, 7 the merge commit failed). Generated files still go through
-  `regen-merge.sh`.
+  `regen-merge.sh`. `merge-queue.sh` and the rebase bot run it on their own (#560) when
+  `regen-merge.sh` refuses a conflict whose every path is a registry file; a conflict that also
+  touches a generated or any other file goes to a conflict lane, since each script makes its own
+  merge and aborts on files outside its set.
 
 ### Merge queue lessons
 
@@ -631,7 +634,9 @@ and MCP docs tables, the `AGENTS.md` map, the `lib.rs` module lists, CLI flag ta
   judges it again; a bump that GitHub's "Update branch" or a lane's own merge of main already hid
   is still found, from the PR's own commits since its fork point, #554). A conflict
   that `supersede-check.sh` calls a SUPERSEDED-CANDIDATE is `superseded`: off the queue front, for a
-  supersede-evidence session. Ids are never reused (`add`
+  supersede-evidence session. A conflict only in registry files (merge-sensitive patterns) is
+  merged by `registry-merge.sh` after `regen-merge.sh` refuses it; its refusal parks `conflict`
+  (`error` for exit 7) with its `stopped:` line as the reason. Ids are never reused (`add`
   refuses). Stacked `name-N` branches: the parent of `-2` is the bare name (`parent <branch>`).
 - **GitHub outages: a 5xx or "merge already in progress" is pending, never done.** `pr-merge.sh`
   verifies by reading the PR state, logs githubstatus.com's non-operational components
