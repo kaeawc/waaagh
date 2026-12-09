@@ -134,6 +134,23 @@
 # A newline in a nested sh/bash/zsh -c or eval script (any depth; under find -exec and xargs too) ends
 #   a command as `;` does; one quoted inside that script stays text (#588). `function f { BODY; }`
 #   is judged by BODY, as `f() { BODY; }` is (#587).
+# Scripts the hook could not see (#594): an ANSI-C string ($'...') is decoded as bash and zsh decode
+#   it (\n \t \\ \' \" \xHH \NNN, \uHHHH \UHHHHHHHH as UTF-8, \e \E \a \b \f \r \v \?), $"..." read
+#   as "..."; an escape they decode differently or the hook cannot hold (\cX, an unknown escape,
+#   NUL, a byte it uses as a mark, over \377) is refused (asked; denied in a lane, as every refusal
+#   here). A script a shell (sh, bash, zsh, dash, ksh, fish; source and . as eval) reads from stdin
+#   is judged when it is a heredoc or here-string holding nothing the shell expands where the hook
+#   cannot see; from such an expansion, a pipe or a process substitution it is refused. A -c or
+#   eval script holding an expansion the hook cannot spell out ($X, ${X}, $N, $(...), a backquote;
+#   not $HOME, $PWD, $TMPDIR, $$, $?, $#, $!, $-) is refused, but eval "$(SETUP)" of a known
+#   environment setup (ssh-agent, brew shellenv, direnv, pyenv, ...) only when the line also writes
+#   or deletes. A script nested over 3 deep is refused. find -exec sh -c with a cd: a relative start
+#   is spelled as typed, so its matches resolve after the cd; a cd elsewhere than a match before a
+#   deletion is asked, as is any cd under -execdir. watch (its words as sh -c; -x as a command), GNU
+#   parallel (as xargs sh -c, its replacement strings the input), fish -c/-C/--command and git -c
+#   alias.NAME=VALUE NAME (!SCRIPT as sh -c from the top of the work tree, else git VALUE) are
+#   followed; options the hook does not list and aliases from the environment are refused.
+#   GIT_WORK_TREE=~ (or $...) is not read after git -C.
 # The cwd is followed only where the shell is sure to move (#385): a subshell's cd ends at its `)`,
 #   pushd/popd are tracked as a stack, and after a cd that may fail or not run (past `||`, at the
 #   end of its list), in a pipeline, a backgrounded list or eval, zsh's `cd OLD NEW`, or a relative
@@ -911,6 +928,7 @@ subst_var() {
 # before a later `/` is expanded within bounds and every match judged too (#384).
 check_delete() {
   local w=$1 base=$2 what=$3 rec=${4:-yes} s ww m mk rc=0
+  line_dw=yes
   if lost_rel "$w"; then deny "$what $w: $(lost_why)"; return 0; fi
   pre_words "$w" "$base" "$what $w" || rc=$?
   if ((rc == 2)); then return 0; fi
@@ -1065,6 +1083,7 @@ del_ok() {
 # judged word by word, a zsh glob refused (pre_words); the literal word is judged first and, when it
 # passes, a glob anywhere in it is expanded within bounds and every match judged as well (#384).
 check_write() {
+  [[ "$1" == /dev/* || -z "$1" ]] || line_dw=yes
   [[ -n "$lane" || ${#forbid[@]} -gt 0 ]] || return 0
   local w=$1 base=$2 what=$3 m mk rc=0
   case "$w" in /dev/null | /dev/stdout | /dev/stderr | /dev/tty | /dev/fd/* | "") return 0 ;; esac
@@ -1364,7 +1383,9 @@ git_clean() {
   done
 }
 # gc_rel P: P read after git's -C directory (w, dynamic scope), as git reads a relative path.
-gc_rel() { if [[ "$1" == /* || -z "$w" ]]; then printf '%s\n' "$1"; else printf '%s\n' "$w/$1"; fi; }
+# A value the shell expanded before git saw it (a leading ~ or $: ~ is HOME in an assignment) is
+# not read after -C (#594: `GIT_WORK_TREE=~ git -C . clean` cleans ~, not ./~).
+gc_rel() { if [[ "$1" == /* || "$1" == '~'* || "$1" == '$'* || -z "$w" ]]; then printf '%s\n' "$1"; else printf '%s\n' "$w/$1"; fi; }
 # gc_tree GD: sets gcts to the work trees git clean cleans with git dir GD (relative to w, the -C
 # dir; none: the cwd) and no work tree given: its core.worktree (relative to the git dir), else w.
 # A gitfile (`gitdir: PATH`, as a linked worktree's .git) is followed one hop (#580). A linked
@@ -1440,33 +1461,97 @@ git_env_note() {
 }
 
 # --- tokenizer ----------------------------------------------------------------------------------
-# One line per simple command: "<terminator>\036<tok>\037<tok>...\036<ids>". Operator tokens start
-# with \002. Command substitutions ($(...), `...`) leave "$(...)" in the word and are emitted as
-# their own commands after a "subid\036<id>\036" line; <ids> lists (comma-separated) the
-# substitutions in that command's words. A "paren\036(\036" or "paren\036)\036" line marks a ( or )
-# (subshell, function, array, case pattern); an "op\036<operator>\036" line, an operator that ends no
-# command (after a `)`). Heredoc bodies and comments are skipped; a quoted newline
-# stays in its word as \035, so one command is always one line.
+# One line per simple command: "<terminator>\036<tok>\037<tok>...\036<ids>\036<flags>". Operator
+# tokens start with \002. Command substitutions ($(...), `...`) leave "$(...)" in the word and are
+# emitted as their own commands after a "subid\036<id>\036\036" line; <ids> lists (comma-separated)
+# the substitutions in that command's words. <flags> holds one character per token: 1 when the
+# word holds an expansion the hook cannot spell out (an unquoted or double-quoted $NAME, ${...},
+# $N, $@, $(...), a backquote; not $HOME, $PWD, $TMPDIR or $#, $?, $$, $!, $-), else 0 (#594): a
+# shell that reads such a word as code runs what the hook cannot see. A "paren\036(\036\036" or
+# "paren\036)\036\036" line marks a ( or ) (subshell, function, array, case pattern); an
+# "op\036<operator>\036\036" line, an operator that ends no command (after a `)`); a
+# "bad\036<why>\036\036" line, an ANSI-C string the hook cannot decode as the shells do. Comments
+# are skipped; a quoted newline stays in its word as \035, so one command is always one line.
+# An ANSI-C string ($'...') is decoded as bash and zsh decode it (\n \t \\ \' \" \xHH \NNN \uHHHH
+# \UHHHHHHHH as UTF-8, \e \E \a \b \f \r \v \?), its characters quoted; $"..." is a double-quoted
+# string (#594). A heredoc's delimiter word becomes "\001H" L|X BODY, its body with newlines as
+# \035: L when the body is literal (a quoted delimiter, or no backslash, backquote or expansion the
+# hook cannot spell out), X when the shell expands what the hook cannot see (#594).
 tokenize() {
-  awk -v US="$US" -v OP="$OP" -v NL=$'\035' -v MK="$MK" -v RG="$RG" '
+  LC_ALL=C awk -v US="$US" -v OP="$OP" -v NL=$'\035' -v MK="$MK" -v RG="$RG" '
   # mk(c): c quoted or escaped, marked when the shell would expand it unquoted (MK above).
   function mk(c,   k) { k = index("{},()#^~*", c); return k ? substr(MK, k, 1) : c }
-  function flush() { if (have) { toks = toks (ntok ? US : "") word; ntok++; last = word; word = ""; have = 0 } }
+  function flush() { if (have) { toks = toks (ntok ? US : "") word; xf = xf (wx ? "1" : "0"); ntok++; last = word; word = ""; have = 0 } wx = 0 }
+  function put(r) { out[++nout] = r }
   # A list operator with no command before it (after a `)`) is still printed, as an "op" line, so
   # the cwd tracking sees how a subshell joins the list (#385).
   function emit(term) {
     flush()
-    if (ntok) print term "\036" toks "\036" cmdsubs
-    else if (term ~ /^(&&|\|\||\||&|;|nl)$/) print "op\036" term "\036"
-    toks = ""; ntok = 0; cmdsubs = ""; last = ""
+    if (ntok) put(term "\036" toks "\036" cmdsubs "\036" xf)
+    else if (term ~ /^(&&|\|\||\||&|;|nl)$/) put("op\036" term "\036\036")
+    toks = ""; ntok = 0; cmdsubs = ""; last = ""; xf = ""
   }
-  function optok(o) { flush(); toks = toks (ntok ? US : "") OP o; ntok++; last = OP o }
-  # read a $( ... ) or ` ... ` body starting at position i (just after the opener); returns end index
+  function optok(o) { flush(); toks = toks (ntok ? US : "") OP o; xf = xf "0"; ntok++; last = OP o }
+  # xvar(s, i): the $ at i begins an expansion the hook cannot spell out (#594).
+  function xvar(s, i,   r, nm) {
+    r = substr(s, i + 1)
+    if (match(r, /^\{[A-Za-z_][A-Za-z0-9_]*\}/)) nm = substr(r, 2, RLENGTH - 2)
+    else if (match(r, /^[A-Za-z_][A-Za-z0-9_]*/)) nm = substr(r, 1, RLENGTH)
+    else return (r ~ /^[0-9@*{(]/)
+    return !(nm == "HOME" || nm == "PWD" || nm == "TMPDIR")
+  }
+  # hasx(s): s, a heredoc body the shell expands, holds a backslash, a backquote or such a $.
+  function hasx(s,   k, j) {
+    if (s ~ /[\\`]/) return 1
+    for (k = index(s, "$"); k; ) { if (xvar(s, k)) return 1; j = index(substr(s, k + 1), "$"); k = j ? k + j : 0 }
+    return 0
+  }
+  # addb(v): byte v of a decoded ANSI-C string, quoted; one the shells or the hook cannot hold (NUL,
+  # the hook s own marks) refuses the string.
+  function addb(v,   ch) {
+    if (v == 0 || v == 1 || v == 2 || (v >= 17 && v <= 26) || (v >= 29 && v <= 31)) { abad = 1; return }
+    ch = sprintf("%c", v); word = word (v == 10 ? NL : mk(ch))
+  }
+  function hexv(ch) { return index("0123456789abcdef", tolower(ch)) - 1 }
+  # ansi(s, i): decode the $'"'"'...'"'"' at i ($); returns the index of its closing quote.
+  function ansi(s, i,   c, v, k, m) {
+    abad = 0
+    for (i += 2; i <= length(s); i++) {
+      c = substr(s, i, 1)
+      if (c == "\047") break
+      if (c != "\\") { word = word (c == "\n" ? NL : mk(c)); continue }
+      c = substr(s, ++i, 1)
+      if (c == "n") addb(10); else if (c == "t") addb(9); else if (c == "r") addb(13)
+      else if (c == "a") addb(7); else if (c == "b") addb(8); else if (c == "f") addb(12)
+      else if (c == "v") addb(11); else if (c == "e" || c == "E") addb(27)
+      else if (c == "\\" || c == "\047" || c == "\"" || c == "?") word = word mk(c)
+      else if (c ~ /[0-7]/) {
+        v = 0; for (k = 0; k < 3 && substr(s, i, 1) ~ /[0-7]/; k++) v = v * 8 + substr(s, i++, 1)
+        i--; if (v > 255) abad = 1; else addb(v)
+      } else if (c == "x" || c == "u" || c == "U") {
+        m = c == "x" ? 2 : c == "u" ? 4 : 8; v = 0
+        for (k = 0; k < m && hexv(substr(s, i + 1, 1)) >= 0 && substr(s, i + 1, 1) != ""; k++) v = v * 16 + hexv(substr(s, ++i, 1))
+        if (k == 0 || v > 1114111 || (v >= 55296 && v <= 57343)) abad = 1
+        else if (c == "x" || v < 128) addb(v)
+        else if (v < 2048) { addb(192 + int(v / 64)); addb(128 + v % 64) }
+        else if (v < 65536) { addb(224 + int(v / 4096)); addb(128 + int(v / 64) % 64); addb(128 + v % 64) }
+        else { addb(240 + int(v / 262144)); addb(128 + int(v / 4096) % 64); addb(128 + int(v / 64) % 64); addb(128 + v % 64) }
+      } else abad = 1
+    }
+    if (abad) put("bad\036an ANSI-C string holds an escape the hook cannot decode as every shell does (\\c, an unknown escape, NUL, a control byte the hook uses itself, a value over \\377)\036\036")
+    return i
+  }
+  # read a $( ... ) or ` ... ` body starting at position i (just after the opener); returns end index.
+  # A backslash escapes the next character outside single quotes, and $'"'"'...'"'"' keeps its
+  # escaped quotes (#594).
   function grab(s, i, closer,   depth, c, body, q) {
     depth = 1; body = ""; q = ""
     for (; i <= length(s); i++) {
       c = substr(s, i, 1)
+      if (c == "\\" && q != "\047") { body = body c substr(s, i + 1, 1); i++; continue }
+      if (q == "a") { if (c == "\047") q = ""; body = body c; continue }
       if (q != "") { if (c == q) q = ""; body = body c; continue }
+      if (closer == ")" && c == "$" && substr(s, i + 1, 1) == "\047") { q = "a"; body = body "$\047"; i++; continue }
       if (closer == ")" && (c == "\047" || c == "\"")) { q = c; body = body c; continue }
       if (closer == ")" && c == "(") depth++
       if (c == closer) { depth--; if (depth == 0) break }
@@ -1475,18 +1560,22 @@ tokenize() {
     subs[++nsubs] = body; cmdsubs = cmdsubs (cmdsubs == "" ? "" : ",") nsubs
     return i
   }
-  function scan(s,   i, c, n, n2, sq, dq, hd, line, k, j, delim, strip) {
-    sq = 0; dq = 0; word = ""; have = 0; toks = ""; ntok = 0; nhd = 0; wantdelim = 0; cmdsubs = ""
+  function scan(s,   i, c, n, n2, sq, dq, hd, line, k, j, delim, strip, hq, hb, r, p, e) {
+    sq = 0; dq = 0; word = ""; have = 0; toks = ""; ntok = 0; nhd = 0; wantdelim = 0; cmdsubs = ""; xf = ""; wx = 0; nout = 0
     for (i = 1; i <= length(s); i++) {
       c = substr(s, i, 1); n = substr(s, i + 1, 1); n2 = substr(s, i + 2, 1)
       if (sq) { if (c == "\047") sq = 0; else word = word (c == "\n" ? NL : mk(c)); continue }
       if (dq) {
         if (c == "\"") { dq = 0; continue }
         if (c == "\\" && (n == "\"" || n == "\\" || n == "$" || n == "`")) { word = word n; i++; continue }
-        if (c == "$" && n == "(") { i = grab(s, i + 2, ")"); word = word "$(...)"; continue }
-        if (c == "`") { i = grab(s, i + 1, "`"); word = word "$(...)"; continue }
+        if (c == "$" && n == "(") { i = grab(s, i + 2, ")"); word = word "$(...)"; wx = 1; continue }
+        if (c == "`") { i = grab(s, i + 1, "`"); word = word "$(...)"; wx = 1; continue }
+        if (c == "$" && xvar(s, i)) wx = 1
         word = word (c == "\n" ? NL : mk(c)); continue
       }
+      if (c == "$" && n == "\047") { i = ansi(s, i); have = 1; continue }
+      if (c == "$" && n == "\"") { dq = 1; have = 1; i++; continue }
+      if (c == "$" && n == "$") { word = word "$$"; have = 1; i++; continue }
       if (c == "\047") { sq = 1; have = 1; continue }
       if (c == "\"") { dq = 1; have = 1; continue }
       if (c == "\\") { if (n == "\n") { i++; continue } word = word mk(n); have = 1; i++; continue }
@@ -1495,12 +1584,14 @@ tokenize() {
       if (c == "\n") {
         emit("nl")
         for (k = 1; k <= nhd; k++) {
-          delim = hdd[k]; strip = hds[k]
+          delim = hdd[k]; strip = hds[k]; hb = ""
           while (i < length(s)) {
             j = index(substr(s, i + 1), "\n"); if (j == 0) { line = substr(s, i + 1); i = length(s) } else { line = substr(s, i + 1, j - 1); i += j }
             if (strip) sub(/^\t+/, "", line)
             if (line == delim) break
+            hb = hb (hb == "" ? "" : NL) line
           }
+          hbody[hdi[k]] = hb; hlit[hdi[k]] = hdq[k] || !hasx(hb)
         }
         nhd = 0; continue
       }
@@ -1520,10 +1611,10 @@ tokenize() {
           if (have && word !~ /^[A-Za-z_][A-Za-z0-9_]*\+?=$/) word = word "("
           else if (!have && substr(last, 1, 1) != OP && last !~ /^(in|time|!|if|then|else|elif|do|while|until|\{|function|coproc)$/) { word = "("; have = 1 }
         }
-        emit("sub"); print "paren\036" c "\036"; continue
+        emit("sub"); put("paren\036" c "\036\036"); continue
       }
-      if (c == "$" && n == "(") { i = grab(s, i + 2, ")"); word = word "$(...)"; have = 1; continue }
-      if (c == "`") { i = grab(s, i + 1, "`"); word = word "$(...)"; have = 1; continue }
+      if (c == "$" && n == "(") { i = grab(s, i + 2, ")"); word = word "$(...)"; have = 1; wx = 1; continue }
+      if (c == "`") { i = grab(s, i + 1, "`"); word = word "$(...)"; have = 1; wx = 1; continue }
       # zsh numeric range glob (`<1-10>`, `<->`): part of the word, not a redirection (#389).
       if (c == "<" && match(substr(s, i), /^<[0-9]*-[0-9]*>/)) { word = word RG substr(s, i + 1, RLENGTH - 1); have = 1; i += RLENGTH - 1; continue }
       if (c == ">" || c == "<") {
@@ -1536,25 +1627,38 @@ tokenize() {
         if (o == "<<" || o == "<<-") {
           # the next word is a heredoc delimiter
           while (substr(s, i + 1, 1) == " " || substr(s, i + 1, 1) == "\t") i++
-          delim = ""
+          delim = ""; hq = 0
           for (i++; i <= length(s); i++) {
             c = substr(s, i, 1)
             if (c == " " || c == "\t" || c == "\n" || c == ";" || c == "&" || c == "|" || c == ")" || c == "<" || c == ">") { i--; break }
-            if (c != "\047" && c != "\"" && c != "\\") delim = delim c
+            if (c != "\047" && c != "\"" && c != "\\") delim = delim c; else hq = 1
           }
-          hdd[++nhd] = delim; hds[nhd] = (o == "<<-")
-          word = delim; have = 1; flush()
+          hdd[++nhd] = delim; hds[nhd] = (o == "<<-"); hdq[nhd] = hq; hdi[nhd] = ++nhid
+          hbody[nhid] = ""; hlit[nhid] = 1
+          word = "\001P" nhid "\001"; have = 1; flush()
         }
         continue
       }
+      if (c == "$" && xvar(s, i)) wx = 1
       word = word c; have = 1
     }
     emit("end")
+    # Each heredoc delimiter word becomes its body (#594).
+    for (k = 1; k <= nout; k++) {
+      r = out[k]
+      while ((p = index(r, "\001P"))) {
+        e = index(substr(r, p + 2), "\001")
+        j = substr(r, p + 2, e - 1)
+        r = substr(r, 1, p - 1) "\001H" (hlit[j] ? "L" : "X") hbody[j] substr(r, p + 2 + e)
+      }
+      print r
+    }
+    nout = 0
   }
   { buf = buf (NR > 1 ? "\n" : "") $0 }
   END {
-    nsubs = 0; scan(buf)
-    for (q = 1; q <= nsubs; q++) { print "subid\036" q "\036"; scan(subs[q]) }
+    nsubs = 0; nhid = 0; scan(buf)
+    for (q = 1; q <= nsubs; q++) { print "subid\036" q "\036\036"; scan(subs[q]) }
   }'
 }
 
@@ -1578,6 +1682,9 @@ tokenize() {
 #   or inside an eval loses the cwd; so does zsh's two-operand `cd OLD NEW`, and a relative cd when
 #   CDPATH is set (in the environment, or anywhere in the command): bash searches it first.
 destructive=no cd_count=0 cdpath=no
+# unseen_ev: eval "$(CMD)" of a known environment setup (eval_sub); line_dw: something on the line
+# writes or deletes (check_write, check_delete). Together: refused (#594).
+unseen_ev=() line_dw=no
 analyze() {
   local text=$1 cur=$2 depth=${3:-0} line term rest toks
   # A bash -c or eval body starts where its caller stands: a lost cwd stays lost in it.
@@ -1600,7 +1707,14 @@ analyze() {
   local dstack=() cdepth=0 cd_ctx=0 func_seen=no fs_calm=yes calm=no cd_moved="" cd_unsure="" prev_paren=""
   local ch_cd="" ch_any="" ch_or=no ch_exit=no ch_pipe=no
   local sv_cur=() sv_lost=() sv_ch=() sv_n=() sv_stk=() sub_cur=() sub_lost=() id made=()
-  ((depth < 4)) || return 0
+  # tok_x: the current command's per-token flags (tokenize); pipe_at: the nesting level (subshells
+  # and compound commands) of the last `|`, -1 once its list ends there, so every command until
+  # then reads the pipe (in_pipe: `... | sh`, `... | (true; sh)`), and so does a substitution in
+  # one (sub_pipe); ev_subs: eval "$(CMD)" substitutions, judged once their command is read
+  # (eval_sub; #594).
+  local tok_x="" pipe_at=-1 in_pipe=no ev_subs=() sub_pipe=()
+  # A script nested deeper than the hook follows is one it cannot see: refused (#594).
+  if ((depth >= 4)); then glob_refuse "a script nested $depth deep" "the hook follows nested shells, eval and find -exec scripts 3 levels deep; run the inner commands directly"; return 0; fi
   # A bash -c or eval body arrives with its quoted characters marked: the shell reads it afresh.
   # A newline in it arrives as \035 (tokenize): a newline again, which ends a command as `;`
   # does (#588); one quoted inside the script is \035 once more when it is tokenized here.
@@ -1614,9 +1728,13 @@ analyze() {
   fi
   while IFS= read -r line; do
     term=${line%%$'\036'*} rest=${line#*$'\036'}
+    tok_x=${rest##*$'\036'} rest=${rest%$'\036'*}
     cmd_subs=${rest##*$'\036'} rest=${rest%$'\036'*}
+    # An ANSI-C string the hook cannot decode as the shells do (tokenize, #594).
+    if [[ "$term" == bad ]]; then glob_refuse "\$'...'" "$rest; spell the characters out"; continue; fi
     if [[ "$term" == subid ]]; then
-      cursub=$rest
+      cursub=$rest pipe_at=-1
+      [[ "${sub_pipe[cursub]:-no}" == no ]] || pipe_at=${#sv_cur[@]}
       # A substitution runs where the command holding it stands, in a subshell of its own.
       if [[ -n "${sub_cur[cursub]+x}" ]]; then cur=${sub_cur[cursub]} cwd_lost=${sub_lost[cursub]}; fi
       dstack=() cdepth=0 fs_calm=no prev_paren="" ch_cd="" ch_any="" ch_or=no ch_exit=no ch_pipe=no
@@ -1636,6 +1754,7 @@ analyze() {
     if [[ "$term" == op ]]; then
       list_end "$rest" ""
       ((cursub > 0)) || prev_term=$rest
+      pipe_mark "$rest"
       continue
     fi
     IFS=$US read -r -a toks <<<"$rest"
@@ -1657,7 +1776,9 @@ analyze() {
         *) break ;;
       esac
     done
-    for id in ${cmd_subs//,/ }; do sub_cur[id]=$cur sub_lost[id]=$cwd_lost; done
+    in_pipe=no
+    ((pipe_at < 0)) || in_pipe=yes
+    for id in ${cmd_subs//,/ }; do sub_cur[id]=$cur sub_lost[id]=$cwd_lost sub_pipe[id]=$in_pipe; done
     if ((cursub > 0)); then subn[cursub]=$((${subn[cursub]:-0} + 1)); subtoks[cursub]=$rest; fi
     inert=no
     local is_cd=no
@@ -1666,6 +1787,7 @@ analyze() {
       expand "${toks[1]}" "$cur" lex >/dev/null; then inert=yes is_cd=yes; fi
     plain=yes calm=no cd_moved="" cd_unsure=""
     analyze_simple "$term" "$cur" "$depth" "${toks[@]}"
+    pipe_mark "$term"
     # A substitution in it runs (later in this loop) before the command: it may change the tree.
     [[ $calm == yes && -z "$cmd_subs" ]] || fs_calm=no
     [[ -z "$cd_unsure" ]] || { ch_cd=$cd_unsure; ch_exit=no; }
@@ -1677,6 +1799,7 @@ analyze() {
     fi
   done < <(tokenize <<<"$text")
   for q in ${quiet_kills[@]+"${quiet_kills[@]}"}; do quiet_kill "${q%%$'\036'*}" "${q#*$'\036'}"; done
+  for q in ${ev_subs[@]+"${ev_subs[@]}"}; do eval_sub "$q"; done
   if [[ $saw_kill == yes && $saw_pidsrc == yes ]]; then
     deny "kill fed by a process search (pgrep/pidof/lsof/ps): kill only PIDs you recorded at start"
   fi
@@ -1695,6 +1818,13 @@ made_ok() {
     [[ -d "$e" && -w "$e" ]] && return 0
   done
   return 1
+}
+# pipe_mark TERM: a `|` starts feeding the commands after it (pipe_at, analyze's dynamic scope); a
+# list operator at or above that nesting level ends it (#594).
+pipe_mark() {
+  local nest=$((${#sv_cur[@]} + cdepth))
+  if [[ "$1" == "|" ]]; then pipe_at=$nest
+  elif ((pipe_at >= 0 && nest <= pipe_at)) && [[ "$1" =~ ^(\;|nl|\&|\&\&|\|\||end)$ ]]; then pipe_at=-1; fi
 }
 # lose LABEL [WHY]: the cwd is unknown from here on, after the command LABEL (lost_why).
 lose() { cwd_lost="\`$1\`${2:+ ($2)}"; }
@@ -1913,6 +2043,257 @@ sh_cidx() {
     k=$((k + 1))
   done
 }
+# sh_stdin SHELL WORD...: the shell reads its script from stdin (#594): no -c, and no script file
+# (none after its options, `-s` among them, or /dev/stdin, /dev/fd/0). Options taking a value
+# (-o/-O, --rcfile, --init-file; fish's -d, -f, -o, -p) skip it.
+sh_stdin() {
+  local c=$1 w o ch; shift
+  while (($#)); do
+    w=$1; shift
+    case "$w" in
+      -- | -) break ;;
+      --rcfile | --init-file | --debug | --features | --debug-output | --profile | --profile-startup) (($# == 0)) || shift ;;
+      --*) : ;;
+      [-+]?*)
+        o=${w#?}
+        while [[ -n "$o" ]]; do
+          ch=${o:0:1} o=${o:1}
+          case "$c$ch" in
+            *c) return 1 ;;
+            *s) [[ "$w" != -* ]] || return 0 ;;
+            *[oO] | fish[dfp]) (($# == 0)) || shift ;;
+          esac
+        done ;;
+      *) [[ "$w" == /dev/stdin || "$w" == /dev/fd/0 ]]; return ;;
+    esac
+  done
+  (($# == 0)) || [[ "$1" == /dev/stdin || "$1" == /dev/fd/0 ]]
+}
+# stdin_script CMD SAME: the script CMD reads from stdin (sin, analyze_simple's; #594): a literal
+# heredoc or here-string is judged as the script (SAME=yes: it runs in this shell, as `source`
+# does, so a cd in it moves the cwd); one holding an expansion the hook cannot see, a process
+# substitution, or a pipe (in_pipe: `curl ... | sh`) is refused. A file (`sh < x.sh`) is a script
+# file, which the hook does not read, as `sh x.sh`.
+stdin_script() {
+  local cds=$cd_count
+  case "$sin" in
+    $'\001'HL*)
+      analyze "${sin:3}" "$base" $((depth + 1))
+      [[ $2 == no ]] || ((cd_count == cds)) || { lose "$1" "a cd inside it"; cd_moved=$1; } ;;
+    $'\001'HX*) glob_refuse "$1 <<" "its script comes from a heredoc or here-string holding an expansion the hook cannot spell out (\$NAME, \$(...), a backquote or backslash); quote the delimiter (<<'E') or run the commands directly" ;;
+    psub) glob_refuse "$1 <(...)" "it runs a script made by a process substitution, which the hook cannot see; write it to a file and read it first" ;;
+    file) ;;
+    *) [[ $in_pipe == no ]] || glob_refuse "| $1" "it reads its script from a pipe, which the hook cannot see; write the script to a file and read it first, or run the commands directly" ;;
+  esac
+}
+# xargs_script LABEL SCRIPT: a shell's script under xargs or parallel (dynamic scope: xrepl base
+# depth): one that deletes or moves the paths it is handed (through $... or the replace string)
+# deletes paths the hook cannot see (#566), as xargs rm does; its other writes and deletions
+# through the input are judged by xargs_sh (#580); any other script as sh -c alone.
+xargs_script() {
+  unmark "$xrepl"; xrepl=$um
+  unmark "$2"
+  if [[ "$um" =~ $re_take ]] && [[ "$um" == *'$'* || ( -n "$xrepl" && "$um" == *"$xrepl"* ) ]]; then
+    glob_refuse "$1" "its script deletes or moves the paths read from xargs's input, which the hook cannot see; list them and delete literal paths"
+  fi
+  xargs_sh "$um" || analyze "$2" "$base" $((depth + 1))
+}
+# fish_cidx WORD...: fish's scripts (fsc) and their flags (fsx, analyze_simple's ax): the values of
+# -c/--command and -C/--init-command, glued or the next word; -o/-p FILE (debug output, profile)
+# are writes; -d/-f take a value (#594).
+fsc=() fsx=()
+fish_cidx() {
+  local w o ch fw=("$@") k=0
+  fsc=() fsx=()
+  while ((k < ${#fw[@]})); do
+    w=${fw[k]}
+    case "$w" in
+      --) break ;;
+      --command=* | --init-command=*) fsc+=("${w#*=}") fsx+=("${ax[k]:-0}") ;;
+      --command | --init-command) fsc+=("${fw[k+1]:-}") fsx+=("${ax[k+1]:-0}"); k=$((k + 1)) ;;
+      --debug-output=* | --profile=* | --profile-startup=*) check_write "${w#*=}" "$base" "fish ${w%%=*}" ;;
+      --debug-output | --profile | --profile-startup) check_write "${fw[k+1]:-}" "$base" "fish $w"; k=$((k + 1)) ;;
+      --debug | --features) k=$((k + 1)) ;;
+      --*) : ;;
+      -?*)
+        o=${w#-}
+        while [[ -n "$o" ]]; do
+          ch=${o:0:1} o=${o:1}
+          case "$ch" in
+            c | C)
+              if [[ -n "$o" ]]; then fsc+=("$o") fsx+=("${ax[k]:-0}"); else fsc+=("${fw[k+1]:-}") fsx+=("${ax[k+1]:-0}"); k=$((k + 1)); fi
+              o="" ;;
+            o | p)
+              if [[ -n "$o" ]]; then check_write "$o" "$base" "fish -$ch"; else check_write "${fw[k+1]:-}" "$base" "fish -$ch"; k=$((k + 1)); fi
+              o="" ;;
+            d | f) [[ -n "$o" ]] || k=$((k + 1)); o="" ;;
+          esac
+        done ;;
+      *) break ;;
+    esac
+    k=$((k + 1))
+  done
+}
+# eval_sub ID: eval "$(CMD ...)" (analyze's ev_subs, #594): CMD's output is code the hook cannot
+# see. One simple command of a known environment setup (ssh-agent, gpg-agent, keychain, brew
+# shellenv, direnv, pyenv, rbenv, nodenv, goenv, jenv, plenv, fnm, mise, rtx, zoxide, starship,
+# opam, conda, dircolors, luarocks, path_helper) is noted (unseen_ev) and refused at the end only
+# when the line also writes or deletes (line_dw), whose paths that code could change; any other is
+# refused.
+eval_sub() {
+  local st=() w=""
+  if [[ "${subn[$1]:-0}" == 1 ]]; then IFS=$US read -r -a st <<<"${subtoks[$1]}"; w=${st[0]:-}; w=${w##*/}; fi
+  case "$w" in
+    ssh-agent | gpg-agent | keychain | brew | direnv | pyenv | rbenv | nodenv | goenv | jenv | plenv | fnm | mise | rtx | zoxide | starship | opam | conda | dircolors | gdircolors | luarocks | path_helper)
+      unseen_ev+=("eval \"\$($w ...)\"") ;;
+    *) glob_refuse "eval \"\$(${w:-...} ...)\"" "eval runs the output of a command, code the hook cannot see; run the commands directly" ;;
+  esac
+}
+# watch_opts WORD...: watch's options (procps-ng): sets wch_i to the index of its command, wch_x to
+# yes for -x/--exec (the command runs as words, not through sh -c), wrc to 1 for an option it does
+# not know (wbad), 3 for --help/--version (it runs nothing) (#594).
+wch_i=0 wch_x=no
+watch_opts() {
+  local wws=("$@") k=0 w o ch
+  wch_i=0 wch_x=no wrc=0 wbad=""
+  while ((k < ${#wws[@]})); do
+    w=${wws[k]}
+    case "$w" in
+      --) k=$((k + 1)); break ;;
+      --help | --version) wrc=3; return 0 ;;
+      --exec) wch_x=yes ;;
+      --interval | --equexit | --shotsdir) k=$((k + 1)) ;;
+      --interval=* | --equexit=* | --shotsdir=* | --differences | --differences=* | --beep | --color | --no-color | --errexit | --chgexit | --precise | --no-rerun | --no-title | --no-wrap | --no-linewrap) : ;;
+      --*) wrc=1 wbad=$w; return 0 ;;
+      -?*)
+        o=${w#-}
+        while [[ -n "$o" ]]; do
+          ch=${o:0:1} o=${o:1}
+          case "$ch" in
+            [nqs]) [[ -n "$o" ]] || k=$((k + 1)); o="" ;;
+            d) o="" ;;
+            x) wch_x=yes ;;
+            [bcCegprtw]) : ;;
+            [hv]) wrc=3; return 0 ;;
+            *) wrc=1 wbad=$w; return 0 ;;
+          esac
+        done ;;
+      *) break ;;
+    esac
+    k=$((k + 1))
+  done
+  wch_i=$k
+}
+# parallel_cmd: GNU parallel (#594), from analyze_simple (dynamic scope: a ax n base depth). Its
+# command words, joined, run through a shell for each input, as `xargs sh -c` does: the input is
+# read as paths the hook cannot know (xargs_script), its replacement strings ({}, {.}, {/}, {//},
+# {/.}, {#}, {%}, {N}..., or -I's) read as {} and appended when there is none. With no command,
+# each `:::` argument is a command, judged as eval would; commands read from stdin or `::::` files
+# are refused. Options it does not list, a perl replacement string ({= =}), another directory
+# (--wd) are refused; --joblog and --results are writes.
+parallel_cmd() {
+  local k=0 w v s ci=0 cn=0 lits=() litx=() src=no xrepl='{}' irep="" m
+  while ((k < n)); do
+    w=${a[k]}
+    case "$w" in
+      :::*) break ;;
+      --) k=$((k + 1)); break ;;
+      --help | --version | -h | -V) return 0 ;;
+      --joblog | --results | --res) check_write "${a[k+1]:-}" "$base" "parallel $w"; k=$((k + 1)) ;;
+      --joblog=* | --results=* | --res=*) check_write "${w#*=}" "$base" "parallel ${w%%=*}" ;;
+      --wd | --workdir | --wd=* | --workdir=*)
+        v=${w#*=}; [[ "$v" != "$w" ]] || { v=${a[k+1]:-}; k=$((k + 1)); }
+        [[ "$v" == . ]] || { glob_refuse "parallel $w" "it runs the commands in another directory, which the hook cannot follow; cd there first"; return 0; } ;;
+      -I) irep=${a[k+1]:-}; k=$((k + 1)) ;;
+      -I?*) irep=${w#-I} ;;
+      -a | --arg-file) src=yes; k=$((k + 1)) ;;
+      -a?* | --arg-file=*) src=yes ;;
+      -[jPnNLsdCE] | --jobs | --max-procs | --max-args | --max-replace-args | --max-lines | --max-chars | --delimiter | --colsep | --arg-sep | --arg-file-sep | --tmpdir | --tempdir | --timeout | --delay | --halt | --halt-on-error | --retries | --memfree | --load | --nice | --tagstring | --tag-string | --block | --block-size | --recstart | --recend | --eof | --env | --termseq | --limit | --header | --sshlogin | --sshloginfile | --slf | -S) k=$((k + 1)) ;;
+      -[jPnNLsdCES]?* | --jobs=* | --max-procs=* | --max-args=* | --max-replace-args=* | --max-lines=* | --max-chars=* | --delimiter=* | --colsep=* | --arg-sep=* | --arg-file-sep=* | --tmpdir=* | --tempdir=* | --timeout=* | --delay=* | --halt=* | --halt-on-error=* | --retries=* | --memfree=* | --load=* | --nice=* | --tagstring=* | --tag-string=* | --block=* | --block-size=* | --recstart=* | --recend=* | --eof=* | --env=* | --termseq=* | --limit=* | --header=* | --sshlogin=* | --sshloginfile=*) : ;;
+      -[kvq0Xmutr] | --keep-order | --verbose | --quote | --null | --xargs | --ungroup | --group | --line-buffer | --lb | --tag | --dry-run | --dryrun | --bar | --eta | --progress | --pipe | --spreadstdin | --pipepart | --pipe-part | --no-run-if-empty | --will-cite | --shuf | --nonall | --onall | --tty | --fg | --bg | --keep-going | --no-notice | --silent | --linebuffer | --color | --colour | --ctag | --round-robin | --round | --cat | --fifo | --files | --files0 | --resume | --resume-failed | --retry-failed | --compress) : ;;
+      *) [[ "$w" != -?* ]] || { glob_refuse "parallel $w" "an option the hook does not know, which may change what runs or where; run the commands directly"; return 0; }
+        break ;;
+    esac
+    k=$((k + 1))
+  done
+  ci=$k
+  while ((k < n)) && [[ "${a[k]}" != :::* ]]; do k=$((k + 1)); done
+  cn=$((k - ci))
+  # The input: `:::` arguments are literal; `::::` files and stdin the hook cannot see.
+  ((k < n)) || src=yes
+  m=""
+  for ((; k < n; k++)); do
+    case "${a[k]}" in
+      ::: | :::+) m=lit ;;
+      :::: | ::::+) m=file src=yes ;;
+      *) [[ $m != lit ]] || { lits+=("${a[k]}") litx+=("${ax[k]:-0}"); } ;;
+    esac
+  done
+  if ((cn == 0)); then
+    if [[ $src == yes ]]; then glob_refuse "parallel" "it runs commands read from its input, which the hook cannot see; run them directly"; return 0; fi
+    for ((k = 0; k < ${#lits[@]}; k++)); do
+      if [[ ${litx[k]} == 1 ]]; then glob_refuse "parallel" "a command holds an expansion the hook cannot spell out, which the shell runs as code; run the commands directly"
+      else analyze "${lits[k]}" "$base" $((depth + 1)); fi
+    done
+    return 0
+  fi
+  if [[ " ${ax[*]:ci:cn} " == *" 1 "* ]]; then glob_refuse "parallel" "its command holds an expansion the hook cannot spell out, which the shell runs as code; put the commands in the script itself"; return 0; fi
+  unmark "${a[*]:ci:cn}"; s=$um
+  if [[ "$s" == *'{='* ]]; then glob_refuse "parallel" "a perl replacement string ({= ... =}) makes paths the hook cannot spell out; name them"; return 0; fi
+  [[ -z "$irep" ]] || s=${s//"$irep"/'{}'}
+  for v in . / // /. '#' %; do s=${s//"{$v}"/'{}'}; done
+  while [[ "$s" =~ \{[0-9]+(\.|/|//|/\.)?\} ]]; do s=${s//"${BASH_REMATCH[0]}"/'{}'}; done
+  [[ "$s" == *'{}'* ]] || s="$s {}"
+  xargs_script "parallel" "$s"
+}
+# git_alias: an alias git runs (#594), from analyze_simple (dynamic scope: a ax n base depth gpre):
+# `git -c alias.NAME=VALUE ... NAME ARG...` runs VALUE: `!SCRIPT` through sh -c from the top of the
+# work tree, its ARGs after it; else as git's own words. Either is judged as that command (the
+# words joined, as eval reads them). A value holding an expansion the hook cannot see, or an alias
+# set through --config-env or GIT_CONFIG_* for the command, is refused.
+git_alias() {
+  local k=0 w v nm sub="" al=() alx=() pre=() val="" vx=0 top j
+  for w in ${gpre[@]+"${gpre[@]}"}; do
+    case "$w" in
+      GIT_CONFIG_KEY_*=[Aa][Ll][Ii][Aa][Ss].* | GIT_CONFIG_PARAMETERS=*[Aa][Ll][Ii][Aa][Ss].*)
+        glob_refuse "git (${w%%=*})" "an alias set in the environment runs a command the hook cannot follow; use git -c alias.NAME=VALUE"; return 0 ;;
+    esac
+  done
+  while ((k < n)); do
+    w=${a[k]}
+    case "$w" in
+      -c)
+        v=${a[k+1]:-}
+        if [[ "$v" == [Aa][Ll][Ii][Aa][Ss].* ]]; then al+=("$v") alx+=("${ax[k+1]:-0}"); else pre+=("$w" "$v"); fi
+        k=$((k + 1)) ;;
+      --config-env | --config-env=*)
+        v=${w#*=}; [[ "$v" != "$w" ]] || { v=${a[k+1]:-}; k=$((k + 1)); }
+        [[ "$v" != [Aa][Ll][Ii][Aa][Ss].* ]] || { glob_refuse "git --config-env $v" "an alias set from the environment runs a command the hook cannot follow; use git -c alias.NAME=VALUE"; return 0; }
+        pre+=("--config-env=$v") ;;
+      -C | --git-dir | --work-tree | --namespace | --super-prefix) pre+=("$w" "${a[k+1]:-}"); k=$((k + 1)) ;;
+      -*) pre+=("$w") ;;
+      *) sub=$w; k=$((k + 1)); break ;;
+    esac
+    k=$((k + 1))
+  done
+  [[ -n "$sub" && ${#al[@]} -gt 0 ]] || return 0
+  sub=$(printf '%s' "$sub" | tr '[:upper:]' '[:lower:]')
+  # The last -c for the name wins, as in git; names are case-insensitive.
+  for ((j = 0; j < ${#al[@]}; j++)); do
+    nm=${al[j]%%=*} nm=${nm#*.}
+    nm=$(printf '%s' "$nm" | tr '[:upper:]' '[:lower:]')
+    [[ "$nm" == "$sub" && "${al[j]}" == *=* ]] || continue
+    val=${al[j]#*=} vx=${alx[j]}
+  done
+  [[ -n "$val" ]] || return 0
+  if [[ $vx == 1 ]]; then glob_refuse "git alias $sub" "its value holds an expansion the hook cannot spell out, which git runs as code; run the command directly"; return 0; fi
+  if [[ "$val" == '!'* ]]; then
+    top=$(git -C "$base" rev-parse --show-toplevel 2>/dev/null) || top=$base
+    analyze "${val#!} ${a[*]:k}" "${top:-$base}" $((depth + 1))
+  else
+    analyze "git ${pre[*]:-} $val ${a[*]:k}" "$base" $((depth + 1))
+  fi
+}
 # Symlinks among find's matches (#541). find yields a symlink below a start as a match without
 # following it, so `find . -name hm -exec rm -rf {}/.ssh \;` with `hm -> $HOME` deletes ~/.ssh, and
 # under -L (or -follow) a match can lie anywhere below such a link. find_links (dynamic scope:
@@ -2037,7 +2418,19 @@ find_sh() {
   done
   ((${#hw[@]})) || return 0
   sh_cidx "${hw[@]}"
+  # fish's other script options (--command=, -C) are not followed here: asked (#594).
+  if [[ $hxw == fish ]]; then
+    fish_cidx "${hw[@]}"
+    local fok=no
+    if ((${#fsc[@]} == 1 && shc >= 0 && shc < ${#hw[@]})) && [[ "${fsc[0]}" == "${hw[shc]}" ]]; then fok=yes; fi
+    if [[ $fok == no && ${#fsc[@]} -gt 0 ]]; then ask "find ${a[j]} fish: options the hook does not follow under find; use fish -c SCRIPT alone"; return 0; fi
+  fi
   ((shc >= 0 && shc < ${#hw[@]})) || return 0
+  # A script holding an expansion the hook cannot see runs code it cannot judge (#594).
+  if [[ "${ax[$1 + 1 + shc]:-0}" == 1 ]]; then
+    glob_refuse "find ${a[j]} $hxw -c" "its script holds an expansion the hook cannot spell out (\$NAME, \$(...), a backquote), which the shell runs as code; put the commands in the script itself"
+    return 0
+  fi
   # A newline in the script (\035, tokenize) ends a command, for sh_whole and the count (#588).
   unmark "${hw[shc]}"; text=${um//$'\035'/$'\n'}
   ((shc + 1 >= ${#hw[@]})) || hp=("${hw[@]:shc+1}")
@@ -2068,6 +2461,20 @@ find_sh() {
   fi
   case "${a[j]}" in -execdir | -okdir) cwd_lost="find ${a[j]}" ;; esac
   if [[ $matchy == no ]]; then analyze "$text" "$base" $((depth + 1)); cwd_lost=$hlost; return 0; fi
+  # A cd in the script moves the cwd a match find yields relative to its own (a relative start) is
+  # read from (#594): such a start is spelled as typed, so the paths after the cd resolve from
+  # where it leads. Under -execdir/-okdir a cd leaves the match's directory, which the hook
+  # does not follow. hcdo: a cd to anywhere but a match ("$1", {}) in a script that deletes or
+  # moves: what lies below where a relative match then leads is more than the hook judges (it
+  # judges START/* from find's own cwd), so it is asked as well (hrel: a start spelled relative).
+  local hcd=no hr hcdo=no hrel=no hct re_cdm='(^|[;&|({[:space:]])(cd|pushd)[[:space:]]+(--[[:space:]]+)?("\$\{?[0-9]\}?"|\$\{?[0-9]\}?|"\{\}"|\{\})($|[;&|)[:space:]])'
+  [[ ! "$text" =~ (^|[^A-Za-z0-9_.-])(cd|pushd|popd)($|[^A-Za-z0-9_.-]) ]] || hcd=yes
+  if [[ $hcd == yes ]]; then
+    case "${a[j]}" in -execdir | -okdir) why="a cd in the script leaves the match's directory, where ${a[j]} runs it" ;; esac
+    hct=$text
+    while [[ "$hct" =~ $re_cdm ]]; do hct=${hct/"${BASH_REMATCH[0]}"/ }; done
+    [[ ! "$hct" =~ (^|[^A-Za-z0-9_.-])(cd|pushd|popd)($|[^A-Za-z0-9_.-]) || ! "$text" =~ $rtk ]] || hcdo=yes
+  fi
   for hs in "${starts[@]}"; do
     [[ -z "$why" ]] || break
     hsd=$hs
@@ -2079,6 +2486,9 @@ find_sh() {
     esac
     cwd_lost=$hlost
     if lost_rel "$hs" || ! hS=$(expand "$hsd" "$base"); then why="the hook cannot spell out the start $hs"; break; fi
+    # A relative start, before a cd in the script: as typed (#594).
+    unmark "$hsd"; hr=$um
+    if [[ $hcd == yes && "$hr" =~ ^[A-Za-z0-9_.@%+:,=-][A-Za-z0-9_./@%+:,=-]*$ ]]; then hS=$hr hrel=yes; fi
     # A start of . or .. keeps its last part: the shell's "$1.bak" is ./..bak, not <dir>.bak (#515).
     if [[ -n "$hl" ]]; then hS="${hS%/}/$hl" hsd=""; fi
     case "${a[j]}" in -execdir | -okdir) cwd_lost="find ${a[j]}" ;; esac
@@ -2124,6 +2534,7 @@ find_sh() {
     else why=$fl_why; fi
   fi
   cwd_lost=$hlost
+  if [[ $hcdo == yes && $hrel == yes && -z "$why" ]]; then why="a cd in the script leads each relative match where the hook cannot judge everything below it"; fi
   [[ -z "$why" ]] || ask "find ${a[j]} $hxw -c: $why; name the paths, or run the command on each match yourself"
 }
 # sh_whole REFS TEXT: prints TEXT with each word that is one of REFS (US-separated) and a whole
@@ -2378,14 +2789,24 @@ find_excl() {
 analyze_simple() {
   local term=$1 base=$2 depth=$3; shift 3
   local args=() t i v wrc gwt="" gdir="" gcom="" gplus="" gpre=() via_xargs=no xrepl="" silenced=no nredir=0 only_err=no kill_quiet=no kill_literal=no filered=no stop_named=no
+  # argx: each word's flag (tokenize: 1, an expansion the hook cannot spell out); sin: where stdin
+  # comes from, for a shell that reads its script there (#594): "\001H" L|X TEXT for a heredoc
+  # or here-string (L: literal), psub for a process substitution (`<(...)`), file for `< FILE`.
+  local argx=() ti=0 sin=""
   # split redirections from words
   while (($#)); do
     t=$1; shift
     if [[ "$t" == "$OP"* ]]; then
       t=${t#"$OP"}
       local target=${1:-}
-      (($#)) && shift
+      if (($#)); then shift; ti=$((ti + 2)); else ti=$((ti + 1)); fi
       ((nredir += 1))
+      # Only fd 0 is stdin: `3<<E` feeds fd 3.
+      case "$t" in
+        '<<' | '0<<' | '<<-' | '0<<-') sin=$target ;;
+        '<<<' | '0<<<') if [[ "${tok_x:ti-1:1}" == 1 ]]; then sin=$'\001'HX$target; else sin=$'\001'HL$target; fi ;;
+        '<' | '0<') if [[ -z "$target" ]]; then sin=psub; else sin='file'; fi ;;
+      esac
       case "$t" in
         *'>&') [[ "$target" =~ ^[0-9-]+$ ]] || { filered=yes; check_write "$target" "$base" "redirect"; } ;;
         *'>' | *'>|')
@@ -2395,7 +2816,8 @@ analyze_simple() {
           else filered=yes; check_write "$target" "$base" "redirect"; fi ;;
       esac
     else
-      args+=("$t")
+      args+=("$t") argx+=("${tok_x:ti:1}")
+      ti=$((ti + 1))
     fi
   done
   ((${#args[@]})) || return 0
@@ -2487,7 +2909,7 @@ analyze_simple() {
   local c=${args[i]##*/}
   # The GNU tools by their g-prefixed names (Homebrew coreutils and findutils on macOS, #389).
   case "$c" in grm | gunlink | gln | gcp | gmv | ginstall | gtee | gtouch | gtruncate | gdd | gfind | grmdir | gshred) c=${c#g} ;; esac
-  local a=("${args[@]:i+1}")
+  local a=("${args[@]:i+1}") ax=("${argx[@]:i+1}")
   local n=${#a[@]} low j
   # GIT_WORK_TREE / GIT_DIR set here for the rest of the line (git_env_note, #580).
   case "$c" in export | declare | typeset | local | readonly | unset | read | for | select | getopts | mapfile | readarray | printf) git_env_note "$c" "${a[@]:-}" ;; esac
@@ -2495,7 +2917,7 @@ analyze_simple() {
   # of the line, as an export is. A command named by an expansion (`$(echo export
   # GIT_WORK_TREE=~)`, `$CMD`; a backquote arrives as $(...)) may set them, the hook cannot see how:
   # a git clean after it is refused.
-  case "$c" in bash | sh | zsh | dash | ksh | eval | find) ((${#gpre[@]} == 0)) || git_env_note "" "${gpre[@]}" ;; esac
+  case "$c" in bash | sh | zsh | dash | ksh | fish | eval | find | watch | parallel | source | .) ((${#gpre[@]} == 0)) || git_env_note "" "${gpre[@]}" ;; esac
   [[ "$c" != *'$'* ]] || env_gbad=$c
 
   case "$c" in
@@ -2601,8 +3023,15 @@ analyze_simple() {
       # `function f { BODY; }`: BODY judged as written, as `f() { BODY; }` is; its `{` is skipped as
       # a keyword (#587). `function f() {` reaches here as `function f` alone: the tokenizer splits
       # it at the parenthesis and judges the body after it.
-      if [[ "$c" == function ]] && ((n > 1)); then analyze_simple "$term" "$base" "$depth" "${a[@]:1}"; fi
-      [[ "$c" != source && "$c" != . ]] || { var_names=() var_vals=(); } ;;
+      if [[ "$c" == function ]] && ((n > 1)); then
+        local tok_x="" k
+        for ((k = 1; k < n; k++)); do tok_x+=${ax[k]:-0}; done
+        analyze_simple "$term" "$base" "$depth" "${a[@]:1}"
+      fi
+      [[ "$c" != source && "$c" != . ]] || { var_names=() var_vals=(); }
+      # A script read from stdin or made by a process substitution runs in this shell, as eval's
+      # does (#594): stdin_script.
+      if [[ "$c" == source || "$c" == . ]] && { [[ $n == 0 && $sin == psub ]] || [[ "${a[0]:-}" == /dev/stdin || "${a[0]:-}" == /dev/fd/0 ]]; }; then stdin_script "$c" yes; fi ;;
     grep | egrep | fgrep | head | tail | cut | cat | echo | printf | ls | wc | tr | sleep | date | pwd)
       # Read-only with no file redirection, wrapper or substitution: it cannot write a pidfile or
       # move the cwd, so a quiet kill may follow it.
@@ -2858,7 +3287,7 @@ analyze_simple() {
         case "$xw" in
           rm | grm | unlink | gunlink | mv | gmv | rmdir | grmdir) xk=take ;;
           cp | gcp | ln | gln | install | ginstall) xk="write" ;;
-          sh | bash | zsh | dash | ksh) find_sh "$xi"; continue ;;
+          sh | bash | zsh | dash | ksh | fish) find_sh "$xi"; continue ;;
           # Other writers and deleters, and a find run directly (#566): judged as run alone, each
           # {} word read as each start point and START/MATCH (find_plain).
           truncate | gtruncate | tee | gtee | dd | gdd | shred | gshred | rsync | git | find | gfind | \
@@ -3219,27 +3648,50 @@ analyze_simple() {
     git)
       [[ " ${a[*]:-} " != *" worktree remove "* && " ${a[*]:-} " != *" clean "* ]] || destructive=yes
       # git_clean reads gwt / gdir, GIT_WORK_TREE / GIT_DIR set for the command (#566).
-      ((n == 0)) || { check_git "$base" "${a[@]}"; git_clean "$base" "${a[@]}"; } ;;
-    bash | sh | zsh | dash | ksh)
-      # The script after the shell's options, `--` included (sh_cidx, #515).
-      sh_cidx ${a[@]+"${a[@]}"}
-      # Under xargs a script that deletes or moves the paths it is handed (through $... or the -I
-      # string) deletes paths the hook cannot see (#566), as xargs rm does.
-      if ((shc >= 0 && shc < n)) && [[ $via_xargs == yes ]]; then
-        unmark "$xrepl"; xrepl=$um
-        unmark "${a[shc]}"
-        if [[ "$um" =~ $re_take ]] && [[ "$um" == *'$'* || ( -n "$xrepl" && "$um" == *"$xrepl"* ) ]]; then
-          glob_refuse "xargs $c -c" "its script deletes or moves the paths read from xargs's input, which the hook cannot see; list them and delete literal paths"
+      ((n == 0)) || { git_alias; check_git "$base" "${a[@]}"; git_clean "$base" "${a[@]}"; } ;;
+    bash | sh | zsh | dash | ksh | fish)
+      # The scripts after the shell's options, `--` included (sh_cidx, #515; fish_cidx, #594).
+      local scs=() scx=() k
+      if [[ $c == fish ]]; then fish_cidx ${a[@]+"${a[@]}"}; scs=(${fsc[@]+"${fsc[@]}"}) scx=(${fsx[@]+"${fsx[@]}"})
+      else sh_cidx ${a[@]+"${a[@]}"}; ((shc < 0 || shc >= n)) || { scs=("${a[shc]}") scx=("${ax[shc]:-0}"); }; fi
+      # No script word: the shell reads its script from stdin (sh_stdin, #594).
+      if ((${#scs[@]} == 0)) && [[ $via_xargs == no ]] && sh_stdin "$c" ${a[@]+"${a[@]}"}; then stdin_script "$c" no; fi
+      for ((k = 0; k < ${#scs[@]}; k++)); do
+        # A script holding an expansion the hook cannot see runs code it cannot judge (#594).
+        if [[ ${scx[k]} == 1 ]]; then
+          glob_refuse "$c -c" "its script holds an expansion the hook cannot spell out (\$NAME, \$(...), a backquote), which the shell runs as code; put the commands in the script itself"
+          continue
         fi
-        # Its other writes and deletions through the input (#580): xargs_sh.
-        if xargs_sh "$um"; then shc=-1; fi
-      fi
-      ((shc < 0 || shc >= n)) || analyze "${a[shc]}" "$base" $((depth + 1)) ;;
+        # Under xargs: xargs_script (#566, #580).
+        if [[ $via_xargs == yes ]]; then xargs_script "xargs $c -c" "${scs[k]}"; else analyze "${scs[k]}" "$base" $((depth + 1)); fi
+      done ;;
     eval)
       # eval runs in this shell: a cd in it moves the cwd the rest of the command sees (#385).
       local cds=$cd_count
+      # Words holding an expansion the hook cannot see are code it cannot judge (#594), but for one
+      # common form: eval "$(CMD ...)" of a known environment setup (eval_sub).
+      if [[ " ${ax[*]:-} " == *" 1 "* ]]; then
+        if ((n == 1)) && [[ "${a[0]}" == '$(...)' && "$cmd_subs" =~ ^[0-9]+$ ]]; then ev_subs+=("$cmd_subs")
+        else glob_refuse "eval" "its words hold an expansion the hook cannot spell out (\$NAME, \$(...), a backquote), which eval runs as code; run the commands directly"; fi
+      fi
       analyze "${a[*]:-}" "$base" $((depth + 1))
       ((cd_count == cds)) || { lose eval "a cd inside it"; cd_moved="eval"; } ;;
+    watch)
+      # watch runs its words joined, as sh -c does, or with -x as a command (#594).
+      watch_opts ${a[@]+"${a[@]}"}
+      if ((wrc == 1)); then glob_refuse "watch $wbad" "an option the hook does not know, whose value could be read as the command; run the command directly"
+      elif ((wrc == 0 && wch_i < n)); then
+        if [[ $wch_x == yes ]]; then
+          local tok_x="" k
+          for ((k = wch_i; k < n; k++)); do tok_x+=${ax[k]:-0}; done
+          analyze_simple "$term" "$base" "$depth" "${a[@]:wch_i}"
+        elif [[ " ${ax[*]:wch_i} " == *" 1 "* ]]; then
+          glob_refuse "watch" "its words hold an expansion the hook cannot spell out, which sh -c runs as code; run the commands directly"
+        else analyze "${a[*]:wch_i}" "$base" $((depth + 1)); fi
+      fi ;;
+    parallel)
+      # GNU parallel runs its command for each input, as xargs sh -c does (#594).
+      parallel_cmd ;;
     tee | truncate | dd)
       # Under xargs the files come from its input, which the hook cannot see: in a lane, refused (#566).
       [[ $via_xargs == no || -z "$lane" ]] || lane_deny "xargs $c: it writes the paths read from its input, which the hook cannot see; name literal paths"
@@ -3397,6 +3849,9 @@ elif [[ "$tool" == Bash ]]; then
   [[ -z "${CDPATH:-}" ]] || cdpath=yes
   case "$cmd" in *[Cc][Dd][Pp][Aa][Tt][Hh]*) cdpath=yes ;; esac
   analyze "$cmd" "$cwd"
+  if ((${#unseen_ev[@]})) && [[ $line_dw == yes ]]; then
+    glob_refuse "${unseen_ev[0]}" "it runs code the hook cannot see, and the line also writes or deletes, whose paths that code can change (cd, variables, functions); keep the setup apart from writes and deletions"
+  fi
 elif t=$(expand "$cmd" "$cwd") && f=$(forbidden "$t"); then
   deny "$tool $cmd: $(forbid_why "$t" "$f")"
 fi
