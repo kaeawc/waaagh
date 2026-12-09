@@ -30,7 +30,13 @@
 #              and shared manifests, `merge-sensitive.sh drift`): unrelated drift is left to the
 #              readiness and merge gates rather than restarting the item's CI every pass (#204)
 #   blocked    readiness found a real blocker (failed check, review thread, conflict, unknown
-#              policy...); parked until `retry`
+#              policy...), or a version constant's value is taken (#449): another open PR or the
+#              base already has it, so merging the base in cannot clear it and a lane takes the
+#              next value. Judged twice: `merge-sensitive.sh constants` on the worktree right before
+#              each base merge (the merge would hide an equal bump from the diff; nothing is merged,
+#              pushed or recorded without a PR; unverified is `waiting`), and pr-merge.sh's stale
+#              refusal (exit 11 whose last `stale:` log line is `stale: PR N sets version constant`).
+#              Parked until `retry`. GitHub's own update-branch merges are not covered
 #   conflict | checkfail | error   parked until `retry`
 #   superseded a conflict that supersede-check.sh calls a SUPERSEDED-CANDIDATE (later merges ship
 #              the PR's issue another way): taken off the queue front, parked until `retry`, for
@@ -315,6 +321,19 @@ case "$cmd" in
       if [[ -n "$resume" ]]; then
         echo "$qid: $resume" >>"$log"
       else
+        # A version constant the base or an earlier open PR already took (#449), judged before the
+        # base merge: git merges two equal bumps cleanly, and the diff would no longer show it.
+        # Only where the repo configures constants (the state dir's version-constants file).
+        if [[ -f "$(orch_state_dir "$repo")/version-constants" ]]; then
+          vargs=(constants --repo "$repo" --worktree "$qwt" --base "$base")
+          [[ ! -f "$qdir/$qid.pr" ]] || vargs+=(--pr "$(<"$qdir/$qid.pr")")
+          vrc=0
+          vout=$(orch_run merge-sensitive.sh "${vargs[@]}" 2>>"$log") || vrc=$?
+          echo "$qid: $vout" >>"$log"
+          if ((vrc == 3)); then set_outcome "$qid" blocked "$vout"; continue; fi
+          if ((vrc == 9)); then set_outcome "$qid" waiting "version constants $vout; will re-check"; continue; fi
+          if ((vrc != 0)); then set_outcome "$qid" error "merge-sensitive.sh constants exit $vrc, see $log"; continue; fi
+        fi
         # Every push starts CI: paced by update-pace.sh (cap per pass, gap, host load; #219). Off
         # unless configured; a pacing script that fails does not hold the queue.
         prc=0
@@ -423,7 +442,11 @@ case "$cmd" in
         7) set_outcome "$qid" waiting "pr-merge found it not ready, see $log" ;;
         8) set_outcome "$qid" waiting "merge queued on GitHub; will confirm" ;;
         9) set_outcome "$qid" waiting "merge outcome unknown; will reconcile" ;;
-        11) : >"$qdir/$qid.refresh"; set_outcome "$qid" waiting "base moved past a merge-sensitive path; next pass merges it in again" ;;
+        11) # A version constant another PR or the base already took: a base merge cannot change it.
+          # Only pr-merge.sh's last `stale:` line (a warning may follow it): the log keeps earlier passes' lines.
+          cst=$(grep '^stale: ' "$log" | tail -n 1 | grep '^stale: PR [0-9]* sets version constant' || true)
+          if [[ -n "$cst" ]]; then set_outcome "$qid" blocked "PR $pr: ${cst#stale: }"; continue; fi
+          : >"$qdir/$qid.refresh"; set_outcome "$qid" waiting "base moved past a merge-sensitive path; next pass merges it in again" ;;
         12) set_outcome "$qid" waiting "another merge holds a merge-sensitive path lock" ;;
         15) set_outcome "$qid" blocked "PR $pr's base branch is finished; retarget the PR as pr-merge.sh's message says (gh pr edit $pr --base <branch>), see $log" ;;
         14) set_outcome "$qid" held "$(held_detail "$pr" "$head" || echo "pr-merge refused PR $pr as held, see $log")" ;;

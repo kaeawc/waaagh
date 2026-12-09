@@ -20,6 +20,13 @@ setup() {
 all="$*"
 echo "$all" >>"$FX/calls"
 case "$all" in
+  # Version constants (#449): each PR's added lines from $FX/added-N, the open PRs ($FX/open.json
+  # through the call's own --jq), the file on main and at the head.
+  "api --paginate repos/o/r/pulls/"*"/files"*".patch"*) n=${3#repos/o/r/pulls/}; n=${n%%/*}
+    [ ! -f "$FX/patch-fail-$n" ] || { echo "HTTP 502" >&2; exit 1; }; cat "$FX/added-$n" 2>/dev/null ;;
+  "pr list"*) q=""; while (($#)); do [ "$1" != --jq ] || q=$2; shift; done; jq -r "$q" "$FX/open.json" ;;
+  "api repos/o/r/contents/src/cache.ts?ref=main "*) cat "$FX/main-file" ;;
+  "api repos/o/r/contents/src/cache.ts?ref="*) cat "$FX/head-file" ;;
   "api --paginate repos/o/r/pulls/5/files"*) [ ! -f "$FX/files-fail" ] || { echo "HTTP 404" >&2; exit 1; }; cat "$FX/files" ;;
   "api repos/o/r/pulls/5 "*) echo main ;;
   "api repos/o/r/compare/main..."*) cat "$FX/behind" ;;
@@ -88,6 +95,153 @@ merge() { ORCHESTRATE_DIRECT_MERGE=1 "$SCRIPTS/pr-merge.sh" --repo o/r --pr 5 --
   run ms check --head "$HEAD"
   [ "$status" -eq 9 ]
   [[ "$output" == unverified:* ]]
+}
+
+# version_constants: CACHE_SCHEMA_VERSION in src/cache.ts is configured; main has 7, PR 5 sets 8.
+version_constants() {
+  mkdir -p "$STATE"
+  printf '# schema versions\n\nsrc/cache.ts export const CACHE_SCHEMA_VERSION = ([0-9]+);\n' >"$STATE/version-constants"
+  printf 'src/cache.ts\n' >"$FX/files"
+  printf 'export const CACHE_SCHEMA_VERSION = 7;\n' >"$FX/main-file"
+  printf 'src/cache.ts\texport const CACHE_SCHEMA_VERSION = 8;\n' >"$FX/added-5"
+  echo '[{"number":5,"isDraft":false,"files":[{"path":"src/cache.ts"}]}]' >"$FX/open.json"
+}
+# open_pr N DRAFT FILE...: one open PR row for $FX/open.json.
+open_pr() { jq -nc --argjson n "$1" --argjson d "$2" '{number: $n, isDraft: $d, files: [$ARGS.positional[] | {path: .}]}' --args "${@:3}"; }
+
+@test "version constants: two open PRs bumping the same constant flag the later one stale (#449)" {
+  version_constants
+  printf 'src/cache.ts\t// a comment\nsrc/cache.ts\texport const CACHE_SCHEMA_VERSION = 8;\n' >"$FX/added-4"
+  printf 'src/other.ts\texport const CACHE_SCHEMA_VERSION = 8;\n' >"$FX/added-3"
+  jq -s . <(open_pr 3 false src/other.ts src/cache.ts) <(open_pr 4 false src/cache.ts) <(open_pr 5 false src/cache.ts) <(open_pr 6 false src/cache.ts) >"$FX/open.json"
+  run ms paths
+  [ "$status" -eq 0 ]
+  [ "$output" = "src/cache.ts" ]
+  run ms check --head "$HEAD"
+  [ "$status" -eq 3 ]
+  [ "$output" = "stale: PR 5 sets version constant src/cache.ts to 8 (export const CACHE_SCHEMA_VERSION = 8;), which earlier open PR #4 sets to 8; after #4 merges, take the next value" ]
+  grep -q -- "pr list --repo o/r --state open --base main --limit 1000" "$FX/calls"
+  [ "$(cat "$STATE/version-constants.stale")" = "5 src/cache.ts 8" ]
+  # pr-merge.sh reaches the same verdict through the recorded entry: refused stale, nothing merged.
+  printf 'export const CACHE_SCHEMA_VERSION = 8;\n' >"$FX/head-file"
+  run merge
+  [ "$status" -eq 11 ]
+  [[ "$output" == "stale: PR 5 sets version constant src/cache.ts to"* ]]
+  run ! grep -q "pr merge" "$FX/calls"
+  # Only a later PR (6) bumps it too: PR 5 is the first, and clear.
+  rm "$STATE/version-constants.stale"
+  jq -s . <(open_pr 5 false src/cache.ts) <(open_pr 6 false src/cache.ts) >"$FX/open.json"
+  cp "$FX/added-5" "$FX/added-6"
+  run ms check --head "$HEAD"
+  [ "$status" -eq 0 ]
+  [ "$output" = "clear: PR 5 touches src/cache.ts and its head contains main" ]
+}
+
+@test "version constants: an earlier PR that is a draft, or sets a lower value, does not hold the later one (#449)" {
+  version_constants
+  printf 'src/cache.ts\texport const CACHE_SCHEMA_VERSION = 8;\n' >"$FX/added-3"
+  printf 'src/cache.ts\texport const CACHE_SCHEMA_VERSION = 8;\n' >"$FX/added-4"
+  printf 'src/cache.ts\texport const CACHE_SCHEMA_VERSION = 9;\n' >"$FX/added-5"
+  jq -s . <(open_pr 3 true src/cache.ts) <(open_pr 4 false src/cache.ts) <(open_pr 5 false src/cache.ts) >"$FX/open.json"
+  run ms check --head "$HEAD"
+  [ "$status" -eq 0 ]
+  [ "$output" = "clear: PR 5 touches src/cache.ts and its head contains main" ]
+  # The draft's patch is never read; #4's is, and its 8 is below 9.
+  run ! grep -q "pulls/3/files" "$FX/calls"
+  grep -q "pulls/4/files" "$FX/calls"
+  [ ! -f "$STATE/version-constants.stale" ]
+}
+
+@test "version constants: after main is merged in the diff no longer shows the bump, and it stays stale; the next value clears it (#449)" {
+  version_constants
+  printf 'export const CACHE_SCHEMA_VERSION = 8;\n' >"$FX/main-file"
+  echo 1 >"$FX/behind"
+  run ms check --head "$HEAD"
+  [ "$status" -eq 3 ]
+  [ "$output" = "stale: PR 5 sets version constant src/cache.ts to 8 (export const CACHE_SCHEMA_VERSION = 8;) and main already has 8; take the next value, merge main in and wait for a green run" ]
+  [ "$(cat "$STATE/version-constants.stale")" = "5 src/cache.ts 8" ]
+  # Main merged in: both sides made the same edit, so the PR's files and patch no longer show it.
+  echo 0 >"$FX/behind"
+  printf 'src/app.ts\n' >"$FX/files"
+  printf 'src/app.ts\tconst x = 1;\n' >"$FX/added-5"
+  printf 'export const CACHE_SCHEMA_VERSION = 8;\n' >"$FX/head-file"
+  run ms paths
+  [ "$output" = "src/cache.ts" ]
+  run ms check --head "$HEAD"
+  [ "$status" -eq 3 ]
+  [ "$output" = "stale: PR 5 sets version constant src/cache.ts to 8 at abcdef123, recorded stale at 8 (main has 8); take a value above both and wait for a green run" ]
+  run merge
+  [ "$status" -eq 11 ]
+  run ! grep -q "pr merge" "$FX/calls"
+  # The lane takes the next value: above the record and main, the entry goes and it is clear.
+  printf 'src/cache.ts\n' >"$FX/files"
+  printf 'src/cache.ts\texport const CACHE_SCHEMA_VERSION = 9;\n' >"$FX/added-5"
+  printf 'export const CACHE_SCHEMA_VERSION = 9;\n' >"$FX/head-file"
+  run ms check --head "$HEAD"
+  [ "$status" -eq 0 ]
+  [ "$output" = "clear: PR 5 touches src/cache.ts and its head contains main" ]
+  [ ! -s "$STATE/version-constants.stale" ]
+}
+
+@test "version constants: a recorded verdict holds a lower value than main's; another PR's entry is kept (#449)" {
+  version_constants
+  printf '4 src/cache.ts 8\n5 src/cache.ts 8\n' >"$STATE/version-constants.stale"
+  printf 'export const CACHE_SCHEMA_VERSION = 10;\n' >"$FX/main-file"
+  printf 'export const CACHE_SCHEMA_VERSION = 9;\n' >"$FX/head-file"
+  run ms check --head "$HEAD"
+  [ "$status" -eq 3 ]
+  [[ "$output" == "stale: PR 5 sets version constant src/cache.ts to 9 at abcdef123, recorded stale at 8 (main has 10)"* ]]
+  printf 'export const CACHE_SCHEMA_VERSION = 11;\n' >"$FX/head-file"
+  printf 'src/cache.ts\texport const CACHE_SCHEMA_VERSION = 11;\n' >"$FX/added-5"
+  run ms check --head "$HEAD"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$STATE/version-constants.stale")" = "4 src/cache.ts 8" ]
+}
+
+@test "version constants: a regex grep -E rejects is unverified, naming its line (#449)" {
+  version_constants
+  printf 'src/cache.ts CACHE_SCHEMA_VERSION = ([0-9]+\n' >>"$STATE/version-constants"
+  run ms check --head "$HEAD"
+  [ "$status" -eq 9 ]
+  [ "$output" = "unverified: $STATE/version-constants line 4: grep -E rejects the regex CACHE_SCHEMA_VERSION = ([0-9]+" ]
+}
+
+@test "version constants: an unreadable patch, file or open-PR list is unverified, never clear (#449)" {
+  version_constants
+  jq -s . <(open_pr 4 false src/cache.ts) <(open_pr 5 false src/cache.ts) >"$FX/open.json"
+  cp "$FX/added-5" "$FX/added-4"
+  touch "$FX/patch-fail-4"
+  run ms check --head "$HEAD"
+  [ "$status" -eq 9 ]
+  [ "$output" = "unverified: the patch of PR 4 could not be read" ]
+  rm "$FX/open.json"
+  run ms check --head "$HEAD"
+  [ "$status" -eq 9 ]
+  [ "$output" = "unverified: the open PRs could not be read" ]
+  rm "$FX/main-file"
+  run ms check --head "$HEAD"
+  [ "$status" -eq 9 ]
+  [ "$output" = "unverified: src/cache.ts could not be read on main" ]
+  touch "$FX/patch-fail-5"
+  run ms check --head "$HEAD"
+  [ "$status" -eq 9 ]
+  [ "$output" = "unverified: the patch of PR 5 could not be read" ]
+  echo "5 src/cache.ts 8" >"$STATE/version-constants.stale"
+  run ms check --head "$HEAD"
+  [ "$status" -eq 9 ]
+  [ "$output" = "unverified: src/cache.ts could not be read at abcdef123" ]
+}
+
+@test "version constants: no constants file, check reads and says exactly what it did before (#449)" {
+  export ORCHESTRATE_MERGE_SENSITIVE="src/"
+  printf 'src/cache.ts\n' >"$FX/files"
+  printf 'src/cache.ts\texport const CACHE_SCHEMA_VERSION = 8;\n' >"$FX/added-5"
+  run ms check --head "$HEAD"
+  [ "$status" -eq 0 ]
+  [ "$output" = "clear: PR 5 touches src/ and its head contains main" ]
+  [ "$(sed 's/ --jq.*//' "$FX/calls")" = "$(printf 'api --paginate repos/o/r/pulls/5/files?per_page=100\napi repos/o/r/pulls/5\napi repos/o/r/compare/main...%s' "$HEAD")" ]
+  run ms paths
+  [ "$output" = "src/" ]
 }
 
 # A local origin where main and the PR branch each add a key to the same catalog, in different
@@ -336,6 +490,289 @@ STUB
 
 @test "merge-queue: a busy refusal leaves the item waiting" {
   grep -q '12) set_outcome "$qid" waiting "another merge holds a merge-sensitive path lock"' "$SCRIPTS/merge-queue.sh"
+}
+
+# const_repos: a local origin whose main has c.txt `V=7`, and clones a and b, each on its own
+# branch bumping V to 8 (and adding a file of its own). CACHE-style constant V is configured.
+const_repos() {
+  git init -q --bare -b main "$BATS_TEST_TMPDIR/origin.git"
+  git clone -q "$BATS_TEST_TMPDIR/origin.git" "$BATS_TEST_TMPDIR/seed" 2>/dev/null
+  printf 'x\nV=7\n' >"$BATS_TEST_TMPDIR/seed/c.txt"
+  git -C "$BATS_TEST_TMPDIR/seed" add c.txt
+  git -C "$BATS_TEST_TMPDIR/seed" commit -qm init
+  git -C "$BATS_TEST_TMPDIR/seed" push -q origin HEAD:main
+  for b in a b; do
+    git clone -q "$BATS_TEST_TMPDIR/origin.git" "$BATS_TEST_TMPDIR/$b" 2>/dev/null
+    git -C "$BATS_TEST_TMPDIR/$b" switch -q -c "$b"
+    printf 'x\nV=8\n' >"$BATS_TEST_TMPDIR/$b/c.txt"
+    echo "$b" >"$BATS_TEST_TMPDIR/$b/$b.txt"
+    git -C "$BATS_TEST_TMPDIR/$b" add -A
+    git -C "$BATS_TEST_TMPDIR/$b" commit -qm "$b bumps V"
+  done
+  mkdir -p "$STATE"
+  echo 'c.txt ^V=([0-9]+)$' >"$STATE/version-constants"
+  echo '[]' >"$FX/open.json"
+}
+msc() { "$SCRIPTS/merge-sensitive.sh" constants --repo o/r --base main "$@"; }
+
+@test "constants: judged on the worktree before any base merge; recorded with a PR, not without (#449)" {
+  const_repos
+  # A value above main's with no rival: clear. A diff that does not touch the file reads nothing.
+  run msc --worktree "$BATS_TEST_TMPDIR/a" --pr 4
+  [ "$status" -eq 0 ]
+  [ "$output" = "clear: PR 4 sets no version constant that main or an earlier open PR has" ]
+  grep -q -- "pr list --repo o/r --state open --base main" "$FX/calls"
+  rm "$FX/calls"
+  git -C "$BATS_TEST_TMPDIR/seed" switch -q -c other
+  run msc --worktree "$BATS_TEST_TMPDIR/seed"
+  [ "$status" -eq 0 ]
+  [ "$output" = "clear: the branch of $BATS_TEST_TMPDIR/seed touches no version constant's file" ]
+  [ ! -f "$FX/calls" ]
+  # main takes 8 (a merged): b, not yet merged with main, is stale; with no PR nothing is recorded.
+  git -C "$BATS_TEST_TMPDIR/a" push -q origin HEAD:main
+  git -C "$BATS_TEST_TMPDIR/b" fetch -q origin
+  run msc --worktree "$BATS_TEST_TMPDIR/b"
+  [ "$status" -eq 3 ]
+  [ "$output" = "stale: the branch of $BATS_TEST_TMPDIR/b sets version constant c.txt to 8 (V=8) and main already has 8; take the next value, merge main in and wait for a green run" ]
+  [ ! -f "$STATE/version-constants.stale" ]
+  run msc --worktree "$BATS_TEST_TMPDIR/b" --pr 5
+  [ "$status" -eq 3 ]
+  [[ "$output" == "stale: PR 5 sets version constant c.txt to 8 (V=8) and main already has 8;"* ]]
+  [ "$(cat "$STATE/version-constants.stale")" = "5 c.txt 8" ]
+  # Main merged in by hand: the diff no longer shows c.txt, the recorded entry still holds it.
+  git -C "$BATS_TEST_TMPDIR/b" -c user.email=t@example.com -c user.name=t merge -q --no-edit origin/main
+  run msc --worktree "$BATS_TEST_TMPDIR/b" --pr 5
+  [ "$status" -eq 3 ]
+  [[ "$output" == "stale: PR 5 sets version constant c.txt to 8 at "*", recorded stale at 8 (main has 8);"* ]]
+  # The lane takes 10, above the record and main: clear, and the entry goes.
+  printf 'x\nV=10\n' >"$BATS_TEST_TMPDIR/b/c.txt"
+  git -C "$BATS_TEST_TMPDIR/b" -c user.email=t@example.com -c user.name=t commit -qam "b takes 10"
+  run msc --worktree "$BATS_TEST_TMPDIR/b" --pr 5
+  [ "$status" -eq 0 ]
+  [ ! -s "$STATE/version-constants.stale" ]
+}
+
+@test "constants: an earlier open PR with the same value holds it; no worktree diff is unverified (#449)" {
+  const_repos
+  printf 'c.txt\tV=8\n' >"$FX/added-4"
+  echo '[{"number":4,"isDraft":false,"files":[{"path":"c.txt"}]},{"number":6,"isDraft":false,"files":[{"path":"c.txt"}]}]' >"$FX/open.json"
+  run msc --worktree "$BATS_TEST_TMPDIR/b" --pr 5
+  [ "$status" -eq 3 ]
+  [ "$output" = "stale: PR 5 sets version constant c.txt to 8 (V=8), which earlier open PR #4 sets to 8; after #4 merges, take the next value" ]
+  run grep -c "pulls/6/files" "$FX/calls"
+  [ "$output" = 0 ]
+  # No PR yet: every open PR counts as earlier.
+  printf 'c.txt\tV=9\n' >"$FX/added-6"
+  run msc --worktree "$BATS_TEST_TMPDIR/b"
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"which earlier open PR #4 sets to 8;"* ]]
+  run msc --worktree "$BATS_TEST_TMPDIR/nowhere"
+  [ "$status" -eq 9 ]
+  [ "$output" = "unverified: could not diff HEAD against its merge-base with origin/main in $BATS_TEST_TMPDIR/nowhere" ]
+  run msc --worktree "$BATS_TEST_TMPDIR/b" --head abcdef1
+  [ "$status" -eq 2 ]
+}
+
+@test "constants: the branch's own open PR is not a rival, another PR's equal value still is (#449)" {
+  const_repos
+  printf 'c.txt\tV=8\n' >"$FX/added-5"
+  echo '[{"number":5,"isDraft":false,"headRefName":"b","files":[{"path":"c.txt"}]}]' >"$FX/open.json"
+  run msc --worktree "$BATS_TEST_TMPDIR/b"
+  [ "$status" -eq 0 ]
+  [ "$output" = "clear: the branch of $BATS_TEST_TMPDIR/b sets no version constant that main or an earlier open PR has" ]
+  echo '[{"number":5,"isDraft":false,"headRefName":"b","files":[{"path":"c.txt"}]},{"number":6,"isDraft":false,"headRefName":"x","files":[{"path":"c.txt"}]}]' >"$FX/open.json"
+  printf 'c.txt\tV=8\n' >"$FX/added-6"
+  run msc --worktree "$BATS_TEST_TMPDIR/b"
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"which earlier open PR #6 sets to 8;"* ]]
+}
+
+@test "stale writes: a lock that cannot be opened or taken, or a state dir that cannot be written, warns and keeps the verdict (#449)" {
+  const_repos
+  git -C "$BATS_TEST_TMPDIR/a" push -q origin HEAD:main
+  git -C "$BATS_TEST_TMPDIR/b" fetch -q origin
+  # record: the lock path is a directory.
+  mkdir "$STATE/version-constants.stale.lock"
+  run msc --worktree "$BATS_TEST_TMPDIR/b" --pr 5
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"warning: could not record PR 5 in $STATE/version-constants.stale"* ]]
+  [ ! -f "$STATE/version-constants.stale" ]
+  # forget: an entry the head's value has outgrown cannot be dropped.
+  printf '5 c.txt 8\n' >"$STATE/version-constants.stale"
+  printf 'x\nV=10\n' >"$BATS_TEST_TMPDIR/b/c.txt"
+  git -C "$BATS_TEST_TMPDIR/b" -c user.email=t@example.com -c user.name=t commit -qam "b takes 10"
+  run msc --worktree "$BATS_TEST_TMPDIR/b" --pr 5
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"warning: could not drop PR 5 from $STATE/version-constants.stale"* ]]
+  [ "$(cat "$STATE/version-constants.stale")" = "5 c.txt 8" ]
+  rmdir "$STATE/version-constants.stale.lock"
+  # A lock held elsewhere: given up on after MERGE_SENSITIVE_LOCK_WAIT seconds.
+  printf 'x\nV=8\n' >"$BATS_TEST_TMPDIR/b/c.txt"
+  git -C "$BATS_TEST_TMPDIR/b" -c user.email=t@example.com -c user.name=t commit -qam "b back to 8"
+  : >"$STATE/version-constants.stale"
+  MERGE_SENSITIVE_LOCK_WAIT=1 run perl -MFcntl=:flock -e 'open(F, ">>", shift) or exit 7; flock(F, LOCK_EX) or exit 7; exit(system(@ARGV) >> 8)' \
+    "$STATE/version-constants.stale.lock" "$SCRIPTS/merge-sensitive.sh" constants --repo o/r --base main --worktree "$BATS_TEST_TMPDIR/b" --pr 5
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"warning: could not record PR 5"* ]]
+  # The temp file cannot be written: nothing is replaced.
+  : >"$STATE/version-constants.stale"
+  chmod 500 "$STATE"
+  run msc --worktree "$BATS_TEST_TMPDIR/b" --pr 5
+  chmod 700 "$STATE"
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"warning: could not record PR 5"* ]]
+  [ ! -s "$STATE/version-constants.stale" ]
+}
+
+@test "version-constants.stale: ten concurrent writers lose no entry (one lock for the file, #449)" {
+  const_repos
+  git -C "$BATS_TEST_TMPDIR/a" push -q origin HEAD:main
+  git -C "$BATS_TEST_TMPDIR/b" fetch -q origin
+  for n in 11 12 13 14 15 16 17 18 19 20; do
+    msc --worktree "$BATS_TEST_TMPDIR/b" --pr "$n" >/dev/null 2>&1 &
+  done
+  wait
+  [ "$(wc -l <"$STATE/version-constants.stale" | tr -d ' ')" -eq 10 ]
+  [ "$(awk '{ print $1 }' "$STATE/version-constants.stale" | sort -n | paste -sd, -)" = "11,12,13,14,15,16,17,18,19,20" ]
+  [ -f "$STATE/version-constants.stale.lock" ]
+}
+
+# queue_stubs: the real merge-queue.sh in direct mode with a pr-merge.sh stub that answers with
+# $FX/pm-rc-<pr> (default 0) after printing $FX/pm-out, and on 0 moves main to the merged head, as
+# GitHub would; PR 4 is branch a, PR 5 branch b.
+queue_stubs() {
+  S="$BATS_TEST_TMPDIR/s"; mkdir -p "$S"
+  export ORCHESTRATE_SCRIPTS_DIR="$S" ORCHESTRATE_DIRECT_MERGE=1
+  cat >"$S/pr-merge.sh" <<'PM'
+#!/usr/bin/env bash
+echo "$*" >>"$FX/pm-calls"
+[ ! -f "$FX/pm-out" ] || cat "$FX/pm-out"
+rc=$(cat "$FX/pm-rc-$4" 2>/dev/null || echo 0)
+[ "$rc" != 0 ] || git -C "$BATS_TEST_TMPDIR/origin.git" update-ref refs/heads/main "$6"
+exit "$rc"
+PM
+  chmod +x "$S/pr-merge.sh"
+  cat >"$BATS_TEST_TMPDIR/bin/gh" <<'STUB'
+#!/usr/bin/env bash
+echo "$*" >>"$FX/calls"
+case "$*" in
+  "api repos/o/r") echo '{"default_branch":"main"}' ;;
+  "pr list"*"--head a "*) jq -n --arg h "$(git -C "$BATS_TEST_TMPDIR/origin.git" rev-parse refs/heads/a)" '[{number: 4, headRefOid: $h}]' ;;
+  "pr list"*"--head b "*) jq -n --arg h "$(git -C "$BATS_TEST_TMPDIR/origin.git" rev-parse refs/heads/b)" '[{number: 5, headRefOid: $h}]' ;;
+  "pr list"*"--base main"*) [ ! -f "$FX/rivals-fail" ] || { echo "HTTP 502" >&2; exit 1; }
+    cat "$FX/open-rows" 2>/dev/null || true ;; # the open PRs' "N<TAB>FILE<TAB>BRANCH" rows (default: none)
+  "api --paginate repos/o/r/pulls/"*"/files"*".patch"*) n=${3#repos/o/r/pulls/}; printf 'c.txt\tV=8\n' ;;
+  "pr view"*) echo '{"state":"OPEN"}' ;;
+  *) echo "unexpected gh call: $*" >&2; exit 9 ;;
+esac
+STUB
+  echo body >"$BATS_TEST_TMPDIR/body.md"
+  for b in a b; do
+    "$SCRIPTS/merge-queue.sh" add --repo o/r --id "q$b" --worktree "$BATS_TEST_TMPDIR/$b" --branch "$b" \
+      --title t --body-file "$BATS_TEST_TMPDIR/body.md" >/dev/null
+  done
+}
+
+@test "merge-queue: two items bump V 7->8; after the first merges, the second is blocked before main is merged in (#449)" {
+  const_repos
+  queue_stubs
+  # Pass 1: both pushed, neither ready (pr-merge exit 7): both waiting.
+  echo 7 >"$FX/pm-rc-4"; echo 7 >"$FX/pm-rc-5"
+  run "$SCRIPTS/merge-queue.sh" run-once --repo o/r
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"qa: waiting"* && "$output" == *"qb: waiting"* ]]
+  pushed=$(git -C "$BATS_TEST_TMPDIR/origin.git" rev-parse refs/heads/b)
+  # Pass 2: a merges; b resumes, the base moved over c.txt, and before merging main in it is
+  # judged on its own diff: main already has 8. Blocked, recorded, never merged or pushed.
+  rm "$FX/pm-rc-4"; rm "$FX/pm-rc-5"
+  run "$SCRIPTS/merge-queue.sh" run-once --repo o/r
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"qa: merged"* ]]
+  [[ "$output" == *"qb: blocked (stale: PR 5 sets version constant c.txt to 8 (V=8) and main already has 8;"* ]]
+  [ "$(grep -c -- '--pr 5' "$FX/pm-calls")" -eq 1 ]
+  [ "$(git -C "$BATS_TEST_TMPDIR/origin.git" rev-parse refs/heads/b)" = "$pushed" ]
+  [ "$(cat "$STATE/version-constants.stale")" = "5 c.txt 8" ]
+  run git -C "$BATS_TEST_TMPDIR/b" merge-base --is-ancestor origin/main HEAD
+  [ "$status" -eq 1 ]
+  # Merging main in would have been clean, the bump gone from the diff: exactly what was caught.
+  t=$(git -C "$BATS_TEST_TMPDIR/b" merge-tree --write-tree HEAD origin/main)
+  [ "$(git -C "$BATS_TEST_TMPDIR/b" diff --name-only origin/main "$t")" = "b.txt" ]
+  # A later pass leaves it parked: only `retry` (after a new value) picks it up again.
+  run "$SCRIPTS/merge-queue.sh" run-once --repo o/r
+  [ "$status" -eq 0 ]
+  [ "$(grep -c -- '--pr 5' "$FX/pm-calls")" -eq 1 ]
+}
+
+@test "merge-queue: an unverified constants check leaves the item waiting, unmerged and unpushed (#449)" {
+  const_repos
+  queue_stubs
+  touch "$FX/rivals-fail"
+  run "$SCRIPTS/merge-queue.sh" run-once --repo o/r
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"qa: waiting (version constants unverified: the open PRs could not be read; will re-check)"* ]]
+  [ ! -f "$FX/pm-calls" ]
+  run git -C "$BATS_TEST_TMPDIR/origin.git" rev-parse -q --verify refs/heads/a
+  [ "$status" -ne 0 ]
+}
+
+@test "merge-queue: a rival open PR with the same value blocks the item before anything is pushed; its own PR does not (#449)" {
+  const_repos
+  queue_stubs
+  # PR 4 is qa's own (branch a) and already open; PR 9 is someone else's.
+  printf '4\tc.txt\ta\n9\tc.txt\tother\n' >"$FX/open-rows"
+  run "$SCRIPTS/merge-queue.sh" run-once --repo o/r
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"qa: blocked (stale: the branch of $BATS_TEST_TMPDIR/a sets version constant c.txt to 8 (V=8), which earlier open PR #9 sets to 8;"* ]]
+  [ ! -f "$FX/pm-calls" ]
+  printf '4\tc.txt\ta\n' >"$FX/open-rows"
+  run "$SCRIPTS/merge-queue.sh" retry qa --repo o/r
+  run "$SCRIPTS/merge-queue.sh" run-once --repo o/r
+  [[ "$output" == *"qa: waiting"* || "$output" == *"qa: merged"* ]]
+  [[ "$output" != *"qa: blocked"* ]]
+}
+
+@test "merge-queue: a constants check that exits unexpectedly is an error; no version-constants file never runs it (#449)" {
+  const_repos
+  queue_stubs
+  printf '#!/usr/bin/env bash\nif [ "$1" = constants ]; then exit 5; fi\nexit 0\n' >"$S/merge-sensitive.sh"
+  chmod +x "$S/merge-sensitive.sh"
+  run "$SCRIPTS/merge-queue.sh" run-once --repo o/r
+  [[ "$output" == *"qa: error (merge-sensitive.sh constants exit 5"* ]]
+  rm "$STATE/version-constants"
+  run "$SCRIPTS/merge-queue.sh" retry qa --repo o/r
+  run "$SCRIPTS/merge-queue.sh" run-once --repo o/r
+  [[ "$output" != *"qa: error"* ]]
+}
+
+@test "merge-queue: exit 11 routes on pr-merge's last stale line even when a warning follows it (#449)" {
+  const_repos
+  queue_stubs
+  rm -rf "$BATS_TEST_TMPDIR/b"
+  sed -i.bak '/\tb\t/d' "$STATE/merge-queue/queue.tsv"
+  echo 7 >"$FX/pm-rc-4"
+  run "$SCRIPTS/merge-queue.sh" run-once --repo o/r
+  echo 11 >"$FX/pm-rc-4"
+  printf 'stale: PR 4 sets version constant c.txt to 8 (V=8), which earlier open PR #3 sets to 8\nwarning: could not take sensitive.flock; left to expire\n' >"$FX/pm-out"
+  run "$SCRIPTS/merge-queue.sh" run-once --repo o/r
+  [[ "$output" == *"qa: blocked (PR 4: PR 4 sets version constant c.txt to 8"* ]]
+}
+
+@test "merge-queue: exit 11 routes on pr-merge's last line only; an older constant line is ignored (#449)" {
+  const_repos
+  queue_stubs
+  rm -rf "$BATS_TEST_TMPDIR/b"
+  sed -i.bak '/\tb\t/d' "$STATE/merge-queue/queue.tsv"
+  echo 7 >"$FX/pm-rc-4"
+  run "$SCRIPTS/merge-queue.sh" run-once --repo o/r
+  [[ "$output" == *"qa: waiting"* ]]
+  # An earlier pass's constant line stays in the log; this attempt's refusal is a plain stale.
+  echo "stale: PR 4 sets version constant c.txt to 8 (V=8), which earlier open PR #3 sets to 8" >>"$STATE/merge-queue/logs/qa.log"
+  echo 11 >"$FX/pm-rc-4"
+  echo "stale: PR 4 touches merge-sensitive c.txt and is 1 commit(s) behind main, which touch c.txt" >"$FX/pm-out"
+  run "$SCRIPTS/merge-queue.sh" run-once --repo o/r
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"qa: waiting (base moved past a merge-sensitive path"* ]]
+  [ -f "$STATE/merge-queue/qa.refresh" ]
 }
 
 @test "headers: -h prints exactly the header comment" {

@@ -40,6 +40,15 @@ once):
   related rows. Check for a duplicated key or row left by a merge.
 - **Size budgets.** A change that adds tool descriptions or output to a budgeted surface (an MCP
   `tools/list` byte budget, a binary size cap) stays within it without raising the baseline.
+- **Competing version bumps.** A change that bumps a version or schema constant (a cache schema
+  version, a migration number, a protocol version): list the other open PRs
+  (`gh pr list --state open`) and grep their diffs for the same constant. When another open PR
+  also bumps it, flag it (should-fix): both are green alone, and whichever lands second needs the
+  next value. Name the other PR and both values, and say which one must change after the other
+  merges; `{{SCRIPTS}}/merge-sensitive.sh` holds the later PR `stale` when the constant is in
+  `<state dir>/version-constants`, and keeps it `stale` after main is merged in (where the diff no
+  longer shows a bump both PRs made) until its head takes a higher value
+  (`<state dir>/version-constants.stale`).
 - **Every target platform.** Code under `cfg` or platform gates still compiles and is used on the
   other targets the repo builds (unused fields and imports under one `cfg` fail clippy there).
 

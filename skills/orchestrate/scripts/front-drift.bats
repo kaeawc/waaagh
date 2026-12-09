@@ -192,7 +192,7 @@ pushed_now() { git -C "$BATS_TEST_TMPDIR/origin.git" rev-parse refs/heads/q; }
   [ "$second" != "$pushed" ]
   unset MERGE_QUEUE_UPDATE_BEHIND
   # A drift read that fails: merge-sensitive.sh exits 9 (unverified).
-  printf '#!/usr/bin/env bash\nexit 9\n' >"$S/merge-sensitive.sh"
+  printf '#!/usr/bin/env bash\nif [ "$1" = drift ]; then exit 9; fi\nexit 0\n' >"$S/merge-sensitive.sh"
   chmod +x "$S/merge-sensitive.sh"
   main_moves docs/b.md
   run "$SCRIPTS/merge-queue.sh" run-once --repo o/r

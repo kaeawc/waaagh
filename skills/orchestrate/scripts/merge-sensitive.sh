@@ -8,6 +8,7 @@
 #        merge-sensitive.sh check --pr N --head SHA [--repo OWNER/REPO]
 #                                 [--worktree DIR --check-cmd CMD]
 #        merge-sensitive.sh drift --worktree DIR --base B [--repo OWNER/REPO]
+#        merge-sensitive.sh constants --worktree DIR --base B [--pr N] [--repo OWNER/REPO]
 #   paths   print each configured pattern the PR touches, one per line (nothing: touches none)
 #   check   one line: `clear: ...` (touches none, head contains the base, the base's newer
 #           commits touch no protected path, or the merge-result check passed) or `stale: ...`
@@ -16,6 +17,15 @@
 #   drift   print each protected pattern that origin/B's commits since its merge-base with DIR's
 #           HEAD touch (`git diff --name-only <merge-base> origin/B`, read locally), one per line
 #           (nothing: unrelated drift). merge-queue.sh re-validates its front only then (#204).
+#   constants  the version-constant verdict below for DIR's HEAD before the base is merged in
+#           (merge-queue.sh runs it right before its base merge, #449): the value is read locally
+#           from `git diff <merge-base> HEAD` and the base's from origin/B, so a bump the base
+#           already has is caught while the diff still shows it. One line, `clear:`, `stale:` or
+#           `unverified:`, exit 0, 3 or 9. With --pr N its recorded entries count and a stale
+#           verdict is recorded; without (no PR opened yet) neither, the line names `the branch of
+#           DIR` instead of `PR N`, and every open PR on B counts as earlier. Earlier open PRs are
+#           read from GitHub as for `check`; nothing else is. Only DIR's diff decides whether a
+#           constant is reached: no file configured or touched reads nothing at all.
 # Protected paths = the merge-sensitive patterns plus the shared manifests, one per line from
 # <state dir>/merge-manifests and ORCHESTRATE_MERGE_MANIFESTS (same syntax; either one, even
 # empty, replaces the default). Default, at the root or in any directory: package.json and the
@@ -30,6 +40,31 @@
 # directory prefix; otherwise it is a bash glob over the repo path, where `*` also matches `/`
 # (`gradle/libs.versions.toml`, `web/budget*.test.ts`, `contracts/`). No patterns: every PR is
 # clear and nothing is read from GitHub. Renames count under both names.
+# Version constants (#449), one per line from <state dir>/version-constants: a repo path, then
+# whitespace, then an extended regex (bash `=~`) that matches the constant's line; its first group
+# is the value, else the whole match (`src/cache.ts CACHE_SCHEMA_VERSION = ([0-9]+)`). Blank lines
+# and lines starting with `#` are skipped. Each file is also a merge-sensitive pattern. `check` is
+# then `stale` for a PR whose added lines set a configured constant when an earlier (lower number)
+# non-draft open PR on the same base sets it to the same or a higher value (wait for that one to
+# merge, then take the next value), or when the base already has the PR's value, or a higher
+# number (take the next value). Values compare as numbers when both are; otherwise only equal
+# values collide. A regex grep -E rejects is `unverified:` naming its line. No file: no change.
+# Every constant-stale line starts `stale: PR N sets version constant` (`constants` with no PR:
+# `stale: the branch of DIR sets version constant`); merge-queue.sh parks the item `blocked` on
+# it: merging the base in cannot change the verdict, a new value can.
+# Recorded verdicts: each constant-stale verdict adds `<pr> <file> <value>` to
+# <state dir>/version-constants.stale (temp file + mv, every write under one flock on
+# version-constants.stale.lock, waited for up to 30 s (MERGE_SENSITIVE_LOCK_WAIT, for tests), so two writers never lose an entry). Once the base is merged in, the PR's diff
+# may no longer show the constant (git merges two equal bumps cleanly), so while a PR has an entry
+# the file stays in its `paths`, and `check` reads the constant at the PR's head: still `stale`
+# while that value is not above both the recorded value and the base's; above both, the entry is
+# dropped and the usual checks run. Delete a line by hand to clear a PR (e.g. the earlier PR it
+# waited for was closed unmerged).
+# Cost of a check that reaches a constant (the PR touches its file or has an entry): the PR's
+# patch (1 paginated read), per recorded entry 1 read of the file at the head, per constant hit 1
+# read of the file on the base, 1 `gh pr list` of the base's open PRs with their file names, and
+# 1 paginated patch read per earlier non-draft one whose files include a hit's file (or list
+# 100+ files). Each read is retried up to 3 times (gh-read.sh).
 # Exit: 0 clear (check) or listed (paths) | 2 usage | 3 stale | 9 unverified (a read failed, or the
 #       merge-result check could not be set up): treat as not clear
 set -euo pipefail
@@ -42,7 +77,7 @@ orch_gh_priority normal
 usage() { orch_usage >&2; exit 2; }
 cmd=${1:-}
 case "$cmd" in
-  paths | check | drift) shift ;;
+  paths | check | drift | constants) shift ;;
   -h | --help) orch_usage; exit 0 ;;
   *) usage ;;
 esac
@@ -60,6 +95,8 @@ while (($#)); do
 done
 if [[ "$cmd" == drift ]]; then
   [[ -n "$worktree" && -n "$base" && -z "$pr$head$check_cmd" ]] || usage
+elif [[ "$cmd" == constants ]]; then
+  [[ -n "$worktree" && -n "$base" && -z "$head$check_cmd" && "$pr" =~ ^[0-9]*$ ]] || usage
 else
   [[ "$pr" =~ ^[0-9]+$ && -z "$base" ]] || usage
   [[ "$cmd" == paths || ${#head} -ge 7 ]] || usage
@@ -77,7 +114,150 @@ patterns() {
   {
     [[ ! -f "$cfg" ]] || cat "$cfg"
     printf '%s\n' "${ORCHESTRATE_MERGE_SENSITIVE:-}" | tr ',' '\n'
+    constants | cut -f1
   } | clean
+}
+
+# The configured version constants, "FILE<TAB>LINE NUMBER<TAB>REGEX" per line.
+constants() {
+  local cfg f re n=0
+  cfg="$(orch_state_dir "$repo")/version-constants"
+  [[ -f "$cfg" ]] || return 0
+  while read -r f re; do
+    n=$((n + 1))
+    [[ -n "$re" && "$f" != \#* ]] || continue
+    printf '%s\t%s\t%s\n' "$f" "$n" "$re"
+  done <"$cfg"
+}
+# record PR FILE VALUE: a constant-stale verdict, kept until the PR's head value is above it.
+# forget PR FILE: drop it. Both rewrite the file through a temp file and mv under one flock on
+# $sfile.lock (fd 9, waited for up to 30 s), so writers for any constant are serialized and none
+# loses another's entry. Status 1: the lock was not taken, nothing written.
+stale_edit() {
+  local rc=0
+  { exec 9>>"$sfile.lock"; } 2>/dev/null || return 1
+  perl -MFcntl=:flock -e '$SIG{ALRM} = sub { exit 1 }; alarm($ENV{MERGE_SENSITIVE_LOCK_WAIT} || 30); open(my $f, ">&=", 9) or exit 1; flock($f, LOCK_EX) or exit 1' || rc=1
+  if ((rc == 0)); then
+    { [[ ! -f "$sfile" ]] || awk -v p="$1" -v f="$2" '!($1 == p && $2 == f)' "$sfile"; [[ -z "${3:-}" ]] || printf '%s %s %s\n' "$1" "$2" "$3"; } >"$sfile.tmp.$$" &&
+      mv "$sfile.tmp.$$" "$sfile" || rc=1
+  fi
+  exec 9>&-
+  return "$rc"
+}
+record() { stale_edit "$1" "$2" "$3" || echo "merge-sensitive.sh: warning: could not record PR $1 in $sfile" >&2; }
+forget() { stale_edit "$1" "$2" || echo "merge-sensitive.sh: warning: could not drop PR $1 from $sfile" >&2; }
+
+# le A B: A <= B as numbers when both are plain numbers, else A == B.
+le() { if [[ "$1" =~ ^[0-9]{1,18}$ && "$2" =~ ^[0-9]{1,18}$ ]]; then ((10#$1 <= 10#$2)); else [[ "$1" == "$2" ]]; fi; }
+
+# added N -> "FILE<TAB>LINE" for each line PR N's patch adds.
+added() {
+  orch_read_retry 3 gh api --paginate "repos/$repo/pulls/$1/files?per_page=100" \
+    --jq '.[] | .filename as $f | (.patch // "") | split("\n")[] | select(startswith("+") and (startswith("+++") | not)) | "\($f)\t\(.[1:])"'
+}
+
+# value_in FILE REGEX ROWS -> "VALUE<TAB>LINE" for the first of ROWS ("FILE<TAB>LINE") in FILE
+# whose line matches REGEX; status 1 when none does.
+value_in() {
+  local rf t
+  while IFS=$'\t' read -r rf t; do
+    if [[ "$rf" == "$1" && "$t" =~ $2 ]]; then printf '%s\t%s\n' "${BASH_REMATCH[1]-${BASH_REMATCH[0]}}" "$t"; return 0; fi
+  done <<<"$3"
+  return 1
+}
+
+# self_added -> added "$pr", or for `constants` the lines `git diff <merge-base> HEAD` adds in DIR
+# (the same "FILE<TAB>LINE" rows, read locally).
+self_added() {
+  [[ "$cmd" == constants ]] || { added "$pr"; return; }
+  git -C "$worktree" diff --no-ext-diff --no-color --no-renames --no-prefix -U0 "$mb" HEAD -- "${touched[@]}" |
+    awk '/^\+\+\+ / { f = substr($0, 5); next } /^\+/ { print f "\t" substr($0, 2) }'
+}
+
+# value_at FILE REGEX REF -> the constant's value in FILE at REF (one contents read; for
+# `constants`, `git show REF:FILE` in DIR, where a file missing at REF is status 1). Status 1: no
+# line of the file matches; status 9: the file could not be read.
+value_at() {
+  local body v
+  if [[ "$cmd" == constants ]]; then
+    git -C "$worktree" cat-file -e "$3:$1" 2>/dev/null || return 1
+    body=$(git -C "$worktree" show "$3:$1" 2>/dev/null) || return 9
+  else
+    body=$(orch_read_retry 3 gh api "repos/$repo/contents/$1?ref=$3" -H "Accept: application/vnd.github.raw") || return 9
+  fi
+  v=$(value_in "$1" "$2" "$(awk -v f="$1" '{ print f "\t" $0 }' <<<"$body")") || return 1
+  printf '%s\n' "${v%%$'\t'*}"
+}
+
+# const_check: the version-constant verdict for PR $pr ($who) against $base (read at $bref), for
+# $consts (constants) whose file is in $touched; `check` and `constants` share it, differing only in
+# where self_added and value_at read. Prints nothing (status 0) when none collides, or one `stale:`
+# (status 3) or `unverified:` (status 9) line. A stale verdict is recorded in $sfile (with a PR).
+const_check() {
+  local sel=() mine chits=() f no re hit v ln mv hv rc rp rf rv m opens theirs tv
+  while IFS=$'\t' read -r f no re; do
+    [[ -n "$f" && " ${touched[*]} " == *" $f "* ]] || continue
+    rc=0; grep -Eq -- "$re" </dev/null 2>/dev/null || rc=$?
+    ((rc != 2)) || { echo "unverified: $(orch_state_dir "$repo")/version-constants line $no: grep -E rejects the regex $re"; return 9; }
+    sel+=("$f"$'\t'"$re")
+  done <<<"$consts"
+  ((${#sel[@]})) || return 0
+  # A recorded verdict: the value at the head, which no merge of the base can hide, decides.
+  while read -r rp rf rv; do
+    [[ "$rp" == "$pr" ]] || continue
+    for hit in "${sel[@]}"; do
+      IFS=$'\t' read -r f re <<<"$hit"
+      [[ "$f" == "$rf" ]] || continue
+      rc=0; hv=$(value_at "$f" "$re" "$head") || rc=$?
+      ((rc != 9)) || { echo "unverified: $f could not be read at ${head:0:9}"; return 9; }
+      rc=0; mv=$(value_at "$f" "$re" "$bref") || rc=$?
+      ((rc != 9)) || { echo "unverified: $f could not be read on $base"; return 9; }
+      if [[ -z "$hv" ]] || le "$hv" "$rv" || { [[ -n "$mv" ]] && le "$hv" "$mv"; }; then
+        echo "stale: $who sets version constant $f to ${hv:-nothing} at ${head:0:9}, recorded stale at $rv ($base has ${mv:-none}); take a value above both and wait for a green run"
+        return 3
+      fi
+      forget "$pr" "$f"
+    done
+  done < <([[ ! -f "$sfile" ]] || cat "$sfile")
+  if ! mine=$(self_added); then
+    if [[ "$cmd" == constants ]]; then echo "unverified: could not diff HEAD against its merge-base with origin/$base in $worktree"; else echo "unverified: the patch of PR $pr could not be read"; fi
+    return 9
+  fi
+  for hit in "${sel[@]}"; do
+    IFS=$'\t' read -r f re <<<"$hit"
+    if hit=$(value_in "$f" "$re" "$mine"); then chits+=("$f"$'\t'"$re"$'\t'"$hit"); fi
+  done
+  ((${#chits[@]})) || return 0
+  for hit in "${chits[@]}"; do
+    IFS=$'\t' read -r f re v ln <<<"$hit"
+    rc=0; mv=$(value_at "$f" "$re" "$bref") || rc=$?
+    ((rc != 9)) || { echo "unverified: $f could not be read on $base"; return 9; }
+    if ((rc == 0)) && le "$v" "$mv"; then
+      [[ -z "$pr" ]] || record "$pr" "$f" "$v"
+      echo "stale: $who sets version constant $f to $v ($ln) and $base already has $mv; take the next value, merge $base in and wait for a green run"
+      return 3
+    fi
+  done
+  # Earlier non-draft open PRs on the same base whose files include a hit's file ("*": 100+ files,
+  # the list is cut short) are read for their value. With no PR yet, every open one is earlier.
+  opens=$(orch_read_retry 3 gh pr list --repo "$repo" --state open --base "$base" --limit 1000 --json number,isDraft,files,headRefName \
+    --jq '.[] | select(.isDraft | not) | .number as $n | .headRefName as $h | if (.files | length) >= 100 then "\($n)\t*\t\($h)" else .files[] | "\($n)\t\(.path)\t\($h)" end') ||
+    { echo "unverified: the open PRs could not be read"; return 9; }
+  for m in $(W="$(printf '%s\n' "${chits[@]}" | cut -f1)" awk -F'\t' -v p="${pr:-1e18}" -v me="$selfbr" '
+    BEGIN { split(ENVIRON["W"], l, "\n"); for (i in l) want[l[i]] = 1; want["*"] = 1 }
+    $1 + 0 < p + 0 && ($2 in want) && ($3 != me || me == "") { print $1 }' <<<"$opens" | sort -nu); do
+    theirs=$(added "$m") || { echo "unverified: the patch of PR $m could not be read"; return 9; }
+    for hit in "${chits[@]}"; do
+      IFS=$'\t' read -r f re v ln <<<"$hit"
+      tv=$(value_in "$f" "$re" "$theirs") || continue
+      tv=${tv%%$'\t'*}
+      if le "$v" "$tv"; then
+        [[ -z "$pr" ]] || record "$pr" "$f" "$v"
+        echo "stale: $who sets version constant $f to $v ($ln), which earlier open PR #$m sets to $tv; after #$m merges, take the next value"
+        return 3
+      fi
+    done
+  done
 }
 
 # The shared manifests: the configured list, or the default one when none is configured.
@@ -120,6 +300,8 @@ matches() {
 }
 
 repo=$(orch_repo "$repo")
+sfile="$(orch_state_dir "$repo")/version-constants.stale"
+selfbr=
 if [[ "$cmd" == drift ]]; then
   # Read from the caller's fetched checkout; nothing is read from GitHub.
   mb=$(git -C "$worktree" merge-base HEAD "origin/$base" 2>/dev/null) &&
@@ -127,6 +309,33 @@ if [[ "$cmd" == drift ]]; then
     { echo "unverified: could not diff origin/$base against its merge-base with HEAD in $worktree"; exit 9; }
   protected_hits "$dfiles"
   exit 0
+fi
+if [[ "$cmd" == constants ]]; then
+  # Read from the caller's fetched checkout, before any base merge; only earlier open PRs come
+  # from GitHub, and only when a constant's line is among the added ones.
+  consts=$(constants)
+  [[ -n "$consts" ]] || { echo "clear: no version constants configured"; exit 0; }
+  who="PR $pr"; [[ -n "$pr" ]] || who="the branch of $worktree"
+  bref="origin/$base"
+  # The worktree's own open PR (queued after it was opened, no PR number yet) is not a rival.
+  selfbr=$(git -C "$worktree" symbolic-ref -q --short HEAD 2>/dev/null || true)
+  mb=$(git -C "$worktree" merge-base HEAD "$bref" 2>/dev/null) &&
+    cfiles=$(git -C "$worktree" diff --name-only --no-renames "$mb" HEAD 2>/dev/null) &&
+    head=$(git -C "$worktree" rev-parse HEAD 2>/dev/null) ||
+    { echo "unverified: could not diff HEAD against its merge-base with $bref in $worktree"; exit 9; }
+  touched=() kfiles=$(cut -f1 <<<"$consts" | awk '!seen[$0]++')
+  while IFS= read -r f; do
+    if grep -Fxq -- "$f" <<<"$cfiles"; then touched+=("$f"); fi
+  done <<<"$kfiles"
+  while read -r rp rf _; do
+    if [[ -n "$pr" && "$rp" == "$pr" && " ${touched[*]-} " != *" $rf "* ]] && grep -Fxq -- "$rf" <<<"$kfiles"; then touched+=("$rf"); fi
+  done < <([[ ! -f "$sfile" ]] || cat "$sfile")
+  if ((${#touched[@]} == 0)); then echo "clear: $who touches no version constant's file"; exit 0; fi
+  vrc=0
+  vout=$(const_check) || vrc=$?
+  [[ -n "$vout" ]] || { echo "clear: $who sets no version constant that $base or an earlier open PR has"; exit 0; }
+  echo "$vout"
+  exit "$vrc"
 fi
 pats=$(patterns)
 if [[ -z "$pats" ]]; then
@@ -144,6 +353,11 @@ while IFS= read -r p; do
     if matches "$p" "$f"; then touched+=("$p"); break; fi
   done <<<"$files"
 done <<<"$pats"
+# A recorded constant-stale verdict keeps the constant's file among the PR's paths (#449): once the
+# base is merged in, the diff may no longer show it.
+while read -r rp rf _; do
+  if [[ "$rp" == "$pr" && " ${touched[*]-} " != *" $rf "* ]] && grep -Fxq -- "$rf" <<<"$pats"; then touched+=("$rf"); fi
+done < <([[ ! -f "$sfile" ]] || cat "$sfile")
 
 if [[ "$cmd" == paths ]]; then
   for p in ${touched[@]+"${touched[@]}"}; do printf '%s\n' "$p"; done
@@ -154,6 +368,9 @@ list=$(IFS=,; echo "${touched[*]}")
 
 base=$(orch_read_retry 3 gh api "repos/$repo/pulls/$pr" --jq .base.ref) && [[ -n "$base" ]] ||
   { echo "unverified: the base branch of PR $pr could not be read"; exit 9; }
+vrc=0 consts=$(constants) who="PR $pr" bref=$base
+vout=$(const_check) || vrc=$?
+[[ -z "$vout" ]] || { echo "$vout"; exit "$vrc"; }
 behind=$(orch_read_retry 3 gh api "repos/$repo/compare/$base...$head" --jq .behind_by) &&
   [[ "$behind" =~ ^[0-9]+$ ]] ||
   { echo "unverified: could not compare ${head:0:9} with $base"; exit 9; }

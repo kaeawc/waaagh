@@ -26,6 +26,7 @@ setup() {
   #   merge-mode          ok (default) | queued | 5xx | reject
   #   view-fails          `pr view` answers HTTP 502 this many more times
   #   files-fail, behind  merge-sensitive reads: PR files unreadable; commits behind the base
+#   const-file          a version constant's file, at any ref (merge-sensitive.sh, #449)
   #   reviews.json        bot reviews (review-gate.sh)
 #   comment-fails       `pr comment` (a review request) answers HTTP 502
   cat >"$BATS_TEST_TMPDIR/bin/gh" <<'STUB'
@@ -44,6 +45,7 @@ case "$all" in
   "api repos/o/r/issues/5/comments"*) echo '[]' ;;
   "api repos/o/r/commits/"*"/check-runs"*) echo '{"check_runs":[]}' ;;
   "api repos/o/r/pulls/5 "*) echo main ;;
+  "api repos/o/r/contents/"*) cat "$FX/const-file" ;; # a version constant's file (#449)
   "api repos/o/r/compare/"*"...main "*) printf 'f.txt\n' ;; # the base's drift
   "api repos/o/r/compare/"*) cat "$FX/behind" 2>/dev/null || echo 1 ;;
   "pr list"*"--state merged"*) [ ! -f "$FX/merged-list-fails" ] || { echo "HTTP 502" >&2; exit 1; }; echo '[]' ;;
