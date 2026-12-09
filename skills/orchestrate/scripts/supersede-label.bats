@@ -447,9 +447,44 @@ two_rivals_go() {
   gh_route 'api -X POST repos/o/r/issues/*/labels -f labels[]=superseded-candidate' ok.json
   sl pass
   [ "$status" -eq 10 ]
-  # The next pass labels it. The failed pass swept the released row of the pair that is gone
-  # (sup:5:8), so this relabel prints no relabelled line: the waiver is not remembered past it.
+  # The next pass labels it (and, since #596, says the owner had released it).
   [ "$(awk -F'\t' '$1 == 5 { print $2 ":" $3 }' "$REC")" = "sup:5:9:labelled" ]
+}
+
+@test "a failed relabel keeps the owner's release record: the next successful relabel still prints the relabelled line (#596)" {
+  { opr 5 "" 7; opr 8 "" 7; } | open_prs; route_open
+  sl pass
+  labelled ""
+  sl pass
+  [ "$output" = "released 5 label removed by the owner; merges and reviews resume" ]
+  { opr 5 "" 7; opr 8 "" 7; opr 9 "" 7; } | open_prs
+  sed -i.bak '/POST/d' "$FX/routes.tsv"
+  sl pass
+  [ "${lines[0]}" = "warn: could not label PR 5 superseded-candidate; excluded this pass, retried next pass" ]
+  [ "$(awk -F'\t' '$1 == 5 { print $2 ":" $3 }' "$REC")" = "sup:5:8:released" ]
+  sl pass
+  [ "${lines[0]}" = "warn: could not label PR 5 superseded-candidate; excluded this pass, retried next pass" ]
+  [ "$(awk -F'\t' '$1 == 5' "$REC" | wc -l | tr -d ' ')" = 1 ]
+  gh_route 'api -X POST repos/o/r/issues/*/labels -f labels[]=superseded-candidate' ok.json
+  sl pass
+  [ "$status" -eq 10 ]
+  [ "${lines[0]}" = "relabelled 5 by sup:5:9; the owner released it for sup:5:8: remove the label again to release it" ]
+  [ "$(awk -F'\t' '$1 == 5 { print $2 ":" $3 }' "$REC")" = "sup:5:9:labelled" ]
+}
+
+@test "a successful relabel consumes the owner's release record: the old pair's row is gone and no second relabelled line follows (#596)" {
+  { opr 5 "" 7; opr 8 "" 7; } | open_prs; route_open
+  sl pass
+  labelled ""
+  sl pass
+  { opr 5 "" 7; opr 8 "" 7; opr 9 "" 7; } | open_prs
+  sl pass
+  [ "${lines[0]}" = "relabelled 5 by sup:5:9; the owner released it for sup:5:8: remove the label again to release it" ]
+  [ "$(awk -F'\t' '$1 == 5 { print $2 ":" $3 }' "$REC")" = "sup:5:9:labelled" ]
+  labelled 5
+  sl pass
+  run grep -c '^relabelled' <<<"$output"
+  [ "$output" = 0 ]
 }
 
 @test "a pass waits for the record lock: one held past the wait is exit 3, nothing changed (#578)" {
