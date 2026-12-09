@@ -42,6 +42,16 @@ graphql_tries() { [ -f "$FX/rest-calls" ] || { echo 0; return; }; grep -cE '^(pr
   [ "$(jq -r '.state + " " + .api' "$J")" = "merged rest" ]
 }
 
+@test "rest: a PR labelled superseded-candidate is held (exit 14) from the REST view, nothing merged (#556)" {
+  jq -c '.labels = [{name: "bug"}, {name: "superseded-candidate"}]' "$FX/row.json" >"$FX/view-1.json"
+  pm
+  [ "$status" -eq 14 ]
+  [ "$output" = "held: PR 1 carries the superseded-candidate label (a newer open PR duplicates it; supersede-label.sh report); closing one of the pair, or removing the label, clears it" ]
+  [ "$(puts)" -eq 0 ]
+  [ "$(graphql_tries)" -eq 0 ]
+  grep -q $'\trefused held: label superseded-candidate' "$ST/merges.log"
+}
+
 @test "rest: auto mode falls back after GraphQL is refused, and remembers the refusal" {
   unset ORCHESTRATE_GH_API
   pm --method merge

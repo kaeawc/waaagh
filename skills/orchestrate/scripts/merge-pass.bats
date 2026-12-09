@@ -57,6 +57,11 @@ STUB
 #!/bin/sh
 echo "hold $*" >>"$FX/calls"; cat "$FX/holds" 2>/dev/null || true
 STUB
+  # supersede-label: output from $FX/supersede, exit from $FX/supersede-rc (default 0).
+  cat >"$ST/supersede-label.sh" <<'STUB'
+#!/bin/sh
+echo "supersede-label $*" >>"$FX/calls"; cat "$FX/supersede" 2>/dev/null || true; exit "$(cat "$FX/supersede-rc" 2>/dev/null || echo 0)"
+STUB
   cat >"$ST/shipped-blocked.sh" <<'STUB'
 #!/bin/sh
 echo "shipped-blocked $*" >>"$FX/calls"; cat "$FX/shipped" 2>/dev/null || true
@@ -89,7 +94,8 @@ mp() { run "$SCRIPTS/merge-pass.sh" --repo o/r "$@"; }
   [ "${lines[2]}" = "merged 12" ]
   [ "${lines[3]}" = "pass merged=3 held=0 ready=3 cap=8 untested=-" ]
   grep -qx 'pr-merge --repo o/r --author me --ignore-check CodeRabbit --pr 30 --head aaa30' "$FX/calls"
-  grep -qx 'pr-ready --repo o/r --author me --ignore-check CodeRabbit --exclude-label needs-device-recheck' "$FX/calls"
+  grep -qx 'pr-ready --repo o/r --author me --ignore-check CodeRabbit --exclude-label needs-device-recheck --exclude-label superseded-candidate' "$FX/calls"
+  grep -qx 'supersede-label pass --repo o/r' "$FX/calls"
   [ "$(cat "$FX/ready-n")" -eq 4 ]   # once, then after each of the 3 merges
   grep -qx "loops heartbeat merge-pass --repo o/r --pid 4242 --every 180" "$FX/calls"   # the loop PID, not the pass
   grep -qx 'extra= 30 ' "$FX/calls"                       # priority PRs classified off-page too
@@ -124,6 +130,43 @@ mp() { run "$SCRIPTS/merge-pass.sh" --repo o/r "$@"; }
   [ "${lines[1]}" = "would merge 12" ]
   run grep -c '^pr-merge' "$FX/calls"
   [ "$output" = 0 ]
+  grep -qx 'supersede-label pass --repo o/r --dry-run' "$FX/calls"
+}
+
+@test "duplicates (#556): each excluded PR is held out of pr-ready, the owner's lines are printed" {
+  printf '%s\n' "exclude 12" "released 40 label removed by the owner; merges and reviews resume" \
+    "superseded-candidate: PR #12 duplicates PR #30 for #7 — close #12?" >"$FX/supersede"
+  echo 10 >"$FX/supersede-rc"
+  printf '7\tREADY\taaa07\tMERGEABLE\t3\t\n30\tREADY\taaa30\tMERGEABLE\t3\t\n' >"$FX/rows"
+  mp
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "released 40 label removed by the owner; merges and reviews resume" ]
+  [ "${lines[1]}" = "superseded-candidate: PR #12 duplicates PR #30 for #7 — close #12?" ]
+  [ "${lines[2]}" = "merged 7" ]
+  [ "${lines[3]}" = "merged 30" ]
+  grep -qx 'pr-ready --repo o/r --exclude-label needs-device-recheck --exclude-label superseded-candidate --hold 12' "$FX/calls"
+}
+
+@test "duplicates (#556): a failed supersede read is one warning and the pass goes on; no GraphQL is a note; other failures hold" {
+  echo "unknown: supersede-check.sh --open exit 3: open PRs unreadable; nothing changed" >"$FX/supersede"
+  echo 3 >"$FX/supersede-rc"
+  mp
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "warn supersede unknown: supersede-check.sh --open exit 3: open PRs unreadable; nothing changed" ]
+  [ "${lines[1]}" = "merged 7" ]
+  run grep -c '^warn supersede' <<<"$output"
+  [ "$output" = 1 ]
+  grep -qx 'pr-ready --repo o/r --exclude-label needs-device-recheck --exclude-label superseded-candidate' "$FX/calls"
+  : >"$FX/supersede"; echo 1 >"$FX/supersede-rc"
+  mp
+  [ "$status" -eq 3 ]
+  [ "${lines[0]}" = "hold supersede unknown: supersede-label.sh exit 1" ]
+  echo "unknown: supersede-check.sh --open needs GraphQL (api=rest); only existing labels exclude" >"$FX/supersede"
+  echo 4 >"$FX/supersede-rc"
+  mp
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "note supersede unknown: supersede-check.sh --open needs GraphQL (api=rest); only existing labels exclude" ]
+  [ "${lines[1]}" = "merged 7" ]
 }
 
 @test "--max-untested caps merges by commits past the last green run, and holds at the limit" {

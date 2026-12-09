@@ -18,7 +18,7 @@ setup() {
   # Fixture switches in $FX: list-forbidden (PR list answers HTTP 403), list-head (the head the PR
   # list shows), view-state (state `pr view` reports), reviews-fail, files-fail, base-fail, behind,
   # rollup (JSON checks added to the passing "build"), labels (JSON labels of the PR), rules (the
-# rulesets answer).
+# rulesets answer), view-labels (JSON labels `pr view` reports).
   cat >"$BATS_TEST_TMPDIR/bin/gh" <<'STUB'
 #!/usr/bin/env bash
 echo "$*" >>"$FX/calls"
@@ -42,7 +42,8 @@ case "$*" in
   "pr merge"*) echo MERGED >"$FX/merged" ;;
   "pr view"*) if [ -f "$FX/merged" ]; then echo '{"state":"MERGED","mergeCommit":{"oid":"feedface"}}'
     else jq -n --arg h "$HEAD" --arg s "$(cat "$FX/view-state" 2>/dev/null || echo OPEN)" '{state: $s, isDraft: false,
-      isCrossRepository: false, headRefOid: $h, author: {login: "me"}, mergeable: "MERGEABLE", autoMergeRequest: null}'; fi ;;
+      isCrossRepository: false, headRefOid: $h, author: {login: "me"}, mergeable: "MERGEABLE", autoMergeRequest: null,
+      labels: ($l | fromjson)}' --arg l "$(cat "$FX/view-labels" 2>/dev/null || echo '[]')"; fi ;;
   *) echo "unexpected gh call: $*" >&2; exit 9 ;;
 esac
 STUB
@@ -51,6 +52,22 @@ STUB
 
 pm() { run "$SCRIPTS/pr-merge.sh" --repo o/r --pr 1 --head abcdef0 "$@"; }
 merges() { grep -c '^pr merge' "$FX/calls" || true; }
+
+@test "a PR labelled superseded-candidate is held (exit 14) in every mode, from the PR view it already reads (#556)" {
+  echo '[{"name":"bug"},{"name":"superseded-candidate"}]' >"$FX/view-labels"
+  pm
+  [ "$status" -eq 14 ]
+  [ "$output" = "held: PR 1 carries the superseded-candidate label (a newer open PR duplicates it; supersede-label.sh report); closing one of the pair, or removing the label, clears it" ]
+  grep -q $'\trefused held: label superseded-candidate' "$STATE/merges.log"
+  run grep -c '^pr view' "$FX/calls"
+  [ "$output" = 1 ]
+  ORCHESTRATE_DIRECT_MERGE=1 pm --evidence x
+  [ "$status" -eq 14 ]
+  [ "$(merges)" -eq 0 ]
+  echo '[{"name":"bug"}]' >"$FX/view-labels"
+  pm
+  [ "$status" -eq 0 ]
+}
 
 @test "--method merge is passed to the merge, still bound to the full head" {
   pm --method merge

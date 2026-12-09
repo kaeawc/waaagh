@@ -23,8 +23,17 @@
 #   --dry-run       print what it would merge; merge nothing
 # A pass:
 #   1. main-health.sh (with --workflow when given): red or unknown holds the whole pass.
-#   2. hold.sh check --release (met holds are released: hold.sh's `released: PR N ...` lines), then pr-ready.sh
-#      with --author, --ignore-check and --exclude-label (needs-device-recheck always), the
+#   2. hold.sh check --release (met holds are released: hold.sh's `released: PR N ...` lines), then
+#      supersede-label.sh pass (#556): one `supersede-check.sh --open` read; each duplicate open PR
+#      (and both sides of a CONFLICT) is labelled superseded-candidate and held out of pr-ready.sh
+#      with --hold, and its `superseded-candidate: ...` / `superseded-conflict: ...` line, any
+#      `released <n> ...` line and any `warn: ...` line are printed as they come. Its read failing
+#      prints one `warn supersede unknown: ...` line naming the failure and goes on, as GraphQL
+#      refused does (`note supersede unknown: ...`): only the PRs already labelled are held (by the
+#      label). Any other failure of the step holds the pass (`hold supersede ...`, exit 3). Nothing
+#      is closed. Then pr-ready.sh
+#      with --author, --ignore-check and --exclude-label (needs-device-recheck and
+#      superseded-candidate always), the
 #      priority file's PRs and every approved PR (review-ledger.sh shipped) in PR_READY_EXTRA; a short page is reported (`note pr-ready ...`), and
 #      shipped-blocked.sh prints each approved PR that is not READY.
 #   Serial groups: <state dir>/serial-groups, `NAME REGEX` per line; PRs whose title matches REGEX
@@ -43,7 +52,8 @@
 #   then `pass merged=<n> held=<n> ready=<n> cap=<n> untested=<k|->`.
 # Env: ORCHESTRATE_SCRIPTS_DIR (tests stub the scripts it runs).
 # Exit: 0 the pass ran (even with nothing to merge) | 2 usage (also an invalid serial-groups REGEX)
-#       | 3 pr-ready.sh failed, or the titles serial-groups needs could not be read
+#       | 3 pr-ready.sh failed, the titles serial-groups needs could not be read, or
+#         supersede-label.sh failed other than its read (exit 3) or GraphQL refused (exit 4)
 #       | 4 held: main is red or unknown, or the untested cap is used up | 5 Pull Requests outage
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
@@ -53,7 +63,7 @@ source "$here/_lib.sh"
 orch_gh_priority high
 
 repo="" cap=8 untested_max="" workflow="" every="" dry=no loop_pid=$PPID advisory=no cancel_every=0 main_sync=${ORCHESTRATE_MAIN_SYNC:-}
-authors=() ignores=() excludes=(needs-device-recheck)
+authors=() ignores=() excludes=(needs-device-recheck superseded-candidate)
 while (($#)); do
   case "$1" in
     --repo) repo=${2:-}; shift $(($# > 1 ? 2 : 1)) ;;
@@ -123,6 +133,19 @@ if [[ "$advisory" == yes ]]; then ready_args+=(--advisory-file); merge_args+=(--
 # Holds whose release condition is met are released first (merge-bot step 2).
 # hold.sh prints `released: PR N ...` only once the hold file is rewritten.
 orch_run hold.sh check --repo "$repo" --release 2>/dev/null | grep -E '^released: PR [0-9]+' || true
+# Duplicate open PRs (#556): labelled and held out of this pass; the owner closes one, never this.
+sl_args=(pass --repo "$repo"); [[ "$dry" == no ]] || sl_args+=(--dry-run)
+src=0; sl=$(orch_run supersede-label.sh "${sl_args[@]}" 2>/dev/null) || src=$?
+if ((src != 0 && src != 10 && src != 4 && src != 3)); then echo "hold supersede ${sl:-unknown: supersede-label.sh exit $src}" | head -n 1; beat; summary; exit 3; fi
+# A failed read (3) is a warning, GraphQL refused (4) a note: the label alone holds the PRs labelled.
+sev=note; ((src != 3)) || sev=warn
+while IFS=' ' read -r w n; do
+  case "$w" in
+    exclude) ready_args+=(--hold "$n") ;;
+    unknown:) echo "$sev supersede $w $n" ;;
+    *) [[ -z "$w" ]] || echo "$w $n" ;;
+  esac
+done <<<"$sl"
 # Priority PRs are classified even when a full page leaves them out (PR_READY_EXTRA).
 extra=$(awk '/^[0-9]+/ { sub(/[^0-9].*/, ""); printf "%s ", $0 }' "$state/merge-priority" 2>/dev/null || true)
 # So are approved PRs that are still open (a ship verdict in the review ledger, #414): a short

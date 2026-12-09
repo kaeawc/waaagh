@@ -134,12 +134,21 @@ from memory (advisory workflows, ready label, device slot types).
      #214): commits from two session trailers or authors, or a force-push. Report it; the
      orchestrator stops the other session and has the final head re-reviewed. A `repair-writers
      unknown` line could not be read: report it, never a guess.
+   - Duplicate open PRs (#556), every tick: `"{{SCRIPTS}}/supersede-label.sh" report --repo
+     {{REPO}}` (local, no GitHub call) prints one line per pair the merge pass labelled
+     `superseded-candidate` and holds from merge and review:
+     `superseded-candidate: PR #A duplicates PR #B for #N — close #A? (held since ISO)` (`merged
+     PR #B` once the rival merged: still held), or
+     `superseded-conflict: PRs #A and #B each say they supersede the other — hold both; close one? (held since ISO)`.
+     Report each for the owner. Close nothing and remove no label: the owner closes the duplicate,
+     or removes the label to release the PR (the merge pass then leaves it alone for that pair).
+     Dispatch no review or repair for a PR in these lines.
 3. Re-run the snapshot only if you wrote something in step 2, and report its verdict line.
 
 ## Report (under 150 words)
 The final verdict line; stale holds (PR, age, condition, reason) and any released; reruns
 requested (run id, issue noted); red runs needing a fix lane; merge loop state with `last_merge`;
-dispatch candidates by slot type; verify-on-main batches by platform and closable issues with
+dispatch candidates by slot type; each `superseded-` line from `supersede-label.sh report`; verify-on-main batches by platform and closable issues with
 their evidence links; anything denied.
 
 ---

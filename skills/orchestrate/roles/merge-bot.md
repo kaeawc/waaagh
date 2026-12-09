@@ -42,7 +42,17 @@ it and run the `gh pr edit N --base <branch>` it prints (the finished base PR's 
    is met is released (and logged) before selection. Report each `unmet`, `manual` or `unknown`
    line as held, with its reason. A `held:` refusal naming `until:freeze-end` is a release freeze
    (`freeze.sh`): merge nothing this pass and report it; only the orchestrator ends it.
-   `{{SCRIPTS}}/pr-ready.sh --repo {{REPO}} {{AUTHORS}} {{IGNORE_CHECKS}} {{EXCLUDE_LABELS}} [--hold N]...`
+   **Duplicates** (#556): `{{SCRIPTS}}/supersede-label.sh pass --repo {{REPO}}`, once per pass (one
+   `supersede-check.sh --open` read). Each `exclude <n>` line is a duplicate open PR, or one side of
+   a CONFLICT (both sides are held; the owner picks): it now carries the `superseded-candidate`
+   label; pass `--hold <n>` for it below, merge it never, and ask no review for it. Report every
+   `superseded-candidate: ...`, `superseded-conflict: ...`, `released <n> ...` and `warn: ...`
+   line as printed. You close nothing: the owner closes the duplicate, or removes the label to
+   release it; its rival being closed without merging releases it too, and a rival that merged
+   keeps it held (`duplicates merged PR #B`). Exit 3 (`unknown: ...`, the read failed) or 4 (no
+   GraphQL): report the line once and go on; the labels already on PRs still exclude them, and
+   pr-merge.sh refuses a labelled PR (exit 14).
+   `{{SCRIPTS}}/pr-ready.sh --repo {{REPO}} {{AUTHORS}} {{IGNORE_CHECKS}} {{EXCLUDE_LABELS}} --exclude-label superseded-candidate [--hold N]...`
    Save the rows to a file and run `{{SCRIPTS}}/shipped-blocked.sh --repo {{REPO}} --rows <file>`:
    each `shipped-blocked #<pr> verdict=<v> reason=<detail>` line is a PR with a ship verdict that
    is not READY (e.g. `reason=threads=1`, #269). Report every one; never drop BLOCK rows unread.
@@ -61,7 +71,8 @@ it and run the `gh pr edit N --base <branch>` it prints (the finished base PR's 
    --repo {{REPO}} {{AUTHORS}} {{IGNORE_CHECKS}} {{EXCLUDE_LABELS}} [--cap N] [--max-untested N
    --workflow NAME]` each pass, then sleep. It runs `hold.sh check --release`, pr-ready (the
    priority file's PRs in PR_READY_EXTRA), `shipped-blocked.sh`, `device-recheck.sh check` and
-   pr-merge.sh as above, and reports `merged`, `hold`, `released`, `note` and `refresh` lines. A `refresh <n> <head> only red check: <name>` row is a PR blocked only by an approval-file gate: run `{{SCRIPTS}}/approval-refresh.sh --repo {{REPO}} --pr <n>` (the approve command comes from `<state dir>/approval-refresh.env`), and report its result line and its `next:` command like a `shipped-blocked` line; it commits and pushes nothing, and `failed` is reported with its reason (`regression-gates.md` section 4). Still yours:
+   pr-merge.sh as above, and reports `merged`, `hold`, `released`, `note` and `refresh` lines
+   (and supersede-label.sh's lines: it runs that step too; a failed read is one `warn supersede` line and the pass goes on). A `refresh <n> <head> only red check: <name>` row is a PR blocked only by an approval-file gate: run `{{SCRIPTS}}/approval-refresh.sh --repo {{REPO}} --pr <n>` (the approve command comes from `<state dir>/approval-refresh.env`), and report its result line and its `next:` command like a `shipped-blocked` line; it commits and pushes nothing, and `failed` is reported with its reason (`regression-gates.md` section 4). Still yours:
    the review request for an exit 13 hold (below), the `fast`-mode steps 4 and later, and
    reporting each `shipped-blocked` line. `--main-sync <main checkout>` (or ORCHESTRATE_MAIN_SYNC)
    also fast-forwards the owner's checkout after each merge (`main-sync.sh`, best effort).
@@ -106,6 +117,7 @@ it and run the `gh pr edit N --base <branch>` it prints (the finished base PR's 
 ## Report (under 250 words)
 Merged (number, merge SHA, admin + evidence if used); holds released this pass and holds kept
 (`#N until:<event>`, age, reason); `ready-but-skipped: <n> (<reasons>)` when
-pr-ready reported any; every `shipped-blocked` line; every `refresh` row with the `approval-refresh.sh` result; per unmerged PR one line with the verdict and
+pr-ready reported any; every `superseded-candidate:` / `superseded-conflict:` line (for the owner:
+close one?) and `released` line; every `shipped-blocked` line; every `refresh` row with the `approval-refresh.sh` result; per unmerged PR one line with the verdict and
 reason (`conflict` → needs the rebase bot; `fail:` → failing check and your classification;
 `threads=` → needs a fix pass or a follow-up issue); `{{BASE}}` health; anything denied.
