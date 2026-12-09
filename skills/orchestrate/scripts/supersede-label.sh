@@ -52,7 +52,8 @@
 #   per PR and pair (key `sup:P:Q` or `conflict:A,B[,...]`); `carried`: a labelled pair no longer
 #   reported while another pair still holds the PR, kept out of `report` and settled with the PR's
 #   other records once none is reported. A label write that fails is warned
-#   (`warn ...`) and retried next pass; the PR is still excluded this pass. A pass holds a flock
+#   (`warn ...`) and retried next pass; the PR is still excluded this pass, and the owner's
+#   `released` records for it are kept, so the retry still prints `relabelled` (#596). A pass holds a flock
 #   on <state dir>/superseded.lock from reading the records to writing them (#578), waited for
 #   up to 30 s (SUPERSEDE_LABEL_LOCK_WAIT), so two concurrent passes never both act on the same
 #   records (a wrong `released` line); not taken in time: `unknown: ...`, exit 3, nothing changed.
@@ -141,7 +142,7 @@ remove_label() {
   err=$(gh api -X DELETE "repos/$repo/issues/$1/labels/$label" 2>&1 >/dev/null) || [[ "$err" == *"HTTP 404"* || "$err" == *"Not Found"* ]]
 }
 
-new="" excl="" lines="" released=" "
+new="" excl="" lines="" released=" " kept=" "
 while IFS=$'\t' read -r p key line; do
   [[ -n "$p" ]] || continue
   st=$(awk -F'\t' -v p="$p" -v k="$key" '$1 == p && $2 == k { print ($3 == "carried" ? "labelled" : $3) "\t" $4; exit }' <<<"$old")
@@ -161,6 +162,8 @@ while IFS=$'\t' read -r p key line; do
   fi
   if [[ "$status" != labelled && "$dry" == no ]]; then
     if add_label "$p"; then status=labelled; else echo "warn: could not label PR $p $label; excluded this pass, retried next pass"; fi
+    # A failed write keeps the owner's release records for this PR, so the pass that labels it says so (#596).
+    [[ -z "$waived" || "$status" == labelled || "$kept" == *" $p "* ]] || { new+=$(awk -F'\t' -v p="$p" '$1 == p && $3 == "released"' <<<"$old")$'\n'; kept+="$p "; }
     [[ -z "$waived" || "$status" != labelled ]] || echo "relabelled $p by $key; the owner released it for $waived: remove the label again to release it"
   fi
   [[ "$status" != labelled ]] || new+="$p"$'\t'"$key"$'\t'labelled$'\t'"${since:-$nowts}"$'\t'"$line"$'\n'
