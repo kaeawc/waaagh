@@ -135,21 +135,23 @@
 #   a command as `;` does; one quoted inside that script stays text (#588). `function f { BODY; }`
 #   is judged by BODY, as `f() { BODY; }` is (#587).
 # Scripts the hook could not see (#594): an ANSI-C string ($'...') is decoded as bash and zsh decode
-#   it (\n \t \\ \' \" \xHH \NNN, \uHHHH \UHHHHHHHH as UTF-8, \e \E \a \b \f \r \v \?), $"..." read
-#   as "..."; an escape they decode differently or the hook cannot hold (\cX, an unknown escape,
-#   NUL, a byte it uses as a mark, over \377) is refused (asked; denied in a lane, as every refusal
-#   here). A script a shell (sh, bash, zsh, dash, ksh, fish; source and . as eval) reads from stdin
-#   is judged when it is a heredoc or here-string holding nothing the shell expands where the hook
-#   cannot see; from such an expansion, a pipe or a process substitution it is refused. A -c or
-#   eval script holding an expansion the hook cannot spell out ($X, ${X}, $N, $(...), a backquote;
-#   not $HOME, $PWD, $TMPDIR, $$, $?, $#, $!, $-) is refused, but eval "$(SETUP)" of a known
+#   it (\n \t \\ \' \" \xHH \NNN, \uHHHH \UHHHHHHHH as UTF-8, \e \E \a \b \f \r \v \?); $"..." is
+#   read as zsh reads it, $ then "...", and refused, as bash reads "..."; an escape they decode
+#   differently or the hook cannot hold (\cX, an unknown escape, NUL, a byte it uses as a mark,
+#   over \377) is refused (asked; denied in a lane, as every refusal here). A script a shell (sh,
+#   bash, zsh, dash, ksh, fish; source and . as eval) reads from stdin is judged when it is a
+#   heredoc or here-string holding nothing the shell expands where the hook cannot see; from such
+#   an expansion, a pipe or a process substitution it is refused. A -c or eval script holding an
+#   expansion the hook cannot spell out ($X, ${X}, $N, $(...), a backquote; not $HOME, $PWD, $TMPDIR, $$, $?, $#, $!, $-) is refused, but eval "$(SETUP)" of a known
 #   environment setup (ssh-agent, brew shellenv, direnv, pyenv, ...) only when the line also writes
 #   or deletes. A script nested over 3 deep is refused. find -exec sh -c with a cd: a relative start
 #   is spelled as typed, so its matches resolve after the cd; a cd elsewhere than a match before a
 #   deletion is asked, as is any cd under -execdir. watch (its words as sh -c; -x as a command), GNU
 #   parallel (as xargs sh -c, its replacement strings the input), fish -c/-C/--command and git -c
-#   alias.NAME=VALUE NAME (!SCRIPT as sh -c from the top of the work tree, else git VALUE) are
-#   followed; options the hook does not list and aliases from the environment are refused.
+#   alias.NAME=VALUE NAME (!SCRIPT as sh -c where git runs it: the top of the work tree after -C,
+#   else the -C dir, and any --work-tree / GIT_WORK_TREE; else git VALUE) are followed; options the
+#   hook does not list, aliases from the environment, and a ! alias with a git dir (--git-dir,
+#   GIT_DIR) or a -C or work tree it cannot spell out are refused.
 #   GIT_WORK_TREE=~ (or $...) is not read after git -C.
 # The cwd is followed only where the shell is sure to move (#385): a subshell's cd ends at its `)`,
 #   pushd/popd are tracked as a stack, and after a cd that may fail or not run (past `||`, at the
@@ -1470,13 +1472,16 @@ git_env_note() {
 # shell that reads such a word as code runs what the hook cannot see. A "paren\036(\036\036" or
 # "paren\036)\036\036" line marks a ( or ) (subshell, function, array, case pattern); an
 # "op\036<operator>\036\036" line, an operator that ends no command (after a `)`); a
-# "bad\036<why>\036\036" line, an ANSI-C string the hook cannot decode as the shells do. Comments
-# are skipped; a quoted newline stays in its word as \035, so one command is always one line.
+# "bad\036<why>\036\036" line, an ANSI-C string the hook cannot decode as the shells do; a
+# "baddq\036<why>\036\036" line, a $"..." string. Comments are skipped; a quoted newline stays in
+# its word as \035, so one command is always one line.
 # An ANSI-C string ($'...') is decoded as bash and zsh decode it (\n \t \\ \' \" \xHH \NNN \uHHHH
-# \UHHHHHHHH as UTF-8, \e \E \a \b \f \r \v \?), its characters quoted; $"..." is a double-quoted
-# string (#594). A heredoc's delimiter word becomes "\001H" L|X BODY, its body with newlines as
-# \035: L when the body is literal (a quoted delimiter, or no backslash, backquote or expansion the
-# hook cannot spell out), X when the shell expands what the hook cannot see (#594).
+# \UHHHHHHHH as UTF-8, \e \E \a \b \f \r \v \?), its characters quoted. $"..." is read as zsh reads
+# it, $ then a double-quoted string (`eval 'rm -rf '$"HOME"` is rm -rf $HOME), and refused as well,
+# since bash reads it as "..." (#594 review). A heredoc's delimiter word becomes "\001H" L|X BODY,
+# its body with newlines as \035: L when the body is literal (a quoted delimiter, or no backslash,
+# backquote or expansion the hook cannot spell out), X when the shell expands what the hook cannot
+# see (#594).
 tokenize() {
   LC_ALL=C awk -v US="$US" -v OP="$OP" -v NL=$'\035' -v MK="$MK" -v RG="$RG" '
   # mk(c): c quoted or escaped, marked when the shell would expand it unquoted (MK above).
@@ -1574,7 +1579,9 @@ tokenize() {
         word = word (c == "\n" ? NL : mk(c)); continue
       }
       if (c == "$" && n == "\047") { i = ansi(s, i); have = 1; continue }
-      if (c == "$" && n == "\"") { dq = 1; have = 1; i++; continue }
+      # $"...": zsh (the shell of the Bash tool) reads a literal $ then "...", bash reads "...". The
+      # word keeps the zsh reading, the one that sees an expansion, and is refused for bash (#594).
+      if (c == "$" && n == "\"") put("baddq\036bash reads $\"...\" as \"...\" and zsh as $ then \"...\"\036\036")
       if (c == "$" && n == "$") { word = word "$$"; have = 1; i++; continue }
       if (c == "\047") { sq = 1; have = 1; continue }
       if (c == "\"") { dq = 1; have = 1; continue }
@@ -1732,6 +1739,7 @@ analyze() {
     cmd_subs=${rest##*$'\036'} rest=${rest%$'\036'*}
     # An ANSI-C string the hook cannot decode as the shells do (tokenize, #594).
     if [[ "$term" == bad ]]; then glob_refuse "\$'...'" "$rest; spell the characters out"; continue; fi
+    if [[ "$term" == baddq ]]; then glob_refuse "\$\"...\"" "$rest; use a plain double-quoted string"; continue; fi
     if [[ "$term" == subid ]]; then
       cursub=$rest pipe_at=-1
       [[ "${sub_pipe[cursub]:-no}" == no ]] || pipe_at=${#sv_cur[@]}
@@ -2247,10 +2255,47 @@ parallel_cmd() {
   xargs_script "parallel" "$s"
 }
 # git_alias: an alias git runs (#594), from analyze_simple (dynamic scope: a ax n base depth gpre):
-# `git -c alias.NAME=VALUE ... NAME ARG...` runs VALUE: `!SCRIPT` through sh -c from the top of the
-# work tree, its ARGs after it; else as git's own words. Either is judged as that command (the
-# words joined, as eval reads them). A value holding an expansion the hook cannot see, or an alias
-# set through --config-env or GIT_CONFIG_* for the command, is refused.
+# `git -c alias.NAME=VALUE ... NAME ARG...` runs VALUE: `!SCRIPT` through sh -c in the directory
+# git runs it in (alias_dirs), its ARGs after it; else as git's own words. Either is judged as that
+# command (the words joined, as eval reads them). A value holding an expansion the hook cannot see,
+# or an alias set through --config-env or GIT_CONFIG_* for the command, is refused.
+# alias_dirs: sets ads to every directory git may run a ! alias in (dynamic scope: a ax k base gwt
+# gdir gcom env_gwt env_gdir env_gbad env_gcom). Git runs it at the top of the work tree when its
+# cwd (after each -C) lies in one, else in that cwd (#594 review: `git -C ~ -c alias.x='!rm -rf
+# .ssh' x` runs in ~). A work tree given (--work-tree, GIT_WORK_TREE for the command or earlier on
+# the line) is the top only when the cwd lies below it, so the work tree and the cwd are both
+# judged. Returns 1 with adwhy set when a -C or work tree holds what the hook cannot spell out, or
+# a git dir is given (--git-dir, GIT_DIR, GIT_COMMON_DIR), which moves the work tree.
+ads=() adwhy=""
+alias_dirs() {
+  local j=0 w d=$base t v wts=()
+  ads=() adwhy=""
+  while ((j < k - 1)); do
+    w=${a[j]}
+    case "$w" in
+      -C)
+        t=${a[j+1]:-}
+        if [[ ${ax[j+1]:-0} == 1 ]] || ! d=$(expand "$t" "$d"); then adwhy="git -C $t"; return 1; fi
+        j=$((j + 1)) ;;
+      --work-tree) wts+=("${a[j+1]:-}"); j=$((j + 1)) ;;
+      --work-tree=*) wts+=("${w#*=}") ;;
+      --git-dir | --git-dir=*) adwhy="git $w"; return 1 ;;
+      -c | --namespace | --super-prefix | --config-env) j=$((j + 1)) ;;
+    esac
+    j=$((j + 1))
+  done
+  if [[ -n "${gdir:-}${gcom:-}$env_gcom" || ${#env_gdir[@]} -gt 0 ]]; then adwhy="GIT_DIR or GIT_COMMON_DIR"; return 1; fi
+  if [[ -n "$env_gbad" ]]; then adwhy="earlier $env_gbad"; return 1; fi
+  [[ -z "${gwt:-}" ]] || wts+=("$gwt")
+  wts+=(${env_gwt[@]+"${env_gwt[@]}"})
+  t=$(git -C "$d" rev-parse --show-toplevel 2>/dev/null) || t=""
+  ads=("${t:-$d}")
+  if ((${#wts[@]})) && [[ "${t:-$d}" != "$d" ]]; then ads+=("$d"); fi
+  for v in ${wts[@]+"${wts[@]}"}; do
+    if ! t=$(expand "$v" "$d"); then adwhy="work tree $v"; return 1; fi
+    ads+=("$t")
+  done
+}
 git_alias() {
   local k=0 w v nm sub="" al=() alx=() pre=() val="" vx=0 top j
   for w in ${gpre[@]+"${gpre[@]}"}; do
@@ -2288,8 +2333,8 @@ git_alias() {
   [[ -n "$val" ]] || return 0
   if [[ $vx == 1 ]]; then glob_refuse "git alias $sub" "its value holds an expansion the hook cannot spell out, which git runs as code; run the command directly"; return 0; fi
   if [[ "$val" == '!'* ]]; then
-    top=$(git -C "$base" rev-parse --show-toplevel 2>/dev/null) || top=$base
-    analyze "${val#!} ${a[*]:k}" "${top:-$base}" $((depth + 1))
+    if ! alias_dirs; then glob_refuse "git alias $sub ($adwhy)" "the hook cannot tell which directory git runs it in; run the command directly"; return 0; fi
+    for top in "${ads[@]}"; do analyze "${val#!} ${a[*]:k}" "$top" $((depth + 1)); done
   else
     analyze "git ${pre[*]:-} $val ${a[*]:k}" "$base" $((depth + 1))
   fi

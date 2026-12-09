@@ -1041,7 +1041,7 @@ A=x\"\$0\" git clean -fdx'" "$LANE" "inside a longer word"
   for c in "sh -c \$'rm -rf ~'" "eval \$'rm\\x20-rf ~'" "bash -c \$'true\\nrm -rf ~'" "zsh -c \$'true\\nrm -rf ~'" \
     "dash -c \$'rm -rf ~'" "ksh -c \$'rm -rf ~'" "sh -c \$'rm -rf \\176'" "sh -c \$'rm -rf \\x7e'" \
     "sh -c \$'rm -rf \\u007e'" "sh -c \$'rm -rf \\U0000007e'" "sh -c \$'echo \\'a\\'; rm -rf ~'" \
-    "sh -c \$\"rm -rf ~\"" "find . -exec sh -c \$'true\\nrm -rf ~' \\;" "cat l | xargs sh -c \$'rm -rf ~'" \
+    "find . -exec sh -c \$'true\\nrm -rf ~' \\;" "cat l | xargs sh -c \$'rm -rf ~'" \
     "echo \$(echo \$'\\')'; rm -rf ~)" "echo \$(echo \"\\\")\") ; rm -rf ~"; do
     expect deny "$c" "$LANE" "protected path $HOME"
   done
@@ -1204,5 +1204,51 @@ A=x\"\$0\" git clean -fdx'" "$LANE" "inside a longer word"
   expect deny "GIT_WORK_TREE=~ dash -c 'git clean -fdx'" "$LANE" "protected path $HOME"
   expect deny "GIT_WORK_TREE=~ ksh -c 'git clean -fdx'" "$LANE" "protected path $HOME"
   expect allow "GIT_WORK_TREE=src dash -c 'git clean -fdx'"
+  done_
+}
+
+@test "\$\"...\" is read as zsh reads it, \$ then a double-quoted string, and refused for bash (#594)" {
+  local c d
+  # zsh (the shell the Bash tool runs) reads $"HOME" as the text $HOME, which eval expands.
+  for d in "$LANE" "$MAIN"; do
+    for c in "eval 'rm -rf '\$\"HOME\"" "sh -c 'rm -rf '\$\"HOME\"" "eval rm -rf \$\"{HOME}\"" "bash -c 'rm -rf '\$\"HOME\""; do
+      expect deny "$c" "$d" "protected path $HOME"
+    done
+  done
+  # bash reads $"rm -rf ~" as "rm -rf ~": refused, denied in a lane and asked outside.
+  for c in "sh -c \$\"rm -rf ~\"" "echo \$\"hi\"" "sh -c 'echo \$\"hi\"'"; do
+    expect deny "$c" "$LANE" "bash reads"
+  done
+  expect ask "echo \$\"hi\"" "$MAIN" "bash reads"
+  # Pins: a $ that ends a double-quoted string, $$ before a quote, $'...' and a quoted $" stay allowed.
+  for c in "echo \"a\$\"b" "echo \$\$\"x\"" "echo \$'a\\tb'" "grep '\$\"' f" "echo \"cost: \$\""; do
+    expect allow "$c"
+  done
+  done_
+}
+
+@test "a git ! alias is judged where git runs it: after -C, and in a work tree given (#594)" {
+  mkdir -p "$HOME/.ssh" "$LANE/src"
+  local c
+  for c in "git -C ~ -c alias.x='!rm -rf .ssh' x" "git --work-tree ~ -c alias.x='!rm -rf .ssh' x" \
+    "git --work-tree=\$HOME -c alias.x='!rm -rf .ssh' x" "GIT_WORK_TREE=~ git -c alias.x='!rm -rf .ssh' x" \
+    "export GIT_WORK_TREE=~; git -c alias.x='!rm -rf .ssh' x" "git -C src -C ~ -c alias.x='!rm -rf .ssh' x"; do
+    expect deny "$c" "$LANE" "protected path $HOME/.ssh"
+  done
+  expect deny "git -C ~ -c alias.x='!git clean -fdx' x" "$LANE" "protected path $HOME"
+  expect deny "git -C .. -c alias.x='!rm -rf main' x" "$LANE" "outside the lane worktree"
+  # A git dir moves the work tree; a -C or work tree the hook cannot spell out: refused.
+  for c in "git --git-dir=.git -c alias.x='!ls' x" "git --git-dir .git -c alias.x='!ls' x" \
+    "GIT_DIR=.git git -c alias.x='!ls' x" "git -C \"\$X\" -c alias.x='!ls' x" "git --work-tree \"\$X\" -c alias.x='!ls' x"; do
+    expect deny "$c" "$LANE" "cannot tell which directory git runs it in"
+  done
+  expect ask "git --git-dir=.git -c alias.x='!ls' x" "$MAIN" "cannot tell which directory"
+  # Pins: an alias that stays inside the lane, from it or below it, is allowed.
+  for c in "git -c alias.x='!git status' x" "git -C src -c alias.x='!git status' x" \
+    "git -C src -c alias.x='!rm -rf build' x" "git --work-tree . -c alias.x='!git status' x" \
+    "git -C src -c alias.st=status st"; do
+    expect allow "$c"
+  done
+  expect allow "git -C ~ -c alias.x='!git status' x" "$MAIN"
   done_
 }
