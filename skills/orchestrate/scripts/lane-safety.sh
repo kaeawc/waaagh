@@ -130,8 +130,9 @@
 #   missing or malformed pidfile is asked, naming the path); a silenced kill whose PIDs are all
 #   literal numbers above 1; a silenced stop of one named device (`adb -s SERIAL emu kill`,
 #   `simctl shutdown UDID`), which loses nothing; `rm [-rf] PATH... 2>/dev/null` (#569: stderr its
-#   only redirect; no wrapper, xargs, pipe, nested shell or `&` anywhere on the line) when every
-#   PATH is literal and absolute (no variable, ~ or brace, a glob only in its last component) and
+#   only redirect; the rm itself top level, with no wrapper, xargs, pipe or nested shell around it;
+#   no `&` anywhere on the line) when every PATH is literal and absolute or starts with ~/ (no
+#   variable, other ~ form or brace, a glob only in its last component) and
 #   lies physically strictly below /tmp, /private/tmp, /var/folders, $TMPDIR, the state root or a
 #   $WAAAGH_QUIET_RM_OK entry (colon list; none at or above $HOME counts for a path in $HOME), or
 #   a level or more below a lane worktree root (the lane, ~/worktrees.noindex/<repo>/<lane>,
