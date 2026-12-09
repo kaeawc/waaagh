@@ -74,14 +74,17 @@
 # HEAD ^origin/B` in DIR), walk the first-parent chain from the head down to the fork point (the
 # base commit the branch was cut from, not the merge-base after a merge) and cut it at each merge
 # of the base (a merge whose second parent is not one of the PR's commits). A constant is the
-# PR's own when one of those stretches of its own commits changes its value; its value is then
-# the head's, judged as if the diff showed it. Why not the head against the fork point alone: a
+# PR's own when the newest of those stretches of its own commits that changes its value leaves
+# it at a value other than the fork point's (the PR's own net change: a bump that a later commit
+# of its own reverted is not its own); its value is then the head's, judged as if the diff showed
+# it. An octopus merge, or a merge whose first parent is not one of the PR's commits, on the chain
+# is `unverified` rather than guessed. Why not the head against the fork point alone: a
 # PR that never touches the constant but merged in a base that bumped it differs from its fork
 # point just as much, and would be held for a bump it never made. Why not record each PR's value
 # the first time a check sees it: the update this is about lands before any check, so nothing
 # would be recorded. The head is compared with the fork point first; equal values read nothing
 # more. Limits: a rebase onto the base rewrites the fork point (the bump's commit then conflicts
-# or drops), and a PR of 250+ commits is unverified (GitHub lists no more).
+# or drops), and a PR of 250+ commits is unverified in `paths` and `check` (GitHub lists no more).
 # Cost of a check that reaches a constant (the PR touches its file or has an entry): the PR's
 # patch (1 paginated read), per recorded entry 1 read of the file at the head, per constant hit 1
 # read of the file on the base, 1 `gh pr list` of the base's open PRs with their file names, and
@@ -197,23 +200,33 @@ hidden_bumps() {
   else
     rows=$(orch_read_retry 3 gh api --paginate "repos/$repo/pulls/$pr/commits?per_page=100" --jq '.[] | "\(.sha) \([.parents[].sha] | join(" "))"') ||
       { echo "unverified: the commits of PR $pr could not be read"; return 9; }
+    # GitHub lists the oldest 250 only: with no head to find, the walk would start mid-history.
+    if [[ -z "$head" && $(wc -l <<<"$rows") -ge 250 ]]; then echo "unverified: PR $pr has 250+ commits (GitHub lists no more), so a version bump hidden by a merge of the base cannot be ruled out"; return 9; fi
   fi
   [[ -n "$rows" ]] || return 0
   # "START END" per stretch of the PR's own commits, newest first, the last one starting at the
   # fork point; nothing when the first-parent chain has no merge of the base. The chain starts at
-  # $head, or for `paths` (no head given) at the one commit that is no other's parent.
+  # $head, or for `paths` (no head given) at the one commit that is no other's parent. An octopus
+  # merge, or a merge whose first parent is not one of the PR's commits while its second is (the
+  # branch merged onto main), on that chain: status 2 and what it is, never a guess. A first commit
+  # that merges another branch onto the fork point (neither parent the PR's) is read as a merge.
+  rc=0
   pairs=$(awk -v h="$head" '
-    { in_pr[$1] = 1; p1[$1] = $2; p2[$1] = $3; for (i = 2; i <= NF; i++) child[$i] = 1; if (h != "" && index($1, h) == 1) cur = $1 }
+    { in_pr[$1] = 1; p1[$1] = $2; p2[$1] = $3; np[$1] = NF - 1; for (i = 2; i <= NF; i++) child[$i] = 1; if (h != "" && index($1, h) == 1) cur = $1 }
     END {
       if (h == "") for (c in in_pr) if (!(c in child)) { tips++; cur = c }
       if (cur == "" || tips > 1) exit 1
       end = cur
       while (cur in in_pr) {
+        if (np[cur] > 2) { print "an octopus merge " substr(cur, 1, 9); exit 2 }
+        if (np[cur] == 2 && !(p1[cur] in in_pr) && (p2[cur] in in_pr)) { print "a merge " substr(cur, 1, 9) " whose first parent is not one of its commits"; exit 2 }
         if (p2[cur] != "" && !(p2[cur] in in_pr)) { out = out cur " " end "\n"; end = p1[cur]; n++ }
         cur = p1[cur]
       }
       if (n && cur != "") printf "%s%s %s\n", out, cur, end
-    }' <<<"$rows") || { echo "unverified: the head${head:+ ${head:0:9}} of $who is not among its commits (250+ commits, or the head moved)"; return 9; }
+    }' <<<"$rows") || rc=$?
+  ((rc != 1)) || { echo "unverified: the head${head:+ ${head:0:9}} of $who is not among its commits (250+ commits, or the head moved)"; return 9; }
+  ((rc == 0)) || { echo "unverified: $who has $pairs on its first-parent chain, so whether its own commits set a version constant cannot be judged"; return 9; }
   [[ -n "$pairs" ]] || return 0
   tip=${pairs%%$'\n'*} fork=${pairs##*$'\n'}
   tip=${tip#* } fork=${fork%% *}
@@ -228,7 +241,9 @@ hidden_bumps() {
       ((rc != 9)) || { echo "unverified: $f could not be read at ${s:0:9}"; return 9; }
       rc=0; ev=$(cached_value "$f" "$re" "$e") || rc=$?
       ((rc != 9)) || { echo "unverified: $f could not be read at ${e:0:9}"; return 9; }
-      if [[ "$sv" != "$ev" ]]; then printf '%s\t%s\t%s\n' "$f" "$re" "$hv"; break; fi
+      # The newest stretch that changes it decides: its own only when it leaves another value than
+      # the fork point's (a bump its own commits later reverted is not its own).
+      if [[ "$sv" != "$ev" ]]; then [[ "$ev" == "$fv" ]] || printf '%s\t%s\t%s\n' "$f" "$re" "$hv"; break; fi
     done <<<"$pairs"
   done <<<"$consts"
 }
@@ -322,7 +337,8 @@ const_check() {
     IFS=$'\t' read -r f re <<<"$hit"
     if hit=$(value_in "$f" "$re" "$mine"); then chits+=("$f"$'\t'"$re"$'\t'"$hit")
     # Not in the diff, but the PR's own commits set it and a merge of the base hides it (#554).
-    elif v=$(awk -F'\t' -v f="$f" -v r="$re" '$1 == f && $2 == r { print $3; found = 1; exit } END { exit !found }' <<<"$hidden"); then
+    # ENVIRON, not awk -v: -v would run escape processing on the regex (`\.` becomes `.`).
+    elif v=$(F="$f" R="$re" awk -F'\t' '$1 == ENVIRON["F"] && $2 == ENVIRON["R"] { print $3; found = 1; exit } END { exit !found }' <<<"$hidden"); then
       chits+=("$f"$'\t'"$re"$'\t'"$v"$'\t'"its own commits at ${head:0:9}; a merge of $base hides it from the diff")
     fi
   done

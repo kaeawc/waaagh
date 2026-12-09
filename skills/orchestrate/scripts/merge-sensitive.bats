@@ -335,6 +335,80 @@ hidden_chain() {
   done
 }
 
+@test "version constants: a hidden bump is still stale when the constant's regex has a backslash (#554)" {
+  hidden_chain 8
+  printf 'src/cache.ts export const CACHE_SCHEMA_VERSION = ([0-9]+)\\.?;\n' >"$STATE/version-constants"
+  run ms check --head "$HEAD"
+  [ "$status" -eq 3 ]
+  [ "$output" = "stale: PR 5 sets version constant src/cache.ts to 8 (its own commits at abcdef123; a merge of main hides it from the diff) and main already has 8; take the next value, merge main in and wait for a green run" ]
+}
+
+# two_merges OWN2: PR 5's head ($HEAD) merges main (B2) into its own C2, whose parent M1 merges
+# main (B) into its own C1, cut from main at F. cache.ts is 7 at F, 8 at C1 and M1, OWN2 at C2,
+# and 8 at the head and on main (#554).
+two_merges() {
+  hidden_chain 8
+  C2=c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2 M1=e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1 B2=b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2
+  printf '%s %s %s\n%s %s\n%s %s %s\n%s %s\n' "$HEAD" "$C2" "$B2" "$C2" "$M1" "$M1" "$C1" "$B" "$C1" "$F" >"$FX/commits"
+  printf 'export const CACHE_SCHEMA_VERSION = 8;\n' >"$FX/file-$M1"
+  printf 'export const CACHE_SCHEMA_VERSION = %s;\n' "$1" >"$FX/file-$C2"
+}
+
+@test "version constants: a bump the PR's own commits reverted is not its own; one below two merges of main still is (#554)" {
+  two_merges 7
+  run ms paths
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  run ms check --head "$HEAD"
+  [ "$status" -eq 0 ]
+  [ "$output" = "clear: PR 5 touches no merge-sensitive path" ]
+  [ ! -f "$STATE/version-constants.stale" ]
+  two_merges 8
+  run ms check --head "$HEAD"
+  [ "$status" -eq 3 ]
+  [[ "$output" == "stale: PR 5 sets version constant src/cache.ts to 8 (its own commits at abcdef123;"* ]]
+  # The stretch below the head starts at the merge M1, whose value is read on its own.
+  rm "$STATE/version-constants.stale"
+  touch "$FX/file-fail-$M1"
+  run ms check --head "$HEAD"
+  [ "$status" -eq 9 ]
+  [ "$output" = "unverified: src/cache.ts could not be read at e1e1e1e1e" ]
+}
+
+@test "version constants: paths with a capped commit list, two tips, an octopus or a merge onto main is unverified, never clear (#554)" {
+  hidden_chain 8
+  # 250 commits, the most GitHub lists: the head may be past them, so pr-merge attempts nothing.
+  for i in $(seq 1 250); do printf '%040d %040d\n' "$i" "$((i - 1))"; done >"$FX/commits"
+  run ms paths
+  [ "$status" -eq 9 ]
+  [ "$output" = "unverified: PR 5 has 250+ commits (GitHub lists no more), so a version bump hidden by a merge of the base cannot be ruled out" ]
+  run merge
+  [ "$status" -eq 9 ]
+  run ! grep -q "pr merge" "$FX/calls"
+  sed -i.bak '$d' "$FX/commits"
+  run ms paths
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  printf '%s %s\n%s %s\n' "$C1" "$F" "$HEAD" "$F" >"$FX/commits"
+  run ms paths
+  [ "$status" -eq 9 ]
+  [ "$output" = "unverified: the head of PR 5 is not among its commits (250+ commits, or the head moved)" ]
+  printf '%s %s %s %s\n%s %s\n' "$HEAD" "$C1" "$B" b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3 "$C1" "$F" >"$FX/commits"
+  run ms check --head "$HEAD"
+  [ "$status" -eq 9 ]
+  [ "$output" = "unverified: PR 5 has an octopus merge abcdef123 on its first-parent chain, so whether its own commits set a version constant cannot be judged" ]
+  # `git merge <the PR's branch>` on top of main, pushed to the branch: main is the first parent.
+  printf '%s %s %s\n%s %s\n' "$HEAD" "$B" "$C1" "$C1" "$F" >"$FX/commits"
+  run ms paths
+  [ "$status" -eq 9 ]
+  [ "$output" = "unverified: PR 5 has a merge abcdef123 whose first parent is not one of its commits on its first-parent chain, so whether its own commits set a version constant cannot be judged" ]
+  # A first commit that merges a sibling branch (or main, --no-ff) onto the fork point: neither
+  # parent is the PR's, so it is a merge like any other, never unverified.
+  printf '%s %s\n%s %s %s\n' "$HEAD" "$C1" "$C1" "$F" b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3 >"$FX/commits"
+  run ms paths
+  [ "$status" -eq 0 ]
+}
+
 @test "sweep: an entry whose rival closed unmerged is dropped and the PR released; merged, open or unreadable keeps it (#555)" {
   version_constants
   printf '5 src/cache.ts 8 4\n5 other.ts 3 7\n6 src/cache.ts 8 4\n' >"$STATE/version-constants.stale"
@@ -749,6 +823,16 @@ msc() { "$SCRIPTS/merge-sensitive.sh" constants --repo o/r --base main "$@"; }
   [ "$status" -eq 0 ]
   [ "$output" = "clear: PR 6 touches no version constant's file" ]
   [ ! -f "$FX/calls" ]
+}
+
+@test "constants: commits of HEAD that git cannot list are unverified, never clear (#554)" {
+  const_repos
+  real=$(command -v git)
+  printf '#!/usr/bin/env bash\nfor a; do [ "$a" != rev-list ] || exit 128; done\nexec %q "$@"\n' "$real" >"$BATS_TEST_TMPDIR/bin/git"
+  chmod +x "$BATS_TEST_TMPDIR/bin/git"
+  run msc --worktree "$BATS_TEST_TMPDIR/b" --pr 5
+  [ "$status" -eq 9 ]
+  [ "$output" = "unverified: could not list the commits of HEAD in $BATS_TEST_TMPDIR/b" ]
 }
 
 @test "stale writes: a lock that cannot be opened or taken, or a state dir that cannot be written, warns and keeps the verdict (#449)" {
