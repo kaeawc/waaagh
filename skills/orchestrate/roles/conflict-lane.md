@@ -12,6 +12,15 @@ and re-applying it would reverse them. Do NOT resolve: STOP and report the check
 verbatim; the orchestrator routes the PR to a supersede-evidence session
 (`supersede-evidence.md`). Exit 0: resolve as below.
 
+Registry-only conflicts: when every listed file matches a pattern in `{{STATE}}/merge-sensitive`,
+the merge queue or the rebase bot runs `{{SCRIPTS}}/registry-merge.sh --worktree <worktree> --base {{BASE}}` before
+it hands you the merge (it needs a clean worktree and makes its own merge). Exit 0 merged it and
+no lane is needed. Its refusals name what you must settle: 3 a row edited or removed on a side, a non-registry file, or two sides inserting at one place
+across a table boundary,
+4 a duplicate key the merge introduced, 5 a `registry-checks` command failed, 6 a budget baseline
+raised (trim, never raise it), 7 the merge commit failed. Keep both sides' rows, next to their
+related rows, with no key twice.
+
 Resolution:
 - Resolve every marker so BOTH sides' intent survives. Use the base, ours and theirs versions of
   each file and the recent history of `{{BASE}}` for it to understand each side. Independent

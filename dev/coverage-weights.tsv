@@ -91,6 +91,7 @@ merge-queue-deps.bats	8
 merge-queue-exits.bats	7
 merge-queue-gaps.bats	10
 merge-queue-recovery.bats	9
+merge-queue-registry.bats	10
 merge-queue-review.bats	10
 merge-queue.bats	10
 merge-selection.bats	3

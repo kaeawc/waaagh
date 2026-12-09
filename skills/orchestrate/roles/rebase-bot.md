@@ -20,8 +20,17 @@ live.
    (`{{STATE}}/generated-files.tsv`: {{GENERATED_FILES}}), takes `{{BASE}}`'s side of conflicts that
    are only in generated files, regenerates, checks a second run changes nothing, and commits.
    - Exit 0: run the gates, then push.
-   - Exit 3 (a conflict outside generated files): it already aborted; report the PR and the files;
-     the orchestrator assigns a conflict lane.
+   - Exit 3 (a conflict outside generated files): it already aborted. When every conflicted file
+     (`git -C <path> merge-tree --write-tree --name-only --no-messages HEAD origin/{{BASE}}`) matches a pattern in
+     `{{STATE}}/merge-sensitive` (a registry: method tables, module lists, `Cargo.toml`), first run
+     `{{SCRIPTS}}/registry-merge.sh --worktree <path> --base {{BASE}}`: it merges again, keeps rows
+     both sides only added, and checks duplicate keys, budgets and `{{STATE}}/registry-checks`.
+     Exit 0: merged and committed; go on to the gates. Exit 3 (a row edited or removed, a
+     non-registry file), 4 (a duplicate key), 5 (a declared check failed), 6 (a budget baseline
+     raised) or 7 (the merge commit failed): it already aborted; report the PR with its last
+     (`stopped:`) line. Otherwise, or after such a refusal, report the PR and the files; the
+     orchestrator assigns a conflict lane. A conflict in both generated and registry files goes
+     to a conflict lane: neither script resolves the other's files.
    - Exit 5 (regeneration unstable or touching non-generated files): it already aborted; report it
      with its output line. Never hand-merge a generated file or grow a ratchet baseline.
 4. Gates before every push: {{REBASE_GATES}}. A failing gate means do not push: leave the merge
