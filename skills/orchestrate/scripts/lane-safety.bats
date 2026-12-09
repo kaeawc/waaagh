@@ -864,7 +864,8 @@ decide_as() {
   decide "cat l | xargs sh -c 'cd \"\$1\" && find . -delete' _"; denied "it deletes the paths read from xargs's input"
   decide "cat l | xargs sh -c 'truncate -s0 \"\$1\"' _"; denied "truncate /XARGS-INPUT: it writes the paths read from xargs's input"
   decide "cat l | xargs sh -c 'truncate -s0 \"\${1}\" \"\$@\"' _"; denied "truncate /XARGS-INPUT"
-  decide "cat l | xargs -I{} sh -c 'cp x {}.bak'"; denied "cp /XARGS-INPUT.bak: it writes the paths read"
+  # The input inside a longer word, in a script that may write, is refused (#580 review).
+  decide "cat l | xargs -I{} sh -c 'cp x {}.bak'"; denied "xargs's input inside a longer word"
   decide "cat l | xargs --replace={} sh -c 'cp x {}'"; denied "cp /XARGS-INPUT"
   decide "cat l | xargs --replace sh -c 'cp x {}'"; denied "cp /XARGS-INPUT"
   decide "cat l | xargs -i sh -c 'cp x {}'"; denied "cp /XARGS-INPUT"

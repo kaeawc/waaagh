@@ -518,7 +518,8 @@ unregister_lane() { rm -f "$ORCHESTRATE_STATE_DIR/o__r/lanes.tsv"; }
 
 @test "a command holding the tokenizer's mark bytes is refused, so it cannot forge a quote (#387 review)" {
   local c
-  for c in $'echo \026; rm -rf ~' $'bash -c \'echo \026; rm -rf ~\'' $'echo x \026 > out/a; rm -rf hm/.ssh' $'ls \021'; do
+  for c in $'echo \026; rm -rf ~' $'bash -c \'echo \026; rm -rf ~\'' $'echo x \026 > out/a; rm -rf hm/.ssh' $'ls \021' $'ls \001' $'ls \002' $'ls \036' $'ls \037' \
+    $'xargs -n1 sh -c \'find out/\035"$0" -delete\'' $'xargs -n1 sh -c \'cd out/\035"$0" && git clean -fdx\''; do
     expect deny "$c" "$LANE" "control characters"
     expect deny "$c" "$MAIN" "control characters"
   done
@@ -696,5 +697,257 @@ unregister_lane() { rm -f "$ORCHESTRATE_STATE_DIR/o__r/lanes.tsv"; }
   root=/ expect ask 'rm -rf ~root/x' "$MAIN" "zsh glob syntax"
   expect allow "echo x > '~root'/f" "$LANE"
   expect allow "rm -rf './~root'" "$LANE"
+  done_
+}
+
+@test "git clean: a linked worktree's git dir ignores the common core.worktree unless extensions.worktreeConfig is set (#580 review)" {
+  mkdir -p "$LANE/src" "$HOME/.ssh"
+  local cfg="$MAIN/.git/config" wcfg="$MAIN/.git/worktrees/lane/config.worktree"
+  # git ignores the common config's core.worktree for a linked worktree and cleans the cwd.
+  git config -f "$cfg" core.worktree "$LANE/src"
+  expect deny "cd ~ && GIT_DIR=$LANE/.git git clean -fdx" "$LANE" "protected path $HOME"
+  expect deny "GIT_DIR=$LANE/.git git -C ~ clean -fdx" "$LANE" "protected path $HOME"
+  expect deny "cd ~ && GIT_DIR=$LANE/.git git clean -fdx" "$MAIN" "protected path $HOME"
+  # config.worktree without the extension: ignored too.
+  git config -f "$cfg" --unset core.worktree
+  printf '[core]\n\tworktree = %s\n' "$LANE/src" >"$wcfg"
+  expect deny "cd ~ && GIT_DIR=$LANE/.git git clean -fdx" "$LANE" "protected path $HOME"
+  # With extensions.worktreeConfig git uses config.worktree's, else the common one: the lane.
+  git config -f "$cfg" extensions.worktreeConfig true
+  printf '[core]\n\tworktree = %s\n' "$LANE" >"$wcfg"
+  expect allow "cd ~ && GIT_DIR=$LANE/.git git clean -fdx"
+  rm "$wcfg"
+  git config -f "$cfg" core.worktree "$LANE"
+  expect allow "cd ~ && GIT_DIR=$LANE/.git git clean -fdx"
+  # Either one outside the lane is judged.
+  printf '[core]\n\tworktree = %s\n' "$HOME" >"$wcfg"
+  expect deny "GIT_DIR=$LANE/.git git clean -fdx" "$LANE" "protected path $HOME"
+  done_
+}
+
+@test "xargs sh -c: the input anywhere but as a whole word refuses a script that may write (#580 review)" {
+  local s p
+  # A path built from the input (input ../../x makes out/../../x), in any position: refused.
+  for s in 'find out/"$0" -delete' 'find "src/$0" -delete' 'find src/${0} -delete' 'find src/$@ -delete' \
+    'find "$1"/x -delete' 'cd out/"$0" && git clean -fdx' 'cd out/"$0" && find . -delete' \
+    'git -C src/"$0" clean -fdx' 'GIT_WORK_TREE=src/$0 git clean -fdx' 'git --work-tree=src/"$0" clean -fdx' \
+    'find src/"$0" -exec rm {} +' 'rm -rf out/"$0"' 'GIT_DIR="$0"/.git git clean -fdx' 'find A=out/"$0" -delete' \
+    'find of=../"$0" -delete' 'git -C A=out/"$0" clean -fdx' 'cd -P X=x/"$0" && git clean -fdx' 'cp x A=out/"$0"' \
+    'cp -- x --x=out/"$0"' 'echo hi > A=out/"$0"' 'tee A=out/"$0" </dev/null' 'sed -i s/a/b/ A=out/"$0"' \
+    'cp -tout/"$0" x' 'sudo GIT_WORK_TREE=out/"$0" git clean -fdx' 'dd if=x of=A=out/"$0"' \
+    'export GIT_WORK_TREE=out/"$0"; git clean -fdx' '{ GIT_WORK_TREE=out/"$0" git clean -fdx; }'; do
+    expect deny "cat l | xargs -n1 sh -c '$s'" "$LANE" "xargs's input inside a longer word"
+    expect ask "cat l | xargs -n1 sh -c '$s'" "$MAIN" "xargs's input inside a longer word"
+  done
+  # Round 4's M1: a NAME= word the old in-word scan took for no assignment laundered the command.
+  for p in 'env -u X' 'env -P /bin' 'env --unset X' 'env -iu X' 'sudo' 'sudo -u root' 'sudo -E' 'command env' \
+    'nice env' 'timeout 5 env' 'exec env' 'sudo env' 'xargs env' 'stdbuf -o0 env' '"env"' '\env' 'e""nv' 'time -p' \
+    '2>/dev/null' '2>&1' 'A=1 2>/dev/null'; do
+    expect deny "cat l | xargs -n1 sh -c '$p A=x\"\$0\" GIT_WORK_TREE=~ git clean -fdx'" "$LANE" "inside a longer word"
+    expect deny "cat l | xargs -n1 sh -c '$p A=x\"\$0\" cp x ~/.bashrc'" "$LANE" "inside a longer word"
+  done
+  expect deny "cat l | xargs -n1 sh -c 'GIT_WORK_TREE=~ \\
+A=x\"\$0\" git clean -fdx'" "$LANE" "inside a longer word"
+  # Round 4's M2 and M3: an option before --opt=, and a quoted or escaped nested shell.
+  for s in 'git --no-pager --work-tree=out/"$0" clean -fdx' '\bash -c "find out/$0 -delete"' 'ba\sh -c "find out/$0 -delete"' \
+    'b""ash -c "find out/$0 -delete"' '/bin/b"a"sh -c "find out/$0 -delete"' '"/bin/bash" -c "find out/$0 -delete"' \
+    '\eval "find out/$0 -delete"'; do
+    expect deny "cat l | xargs -n1 sh -c '$s'" "$LANE" "inside a longer word"
+  done
+  for s in 'git --no-pager --git-dir=out/{}/.git clean -fdx' 'git --bare --git-dir=out/{} clean -fdx' \
+    '"bash" -c "find out/{} -delete"' '\bash -c "find out/{} -delete"' 'b""ash -c "find out/{} -delete"' \
+    '"bash" -c "cd out/{} && git clean -fdx"' '\sh -c "cd out/{} && git clean -fdx"' '\eval "cd out/{} && git clean -fdx"' \
+    '"eval" "cd out/{} && git clean -fdx"' 'e""val "cd out/{} && git clean -fdx"' 'cp --target-directory=out/{} x' \
+    'cp -f --target-directory=out/{} x' 'cp 2>/dev/null --target-directory=out/{} x' 'cp x {}.bak' 'cp x x{}y' 'mv x out/{}' \
+    'ln -s x {}/../y' 'install x out/{}' 'install -tout/{} x' 'echo > out/{}' 'cat {} > out/{}.bak' 'tee out/{} </dev/null' \
+    'truncate -s0 out/{}' 'dd if=x of=out/{}' 'cp x of=../{}' 'git -C src/{} reset --hard' 'git -C out/{} checkout -- .' \
+    'git -C out/{} restore .' 'git -C out/{} stash -u' 'cd out/{} && git reset --hard' 'chmod -R 000 out/{}' \
+    'curl -o out/{} https://example.invalid' 'tar -C out/{} -xf a.tar' 'unzip -d out/{} a.zip' 'sort -o out/{} x' \
+    'python3 -c "import shutil; shutil.rmtree(\"out/{}\")"'; do
+    expect deny "cat l | xargs -I{} sh -c '$s'" "$LANE" "inside a longer word"
+  done
+  # A nested shell or interpreter whose script holds the input: refused whatever it does.
+  for s in 'bash -c "find \"\$0\" -delete" "$0"' 'sh -c "find \$0 -delete" "$0"/..' 'perl -e "system q(rm -rf $0/..)"' \
+    'eval "rm $0/x"' 'bash -c "cp x out/\$0" "$0"' 'perl -e "unlink q($0/x)"' 'bash -c "cat src/\$0" "$0" 2>&1' \
+    'bash -c "git log -1 -- src/\$0" "$0"' 'bash -c "git -C out/\$0 reset --hard" "$0"'; do
+    expect deny "cat l | xargs -n1 sh -c '$s'" "$LANE" "inside a longer word"
+  done
+  done_
+}
+
+@test "xargs sh -c: the accepted fail-closed refusals, and read-only scripts with the input in a word (#580 review)" {
+  local s
+  # Refused, accepted: the input in a word of a script that writes elsewhere or runs an interpreter.
+  for s in 'python3 check.py src/{} >> report.txt' 'echo "== {} =="; cat src/{}/x >> report.txt' \
+    'echo "== {} ==" >> report.txt; git log -1 -- src/{} >> report.txt' 'printf "%s\n" "{}: done"; echo x >> report.txt' \
+    'echo "== {} =="; find src/{} -type f -exec grep -l x {} +' 'node build.js src/{} > out.txt' 'sed -n 1p src/{}'; do
+    expect deny "cat l | xargs -I{} sh -c '$s'" "$LANE" "inside a longer word"
+  done
+  expect deny "cat l | xargs -I{} sh -c 'echo \"{} \$(date)\" >> log'" "$LANE" "xargs"
+  # Allowed: nothing in the script writes, so the word is judged as written.
+  for s in 'echo "{}:"; git log -1 -- {}' 'git log -1 --format="{}: %h" -- {}' 'git diff main...{}' \
+    'git show {}:README.md' 'git log origin/{}..HEAD' 'git rev-parse {}^{commit}' 'git ls-files -- "src/{}"' \
+    'cat {}/x 2>&1' 'cat {}/x.txt 2>/dev/null' 'echo "== {} =="; cat {}/README.md 2>/dev/null' 'find src/{} -type f' \
+    'find src/{} -name x -print' 'echo {}.bak' 'diff {} {}.orig' 'mkdir -p out/{}' 'git -C src/{} status' \
+    'echo "== {} =="; git -C src/{} log -1' 'echo "== {} =="; git -C {}/sub status' 'echo "== {} =="; git -C ../wt-{} status' \
+    'echo "{}: $(git log -1 -- {})"' 'echo "PR {}: $(git log -1 --format=%s pr-{})"' 'cd {} && echo "$(pwd): $(git rev-parse HEAD)"' \
+    'A=src/{} cat x' 'grep --include=*.{} -r x src' 'git --git-dir=src/{}/.git log -1' 'echo A=out/{}' 'cat {}/x >&2' \
+    'cat {}/x 2>&-' 'cat {}/x &>/dev/null' 'cat {}/x >/dev/null 2>&1' 'cat {}/x > "/dev/null"' 'git log -1 -- src/{} | wc -l' \
+    'ls . src/{}' 'cat src/{} | grep -c .' 'echo -delete; cat src/{}' 'echo checkout; cat src/{}'; do
+    expect allow "cat l | xargs -I{} sh -c '$s'"
+  done
+  for s in 'echo out/"$0"' 'grep x "$0"' 'grep -c x "$0" 2>/dev/null || echo "$0: none"' 'echo "$0:"; git log -1 -- "$0"' \
+    'git blame src/"$0"' 'echo "--- $0 ---"; git -C "$0"/sub log -1' 'echo "== $0 =="; git --git-dir="$0"/.git log -1'; do
+    expect allow "cat l | xargs -n1 sh -c '$s'"
+  done
+  expect allow "git branch --format='%(refname:short)' | xargs -I{} sh -c 'echo \"{}: \$(git log -1 --format=%cr {})\"'"
+  # A whole word is the input itself, judged where it stands.
+  expect deny "cat l | xargs -n1 sh -c 'find \"\$0\" -delete'" "$LANE" "find -delete /XARGS-INPUT"
+  expect deny "cat l | xargs -I{} sh -c 'cp x {}'" "$LANE" "cp /XARGS-INPUT: it writes the paths read"
+  expect deny "cat l | xargs -I{} sh -c 'cp x \"{}\"'" "$LANE" "cp /XARGS-INPUT: it writes the paths read"
+  expect deny "cat l | xargs -I{} sh -c \"cp x '{}'\"" "$LANE" "cp /XARGS-INPUT: it writes the paths read"
+  # Another expansion passing the input on is refused only in a script that may write.
+  expect allow "cat l | xargs sh -c 'for f in \"\$@\"; do git log -1 -- \"\$f\"; done' _"
+  expect deny "cat l | xargs sh -c 'for f in \"\$@\"; do chmod 600 \"\$f\"; done' _" "$LANE" "through an expansion"
+  done_
+}
+
+@test "xargs sh -c: each rule of the word scan and the may-write token scan (#580 review)" {
+  local s
+  # Word scan: an escaped blank, a double- or single-quoted string, a comment's quote (skipped, as
+  # the shell skips it), a heredoc's body keep the input in a word.
+  for s in 'cp x a\ {}' 'cp x "a {} b"' 'cp x "a {}"' $'# a"b\ncp x " {} "' $'cat <<E >/dev/null\na"b\nE\ncp x " {} "'; do
+    expect deny "cat l | xargs -I{} sh -c '$s'" "$LANE" "inside a longer word"
+  done
+  expect deny "cat l | xargs -I{} sh -c \"cp x 'a {} b'\"" "$LANE" "inside a longer word"
+  # A quoted newline (\035 from the tokenizer) ends a word: the input before it is a whole word.
+  expect allow $'cat l | xargs -I{} sh -c \'cat {}\nchmod 600 x\''
+  # Token scan: a definition, function, source, a redirect to a file (also >&FILE, /dev/nullx), a
+  # GIT_* word, a tool by path, quoted, escaped or g-prefixed, in a brace expansion, find with an
+  # action, git with a subcommand that writes, any sed, python or awk.
+  for s in 'f() { :; }; f; cat src/{}' 'function f { :; }; cat src/{}' '. ./env.sh; cat src/{}' 'cat src/{} > out.txt' \
+    'cat src/{} >&out.txt' 'cat src/{} >/dev/nullx' 'GIT_PAGER=cat git log src/{}' '/bin/chmod 600 src/{}' \
+    'ch"mod" 600 src/{}' '\chmod 600 src/{}' 'gchmod 600 src/{}' '{chmod,600,src/{}}' 'find src/{} -delete' \
+    'git -C src/{} checkout .' 'python3 x.py src/{}' 'awk 1 src/{}'; do
+    expect deny "cat l | xargs -I{} sh -c '$s'" "$LANE" "inside a longer word"
+  done
+  # A raw \001 never reaches the scans: the mark-byte guard refuses it first (#580 review 5).
+  expect deny $'cat l | xargs -I{} sh -c \'chmod 600 "a\001 {} b"\'' "$LANE" "control characters"
+  done_
+}
+
+@test "xargs sh -c: a 40 KB script decides well inside the hook's 10 s timeout (#580 review)" {
+  local s="" base t0
+  while ((${#s} < 40000)); do s+='echo "== {} =="; git -C src/{} log -1 -- "$0" 2>/dev/null; '; done
+  # The bound scales with what 20 bare bash starts cost right now, so a loaded host moves it.
+  t0=$SECONDS
+  for _ in $(seq 1 20); do bash -c : </dev/null; done
+  base=$((SECONDS - t0))
+  t0=$SECONDS
+  expect allow "cat l | xargs -I{} sh -c '$s'"
+  expect deny "cat l | xargs -I{} sh -c '$s cp x {}.bak'" "$LANE" "inside a longer word"
+  (( SECONDS - t0 <= 5 + 10 * base ))   # measured 1.3 s and 0.6 s; the per-word scan it replaced took 13 s
+  done_
+}
+@test "GIT_WORK_TREE+= and GIT_DIR+= on git's line append to a value the hook cannot see (#580 review)" {
+  local c
+  for c in 'GIT_WORK_TREE+=$HOME git clean -fdx' 'GIT_WORK_TREE+=~ git clean -fdx' 'env GIT_WORK_TREE+=/ git clean -fdx' \
+    'GIT_DIR+=x/.git git clean -fdx'; do
+    expect deny "$c" "$LANE" "appends to a GIT_WORK_TREE or GIT_DIR"
+    expect ask "$c" "$MAIN" "appends to a GIT_WORK_TREE or GIT_DIR"
+  done
+  # Pins: another variable's += is an assignment; = is followed as before.
+  expect allow 'X+=1 ls'
+  expect allow 'GIT_WORK_TREE=src git clean -fdx'
+  done_
+}
+
+@test "wrappers and xargs named by their path are judged as the bare names (#580 review)" {
+  mkdir -p "$HOME/.ssh"
+  expect_each_denied /usr/bin/env /usr/bin/sudo '/usr/bin/nice -n5' /usr/bin/nohup /usr/bin/time /usr/bin/caffeinate \
+    ./x/../usr/bin/env 'command /usr/bin/env' '/usr/bin/timeout 5' '/usr/bin/env -i FOO=1' /usr/bin/stdbuf
+  local c
+  for c in '/bin/rm -rf ~' '/usr/bin/env rm -rf ~' 'find ~ -exec /usr/bin/env rm -rf {} +' \
+    'find . -exec /usr/bin/nice rm -rf ~ \;'; do
+    expect deny "$c" "$LANE" "protected path $HOME"
+  done
+  for c in 'cat l | /usr/bin/xargs rm -rf' 'ls ~ | /usr/bin/xargs rm -rf' 'cat l | xargs /usr/bin/env rm -rf' \
+    'cat l | /usr/bin/xargs /usr/bin/nice rm -rf'; do
+    expect deny "$c" "$LANE" "xargs rm -r deletes paths the hook cannot see"
+  done
+  expect deny "/usr/bin/time -o $HOME/.ssh/x ls" "$LANE" "time -o $HOME/.ssh/x"
+  expect deny "cat l | /usr/bin/xargs -I{} sh -c 'find {} -delete'" "$LANE" "find -delete /XARGS-INPUT"
+  # Pins: an assignment holding a slash stays an assignment.
+  expect allow 'A=/usr/bin/env ls'
+  done_
+}
+
+@test "env -- WORD runs WORD as the program: --help after -- is no help (#580 review)" {
+  mkdir -p "$HOME/.ssh"
+  # After --, env reads no options: -i and --help are program names (checked with /usr/bin/env).
+  expect_each_denied 'env --' 'env -i --' 'env -- A=1' '/usr/bin/env --'
+  expect deny "env -- --help >$HOME/.ssh/x" "$LANE" "$HOME/.ssh/x"
+  # Pins: --help before -- prints help and runs nothing; the program -i runs, not rm.
+  expect allow 'env --help rm -rf ~'
+  expect allow 'env -- -i rm -rf ~'
+  # Under find -exec too: after env's --, -i is the program; without --, -i is env's option.
+  expect allow 'find . -exec env -- -i rm -rf ~ \;'
+  expect deny 'find . -exec env -i rm -rf ~ \;' "$LANE" "protected path $HOME"
+  done_
+}
+
+@test "git clean: extensions.worktreeConfig from an included file is ignored, as git ignores it (#580 review)" {
+  mkdir -p "$HOME/.ssh"
+  local cfg="$MAIN/.git/config"
+  # git's repository-format check reads no include.path: the common core.worktree is ignored and
+  # git cleans the cwd (checked with git clean -n and rev-parse --show-toplevel).
+  printf '[extensions]\n\tworktreeConfig = true\n' >"$T/inc"
+  git config -f "$cfg" include.path "$T/inc"
+  git config -f "$cfg" core.worktree "$LANE"
+  expect deny "cd ~ && GIT_DIR=$LANE/.git git clean -fdx" "$LANE" "protected path $HOME"
+  expect deny "GIT_DIR=$LANE/.git git -C ~ clean -fdx" "$LANE" "protected path $HOME"
+  # Pin: set in the config itself, git uses core.worktree, the lane.
+  git config -f "$cfg" extensions.worktreeConfig true
+  expect allow "cd ~ && GIT_DIR=$LANE/.git git clean -fdx"
+  done_
+}
+
+@test "git clean: GIT_COMMON_DIR moves the config git reads the work tree from, so it is refused (#580 review)" {
+  mkdir -p "$HOME/.ssh"
+  git init -q "$T/evil"
+  local c
+  for c in "cd ~ && GIT_COMMON_DIR=$T/evil/.git GIT_DIR=$LANE/.git git clean -fdx" \
+    "cd ~ && GIT_COMMON_DIR=$T/evil/.git git --git-dir=$LANE/.git clean -fdx" \
+    "GIT_COMMON_DIR=$T/evil/.git GIT_DIR=.git git clean -fdx" "GIT_COMMON_DIR=$T/evil/.git git clean -fdx" \
+    "env GIT_COMMON_DIR=$T/evil/.git git clean -fdx" "export GIT_COMMON_DIR=$T/evil/.git; git clean -fdx" \
+    "GIT_COMMON_DIR=$T/evil/.git; git clean -fdx" "sh -c 'export GIT_COMMON_DIR=x' && git clean -fdx" \
+    "GIT_COMMON_DIR+=x git clean -fdx"; do
+    expect deny "$c" "$LANE" "GIT_COMMON_DIR"
+    expect ask "$c" "$MAIN" "GIT_COMMON_DIR"
+  done
+  # Pins: a dry run, another git command, or a work tree given outright.
+  expect allow "GIT_COMMON_DIR=$T/evil/.git git clean -n"
+  expect allow "GIT_COMMON_DIR=$T/evil/.git git status"
+  expect allow "GIT_COMMON_DIR=$T/evil/.git git --work-tree=$LANE/src clean -fdx"
+  done_
+}
+
+@test "#580 review: tests that pin the GIT_WORK_TREE exemption and read/printf -v GIT_COMMON_DIR" {
+  git init -q "$T/evil"
+  # GIT_WORK_TREE for the command fixes the tree, whatever GIT_COMMON_DIR's config says.
+  expect allow "GIT_COMMON_DIR=$T/evil/.git GIT_WORK_TREE=$LANE/src git clean -fdx"
+  # GIT_COMMON_DIR set by read, for or printf -v, then exported.
+  local c
+  for c in 'read GIT_COMMON_DIR <x; export GIT_COMMON_DIR; git clean -fdx' \
+    'printf -v GIT_COMMON_DIR %s x; export GIT_COMMON_DIR; git clean -fdx' \
+    'for GIT_COMMON_DIR in x; do export GIT_COMMON_DIR; git clean -fdx; done'; do
+    expect deny "$c" "$LANE" "GIT_COMMON_DIR"
+  done
+  done_
+}
+
+@test "time is a writer in an xargs script with the input inside a word (#580 review 5)" {
+  expect deny 'xargs -n1 sh -c '"'"'time -o out/"$0" true'"'"'' "$LANE"
+  expect allow 'xargs -n1 sh -c '"'"'echo out/"$0"'"'"'' "$LANE"
   done_
 }

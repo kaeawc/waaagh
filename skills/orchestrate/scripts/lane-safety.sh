@@ -41,7 +41,9 @@
 #   a cluster ending in one: sudo -Eu X, time -o F, arch -arch X) and a `--`, is skipped, at the top
 #   level and after xargs too; an option the hook does not list fails closed (asked, denied in a
 #   lane), and env -S/-C (a command line in one string, another directory) is asked (denied in a
-#   lane at the top level). A wrapper's --help or --version runs nothing: allowed (#580). time's
+#   lane at the top level). A wrapper or xargs named by its path (/usr/bin/env, ./x/../usr/bin/nice)
+#   is the bare name (#580 review). A wrapper's --help or --version runs nothing: allowed (#580);
+#   after env's `--` no word is an option (`env -- --help` runs a program named --help). time's
 #   -o F (-oF, --output[=]F) is judged as a write of F; under -exec a {} in F, or a relative F
 #   under -execdir, is refused (#580).
 #   Only find's own expression counts for -delete. A start find surely does not yield itself
@@ -56,20 +58,30 @@
 #   rmdir (each parent too with -p) and shred -u are judged as rm without -r, shred's files also as
 #   writes; rsync --delete as rm -r DEST/* (a local DEST); git clean (not -n) as rm -r DIR/* (the
 #   cwd, -C, --work-tree or GIT_WORK_TREE set for the command, a git dir's core.worktree, else the
-#   cwd; a gitfile followed one hop, a linked worktree's git dir by its commondir's config and
-#   config.worktree, so GIT_DIR=.git in a lane worktree cleans the lane, #580; a git dir the hook
+#   cwd; a gitfile followed one hop; a linked worktree's git dir ignores its commondir config's
+#   core.worktree, and its config.worktree, unless extensions.worktreeConfig is set (in that config,
+#   not an included one, which git ignores; git cleans the
+#   cwd then: each found is judged as well), so GIT_DIR=.git in a lane worktree cleans the lane and
+#   `cd ~ && GIT_DIR=LANE/.git git clean` cleans ~, #580; a git dir the hook
 #   cannot spell out or read is refused) and each pathspec as rm -r, one naming the lane root as
 #   ROOT/* (`git -C src clean -- ..`, #580). GIT_WORK_TREE / GIT_DIR exported or assigned earlier on
 #   the same line (export, declare -x, an assignment alone; in sh -c or eval too) are judged as
 #   well as the command without them; one the hook cannot spell out or follow (+=, read, for) is
-#   refused; one exported before the command is not visible to the hook (#580). Under xargs,
+#   refused, as is GIT_WORK_TREE+= / GIT_DIR+= for a command; one exported before the command is
+#   not visible to the hook (#580). GIT_COMMON_DIR for the command or earlier on the line (git reads
+#   the work tree's config from it) is refused without --work-tree / GIT_WORK_TREE (#580 review). Under xargs,
 #   rmdir, shred and rsync --delete are asked (denied in a lane), as xargs rm is; tee, truncate and
 #   dd are refused in a lane; sh -c whose script deletes or moves (rm, unlink, rmdir, mv, rsync,
 #   shred) and refers to its input ($..., the -I/-i/--replace string) is asked (denied in a lane),
 #   and any other write or deletion in it reaching the input (find {} -delete, truncate "$1", cp x
-#   {}.bak) is judged with the input read as a path the hook cannot know: deletions asked, writes
-#   refused in a lane; a script that writes or deletes and passes the input on through another
-#   expansion, or a replace string that could be part of its words (-I f), is refused (#580).
+#   {}) is judged with the input read as a path the hook cannot know: deletions asked, writes
+#   refused in a lane. A script holding the input anywhere but as a whole word (out/"$0", "src/$1",
+#   {}.bak, \$0, a nested string, beside $(...), ${...}, a heredoc or $'...') that may write (any
+#   writing tool, interpreter, shell, eval, find -delete/-exec, a git that rewrites a tree, GIT_*,
+#   a redirect to a file, a function; a token scan of the whole script) is refused (#580 review);
+#   one that may not is judged as written (`echo "== {} =="; git -C src/{} log`). A script that may
+#   write and passes the input on through another expansion, or a replace string that could be part
+#   of its words (-I f), is refused (#580).
 #   stdbuf and ionice are skipped as wrappers.
 #   On a case-insensitive filesystem the protected and forbidden roots match in any case
 #   (`rm -r ~/.GRADLE`, #467): WAAAGH_LANE_CASEFOLD=yes|no, default yes when $OSTYPE is macOS or a
@@ -1312,6 +1324,11 @@ git_clean() {
     [[ -z "$t" ]] || ps+=("$t")
   done
   [[ $dry == no ]] || return 0
+  # GIT_COMMON_DIR (for the command, or set earlier on the line) makes git read the common config,
+  # its extensions.worktreeConfig and core.worktree, from another directory (#580 review).
+  # A work tree given outright still decides (--work-tree, GIT_WORK_TREE for the command).
+  v=${gcom:-$env_gcom}
+  if [[ -n "$v" && $wt == no && -z "${gwt:-}" ]]; then glob_refuse "git clean ($v)" "GIT_COMMON_DIR moves the config that names the work tree git cleans; unset it, or give --work-tree a literal path"; return 0; fi
   # The work wts it may clean: --work-tree; else GIT_WORK_TREE for the command; else each earlier
   # GIT_WORK_TREE on the line and the git dir's (each git dir: for the command, or each earlier one
   # and none). A relative work tree is read after -C, as git does.
@@ -1344,14 +1361,16 @@ git_clean() {
 gc_rel() { if [[ "$1" == /* || -z "$w" ]]; then printf '%s\n' "$1"; else printf '%s\n' "$w/$1"; fi; }
 # gc_tree GD: sets gcts to the work trees git clean cleans with git dir GD (relative to w, the -C
 # dir; none: the cwd) and no work tree given: its core.worktree (relative to the git dir), else w.
-# A gitfile (`gitdir: PATH`, as a linked worktree's .git) is followed one hop (#580); a linked
-# worktree's git dir reads its commondir's config, and its config.worktree too (both judged, and w
-# as well when only the latter sets one). Returns 1 when GD cannot be spelled out or read: a
-# variable, no config yet (one written earlier on the same line), an unreadable or unparsable
-# config, a gitfile to another gitfile.
+# A gitfile (`gitdir: PATH`, as a linked worktree's .git) is followed one hop (#580). A linked
+# worktree's git dir (one with a commondir) ignores the common config's core.worktree unless that
+# config sets extensions.worktreeConfig, which also lets its config.worktree set one; checked with
+# git 2.54. Each core.worktree found is judged, and w as well unless git surely uses one: the
+# main git dir's config, or with extensions.worktreeConfig. Returns 1 when GD cannot be spelled
+# out or read: a variable, no config yet (one written earlier on the same line), an unreadable or
+# unparsable config, a gitfile to another gitfile.
 gcts=()
 gc_tree() {
-  local gd=$1 cw l cm f rc v found=no
+  local gd=$1 cw l cm f rc v ext=no linked=no found=no
   gcts=("$w")
   [[ -n "$gd" ]] || return 0
   gcts=()
@@ -1368,11 +1387,17 @@ gc_tree() {
   [[ -d "$cw" ]] || return 1
   f="$cw/config"
   if [[ -f "$cw/commondir" ]]; then
-    cm=""
+    cm="" linked=yes
     IFS= read -r cm 2>/dev/null <"$cw/commondir" || [[ -n "$cm" ]] || return 1
     [[ "$cm" == /* ]] || cm="$cw/$cm"
     f="$cm/config"
   fi
+  [[ -f "$f" && -r "$f" ]] || return 1
+  rc=0
+  # Without --includes: git's repository-format check reads no include.path (#580 review).
+  v=$(git config -f "$f" --type=bool extensions.worktreeConfig 2>/dev/null) || rc=$?
+  ((rc <= 1)) || return 1
+  [[ "$v" != true ]] || ext=yes
   for f in "$f" "$cw/config.worktree"; do
     [[ "$f" != */config.worktree || -e "$f" ]] || continue
     [[ -f "$f" && -r "$f" ]] || return 1
@@ -1382,7 +1407,8 @@ gc_tree() {
     if ((rc == 0)) && [[ -n "$v" ]]; then
       [[ "$v" == /* ]] || v="$gd/$v"
       gcts+=("$v")
-      [[ "$f" == */config.worktree ]] || found=yes
+      # Git surely uses it: the main git dir's own config, or any with extensions.worktreeConfig.
+      if [[ $ext == yes ]] || [[ $linked == no && "$f" != */config.worktree ]]; then found=yes; fi
     fi
   done
   [[ $found == yes ]] || gcts+=("$w")
@@ -1392,7 +1418,7 @@ gc_tree() {
 # recorded for git clean (env_gwt, env_gdir), the value as written. One the hook cannot follow (`+=`,
 # read, for, getopts, printf -v...) sets env_gbad. A variable inherited from before the command is
 # not visible to the hook (#580).
-env_gwt=() env_gdir=() env_gbad=""
+env_gwt=() env_gdir=() env_gbad="" env_gcom=""
 git_env_note() {
   local c=$1 w; shift
   for w in "$@"; do
@@ -1401,6 +1427,8 @@ git_env_note() {
       GIT_DIR=*) env_gdir+=("${w#*=}") ;;
       GIT_WORK_TREE+=* | GIT_DIR+=*) env_gbad=$w ;;
       GIT_WORK_TREE | GIT_DIR) case "$c" in export | declare | typeset | local | readonly | unset) ;; *) env_gbad="$c $w" ;; esac ;;
+      GIT_COMMON_DIR=* | GIT_COMMON_DIR+=*) env_gcom=$w ;;
+      GIT_COMMON_DIR) case "$c" in export | declare | typeset | local | readonly | unset) ;; *) env_gcom="$c $w" ;; esac ;;
     esac
   done
 }
@@ -1570,7 +1598,7 @@ analyze() {
   # A bash -c or eval body arrives with its quoted characters marked: the shell reads it afresh.
   unmark "$text"; text=$um
   if ((depth == 0)); then
-    vars_text=$text var_names=() var_vals=() env_gwt=() env_gdir=() env_gbad=""
+    vars_text=$text var_names=() var_vals=() env_gwt=() env_gdir=() env_gbad="" env_gcom=""
     local o1='$(' o2='<(' o3='>('
     t=${text//"$o1"/}; t=${t//"$o2"/}; t=${t//"$o3"/}
     [[ "$t" == *'('* ]] || straight=yes
@@ -1756,16 +1784,78 @@ re_take='(^|[^A-Za-z0-9_.-])g?(rm|unlink|rmdir|mv|rsync|shred)($|[^A-Za-z0-9_.-]
 re_write='(^|[^A-Za-z0-9_.-])g?(cp|ln|install|tee|touch|truncate|mkdir|dd|shred)($|[^A-Za-z0-9_.-])|(^|[^A-Za-z0-9_.-])g?(sed|perl)[[:space:]]([^;&|]*[[:space:]])?(-[A-Za-z]*i|--in-place)|>'
 # re_find: a script runs find (or git), which can delete (-delete, -exec rm, git clean).
 re_find='(^|[^A-Za-z0-9_.-])g?find($|[^A-Za-z0-9_.-])'
-re_git='(^|[^A-Za-z0-9_.-])git($|[^A-Za-z0-9_.-])'
 # xargs_sh TEXT: the script of `xargs ... sh -c TEXT` (#580), from analyze_simple (dynamic scope:
 # xrepl base depth). Each reference to xargs's input (the -I/-i/--replace string; $0-$9, ${N}, $@,
 # $*) is spelled xin, a path that is no path, and the script judged as sh -c alone judges it: a
 # write or deletion that reaches xin (`find {} -delete`, `truncate -s0 "$1"`, `cp x {}`, `cd "$1" &&
-# find . -delete`) is refused by judge_write / judge_delete. A script that writes, deletes or runs
-# find or git and passes its input on through another expansion (a for loop's variable, ${1%.c},
-# $(...)), or whose replace string could be read as part of a command (anything but upper-case
-# letters, digits and {}%@+:,./_), is refused unjudged: asked, denied in a lane.
+# find . -delete`) is refused by judge_write / judge_delete. A script that may write (xin_mayw) and
+# holds the input other than as a whole word (xin_inword) or passes it on through another
+# expansion (a for loop's variable, ${1%.c}, $(...)), or whose replace string could be read as part
+# of a command (anything but upper-case letters, digits and {}%@+:,./_), is refused unjudged:
+# asked, denied in a lane (#580 review).
 xin=/XARGS-INPUT
+# xin_inword TEXT: TEXT (xin spelled in) holds xin other than as a whole shell word (`xin`,
+# `"xin"`, `'xin'`): inside a longer word (`out/"$0"`, `{}.bak`, `x"$0"`), escaped (`\$0`, `a\ {}`),
+# inside a quoted string with other words (`bash -c "find $0 -delete"`, `echo "{} $(date)"`), or
+# anywhere in a script with a heredoc or here-string (<<), whose body a word scan cannot follow. A
+# comment is skipped, as the shell skips it. $(, ${, $' and backquotes, whose quoting nests, are
+# left to xargs_sh's expansion check. A quoted newline arrives as \035 (tokenize): a newline here.
+# One awk pass over the characters: linear (#580 review).
+xin_inword() {
+  [[ "$1" == *"$xin"* ]] || return 1
+  # awk reads it as one record: a \001 in it would split it, so it fails closed.
+  [[ "$1" != *'<<'* && "$1" != *$'\001'* ]] || return 0
+  LC_ALL=C awk -v X="$xin" 'BEGIN { RS = "\001"; q = sprintf("%c", 39) }
+    function done_(e) { if (st) { w = substr($0, st, e - st); st = 0
+        if (index(w, X) && w != X && w != "\"" X "\"" && w != q X q) { bad = 1 } } }
+    { n = split($0, c, ""); st = 0; s = ""
+      for (i = 1; i <= n; i++) { ch = c[i]
+        if (s == q) { if (ch == q) s = ""; continue }
+        if (ch == "\\") { if (!st) st = i; i++; continue }
+        if (s == "\"") { if (ch == "\"") s = ""; continue }
+        if (ch ~ /[ \t\n\035;&|()<>]/) { done_(i); continue }
+        if (ch == "#" && !st) { while (i < n && c[i + 1] !~ /[\n\035]/) i++; continue }
+        if (!st) st = i
+        if (ch == q || ch == "\"") s = ch
+      }
+      done_(n + 1) }
+    END { exit bad ? 0 : 1 }' <<<"$1"
+}
+# xin_mayw TEXT: the script TEXT may write or delete, by a token scan independent of command
+# position (#580 review): its quotes and backslashes dropped, split at blanks, operators, =, a
+# backquote, braces and commas, each token's last path part is a writing or deleting tool, an
+# interpreter, a shell, eval, exec, source (or `.` as a command), xargs or function; or find with
+# -delete, -exec, -ok or -fprint; or git with a subcommand that rewrites a tree or writes a file;
+# or a GIT_* token; or a redirect to anything but /dev/null or an fd (`>&2`, `2>&1`); or a
+# `name()` definition. Fails closed: `sed` and `awk` count whatever their script. \035 (a quoted
+# newline, tokenize) is a newline.
+xin_mayw() {
+  [[ "$1" != *$'\001'* ]] || return 0
+  LC_ALL=C awk 'BEGIN { RS = "\001"
+      split("rm rmdir unlink mv cp ln install dd tee truncate shred rsync mkfifo mknod link chmod chown chgrp chflags touch tar bsdtar unzip ditto cpio pax curl wget sort patch split csplit gzip gunzip bzip2 bunzip2 xz unxz zstd zip mktemp ed ex vi vim nvim emacs scp sftp srm sed perl python python2 python3 ruby node nodejs deno bun php lua tclsh expect pwsh osascript awk mawk nawk sh bash zsh dash ksh mksh fish csh tcsh busybox toybox eval exec source xargs time function", t1, " ")
+      for (k in t1) W[t1[k]] = 1
+      split("-delete -exec -execdir -ok -okdir -fprint -fprint0 -fprintf -fls", t2, " ")
+      for (k in t2) F[t2[k]] = 1
+      split("clean reset checkout restore stash switch rm mv apply am rebase merge pull worktree clone init archive format-patch bundle config notes update-ref update-index read-tree checkout-index cherry-pick revert submodule sparse-checkout filter-branch gc prune --output", t3, " ")
+      for (k in t3) G[t3[k]] = 1 }
+    { s = $0; gsub(/["\047\\]/, "", s)
+      if (s ~ /[A-Za-z_][A-Za-z0-9_.:-]*[ \t]*\([ \t]*\)/) exit 0
+      if (s ~ /(^|[;&|(){}`\n\035]|then|do|else)[ \t]*\.[ \t\n\035]/) exit 0
+      r = s
+      gsub(/(&|[0-9]*)>>?\|?[ \t]*\/dev\/(null|stdout|stderr)([ \t\n\035;&|)]|$)/, " ", r)
+      gsub(/[0-9]*>&([0-9]+-?|-)/, " ", r)
+      if (index(r, ">")) exit 0
+      n = split(s, tk, /[ \t\n\035;&|()<>=`{},]+/)
+      for (i = 1; i <= n; i++) { t = tk[i]; sub(/.*\//, "", t)
+        if (t ~ /^GIT_/) exit 0
+        if (t in W || (t ~ /^g/ && substr(t, 2) in W)) exit 0
+        if (t == "find" || t == "gfind") fd = 1
+        if (t in F) fa = 1
+        if (t == "git") gt = 1
+        if (t in G) ga = 1 }
+      if ((fd && fa) || (gt && ga)) exit 0
+      exit 1 }' <<<"$1"
+}
 xargs_sh() {
   local t=$1 k v
   [[ "$t" == *'$'* || ( -n "$xrepl" && "$t" == *"$xrepl"* ) ]] || return 1
@@ -1777,9 +1867,15 @@ xargs_sh() {
   fi
   for ((k = 9; k >= 0; k--)); do t=${t//"\${$k}"/$xin} t=${t//"\$$k"/$xin}; done
   t=${t//'${@}'/$xin} t=${t//'${*}'/$xin} t=${t//'$@'/$xin} t=${t//'$*'/$xin}
+  # The input anywhere but as a whole word, in a script that may write: refused (#580 review).
+  local mw=no
+  if xin_mayw "$1"; then mw=yes; fi
+  if [[ $mw == yes ]] && xin_inword "$t"; then
+    glob_refuse "xargs sh -c" "its script holds xargs's input inside a longer word (out/\"\$0\", src/{}, an escaped \\\$0, a nested string) and may delete or write, a path the hook cannot spell out; pass the input as a whole word"; return 0
+  fi
   v=$t
   for k in '$HOME' '${HOME}' '$PWD' '${PWD}' '$TMPDIR' '${TMPDIR}' '$#' '${#}' '$?' '$$' '$!' '$-'; do v=${v//"$k"/}; done
-  if [[ "$v" == *'$'* || "$v" == *'`'* ]] && [[ "$1" =~ $re_take || "$1" =~ $re_write || "$1" =~ $re_find || "$1" =~ $re_git ]]; then
+  if [[ $mw == yes ]] && [[ "$v" == *'$'* || "$v" == *'`'* ]]; then
     glob_refuse "xargs sh -c" "its script passes xargs's input on through an expansion the hook cannot follow (a for loop's variable, \${1%...}, \$(...)); list the paths and name them"; return 0
   fi
   analyze "$t" "$base" $((depth + 1))
@@ -2193,16 +2289,17 @@ wrap_spec() {
 # NAME=VALUE words are the caller's). Returns 1 for an option wrap_spec does not list (wbad: the
 # word; its value, if it takes one, could be read as the command: fails closed), 2 for env -S/-C,
 # 3 for --help or --version, which make the wrapper print and exit, running nothing (#580). wout:
-# the files time's -o/--output names, which it writes (#580).
-wn=0 wbad="" wout=()
+# the files time's -o/--output names, which it writes (#580). wdd: yes when its options end at
+# `--`, after which no word is an option: `env -- --help` runs a program named --help.
+wn=0 wbad="" wout=() wdd=no
 wrap_opts() {
   local w=${1##*/} t o ch n=0 wo=no; shift
-  wn=0 wbad="" wout=()
+  wn=0 wbad="" wout=() wdd=no
   wrap_spec "$w"
   while (($#)); do
     t=$1 o=""
     case "$t" in
-      --) wn=$((n + 1)); return 0 ;;
+      --) wn=$((n + 1)) wdd=yes; return 0 ;;
       -) [[ $w == env ]] || break ;;
       --?*)
         o=${t#--}
@@ -2270,7 +2367,7 @@ find_excl() {
 
 analyze_simple() {
   local term=$1 base=$2 depth=$3; shift 3
-  local args=() t i v wrc gwt="" gdir="" via_xargs=no xrepl="" silenced=no nredir=0 only_err=no kill_quiet=no kill_literal=no filered=no stop_named=no
+  local args=() t i v wrc gwt="" gdir="" gcom="" gplus="" via_xargs=no xrepl="" silenced=no nredir=0 only_err=no kill_quiet=no kill_literal=no filered=no stop_named=no
   # split redirections from words
   while (($#)); do
     t=$1; shift
@@ -2296,12 +2393,22 @@ analyze_simple() {
   i=0
   while ((i < ${#args[@]})); do
     t=${args[i]}
+    # A wrapper or xargs named by its path (/usr/bin/env, ./x/../usr/bin/nice) is that wrapper.
+    [[ "$t" =~ ^[A-Za-z_][A-Za-z0-9_]*\+?= || "$t" != */* ]] || t=${t##*/}
     case "$t" in
       [A-Za-z_]*=*)
         # NAME+=VALUE appends, an assignment too (#580).
         [[ "${t%%=*}" =~ ^[A-Za-z_][A-Za-z0-9_]*\+?$ ]] || break
         # GIT_WORK_TREE / GIT_DIR set for the command: git clean cleans there (#566).
-        case "$t" in GIT_WORK_TREE=*) gwt=${t#*=} ;; GIT_DIR=*) gdir=${t#*=} ;; esac
+        case "$t" in
+          GIT_WORK_TREE=*) gwt=${t#*=} ;;
+          GIT_DIR=*) gdir=${t#*=} ;;
+          # += for a command appends to a value inherited from before the line, which the hook
+          # cannot see (#580 review); alone, it is noted for a later git clean (git_env_note).
+          GIT_WORK_TREE+=* | GIT_DIR+=*) gplus=$t ;;
+          # GIT_COMMON_DIR moves the config git reads core.worktree from: git clean refuses it.
+          GIT_COMMON_DIR=* | GIT_COMMON_DIR+=*) gcom=$t ;;
+        esac
         ((i += 1)) ;;
       builtin | noglob) ((i += 1)) ;;
       # A wrapper's options and their values (wrap_opts, #566); an option it does not list fails
@@ -2322,10 +2429,16 @@ analyze_simple() {
           [[ "$t" != *timeout ]] || ((i += 1))
           [[ "$t" == env ]] || break
           while ((i < ${#args[@]})) && [[ "${args[i]}" == *=* ]]; do
-            case "${args[i]}" in GIT_WORK_TREE=*) gwt=${args[i]#*=} ;; GIT_DIR=*) gdir=${args[i]#*=} ;; esac
+            case "${args[i]}" in
+              GIT_WORK_TREE=*) gwt=${args[i]#*=} ;;
+              GIT_DIR=*) gdir=${args[i]#*=} ;;
+              GIT_WORK_TREE+=* | GIT_DIR+=*) glob_refuse "env ${args[i]}" "it appends to a GIT_WORK_TREE or GIT_DIR the hook cannot see, so it cannot tell which work tree git uses; set it with ="; return 0 ;;
+              GIT_COMMON_DIR=* | GIT_COMMON_DIR+=*) gcom=${args[i]} ;;
+            esac
             ((i += 1))
           done
-          [[ "${args[i]:-}" == -?* ]] || break
+          # After env's `--` a word starting with - is the command (`env -- --help`, #580 review).
+          [[ $wdd == no && "${args[i]:-}" == -?* ]] || break
           ((i -= 1))
         done ;;
       # A multi-call binary runs its first argument as that tool (`busybox ln`, `toybox rm`, #389).
@@ -2349,6 +2462,9 @@ analyze_simple() {
       *) break ;;
     esac
   done
+  if [[ -n "$gplus" ]] && ((i < ${#args[@]})); then
+    glob_refuse "$gplus" "it appends to a GIT_WORK_TREE or GIT_DIR the hook cannot see, so it cannot tell which work tree git uses; set it with ="; return 0
+  fi
   if ((i == ${#args[@]})); then
     # Assignments only: record the literal ones (subst_var). They change no file (#385).
     [[ $filered == yes ]] || calm=yes
@@ -2700,7 +2816,7 @@ analyze_simple() {
               if [[ "$xw" == env ]]; then
                 while ((xi < n)) && [[ "${a[xi]}" == *=* ]]; do xi=$((xi + 1)); done
                 # Options again after NAME=VALUE words, as at the top level.
-                if [[ "${a[xi]:-}" == -?* ]]; then xi=$((xi - 1)) xw=env; continue; fi
+                if [[ $wdd == no && "${a[xi]:-}" == -?* ]]; then xi=$((xi - 1)) xw=env; continue; fi
               fi ;;
             *) break ;;
           esac
@@ -3245,12 +3361,14 @@ analyze_simple() {
 if [[ "${WAAAGH_LANE_SAFETY_TEST_STALL:-}" =~ ^[0-9]$ ]]; then
   while ((SECONDS < WAAAGH_LANE_SAFETY_TEST_STALL)); do :; done
 fi
-# The tokenizer marks quoted characters with the bytes \021-\031 (and a zsh range with \032), so a command that already holds
-# one could forge a mark (an unquoted `#` read as a comment hides the rest of the line). No real
+# The tokenizer marks quoted characters with the bytes \021-\031 (and a zsh range with \032), a
+# quoted newline with \035, and uses \001, \002, \036 and \037 as internal separators, so a command
+# that already holds one could forge a mark or a word break (an unquoted `#` read as a comment hides
+# the rest of the line; a raw \035 splits `out/\035"$0"` into two words, #580 review 5). No real
 # command needs them: refuse it.
-mark_re=$'[\021-\032]'
+mark_re=$'[\001\002\021-\032\035-\037]'
 if [[ "$tool" == Bash && "$cmd" =~ $mark_re ]]; then
-  deny "the command holds control characters (\\021-\\032) the check cannot judge; remove them"
+  deny "the command holds control characters (\\001, \\002, \\021-\\032, \\035-\\037) the check cannot judge; remove them"
 elif [[ "$tool" == Bash ]]; then
   # CDPATH set in the environment, or set anywhere in the command (CDPATH=, export, zsh cdpath=( )).
   [[ -z "${CDPATH:-}" ]] || cdpath=yes
