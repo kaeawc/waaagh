@@ -134,20 +134,72 @@ unregister_lane() { rm -f "$ORCHESTRATE_STATE_DIR/o__r/lanes.tsv"; }
   done_
 }
 
-@test "sudo/doas, env, nice, timeout, stdbuf and ionice options are skipped to find the command (#566)" {
+@test "sudo/doas, env, nice, timeout, stdbuf, ionice, command, time, caffeinate, arch and sandbox-exec options are skipped to find the command (#566)" {
   expect_each_denied 'sudo' 'sudo -u root' 'sudo -g wheel' 'sudo -C 5' 'sudo -h host' 'sudo -p pw:' 'sudo -E -H' \
     'sudo -n -u root -g wheel' 'doas -u root' \
-    'env' 'env FOO=1' 'env -i' 'env -u FOO' 'env -C /' 'env -S x' 'env -i -u FOO BAR=1' \
+    'env' 'env FOO=1' 'env -i' 'env -u FOO' 'env -i -u FOO BAR=1' \
     'nice' 'nice -n 5' 'nice -5' 'nice -n 5 nohup' \
     'timeout 5' 'timeout -s KILL 5' 'timeout -k 1 5' 'timeout --preserve-status 5' 'timeout -s TERM -k 2 10' \
     'gtimeout 5' 'sudo -u root env -u X timeout -k 1 5 nice -n 2' \
-    'stdbuf -o0' 'stdbuf -i 0 -e L' 'gstdbuf -oL' 'ionice -c 3 -n 7' 'ionice -c3 -t'
+    'stdbuf -o0' 'stdbuf -i 0 -e L' 'gstdbuf -oL' 'ionice -c 3 -n 7' 'ionice -c3 -t' \
+    'command -p' 'time -p' 'caffeinate -i' 'caffeinate -w 1' 'caffeinate -t 5 -i' \
+    'nice --adjustment=5' 'nice --adjustment 5' 'nice -n 5' 'nice -n5' \
+    'timeout --signal KILL 5' 'timeout --signal=KILL 5' 'timeout -s KILL 5' 'timeout -k 3 5' 'timeout --kill-after 3 5' \
+    'sudo --user x' 'sudo -u x' 'sudo --group g -u x' 'sudo -- ' 'env -i' 'env VAR=x' 'env -i VAR=x' 'env --unset X' \
+    'busybox' 'toybox' 'arch -arm64' 'sandbox-exec -n no-network' 'chronic'
   expect deny  'sudo -u root rm -rf ~' "$MAIN" "protected path $HOME"
   expect deny  'sudo -u root killall Simulator' "$MAIN" "never quit Simulator.app"
   expect deny  'env -u X sed -i s/a/b/ ../main/f' "$LANE" "sed -i ../main/f"
   # A wrapper with nothing after it: nothing to judge.
   expect allow 'sudo -u root' "$MAIN"
   expect allow 'timeout 5' "$MAIN"
+  done_
+}
+
+@test "wrapper option clusters, value options and a -- stop are skipped; an unknown option fails closed (#566 review 2)" {
+  # A cluster ending in a value option takes the next word; value options of time, arch, stdbuf,
+  # ionice, exec, sudo, sandbox-exec; long options given as two words; the -- stop.
+  expect_each_denied 'sudo -Eu x' 'sudo -nu x' 'sudo -nEg wheel' 'time -o f' 'time -po f' 'time --output f' \
+    'time -f %e' 'time --format %e' 'arch -arch arm64' 'arch -e A=b' 'arch -d A' 'arch -x86_64 -arch arm64' \
+    'stdbuf --output L' 'stdbuf --input 0 --error L' 'stdbuf --output=L' 'ionice --class 3' 'ionice --classdata 7 -c 2' \
+    'exec -a name' 'exec -c' 'exec -cl' 'exec -la name' 'nohup --' 'nice --' 'nice -n 5 --' 'timeout -- 5' \
+    'caffeinate -i --' 'chronic -e --' 'command -p --' 'env -i --' 'env -- A=b' 'env --unset=X' \
+    'sudo -D /tmp' 'sudo -R /' 'sudo -T 5' 'sudo -r role' 'sudo -t type' 'sudo -U u' 'sudo -h host' \
+    'sudo --host h' 'sudo --prompt p' 'sudo --chdir /' 'sudo --chroot /' 'sudo --close-from 3' 'sudo --role r' \
+    'sudo --type t' 'sudo --other-user u' 'sudo --command-timeout 5' 'sudo --preserve-env=PATH' 'sudo --login' \
+    'sandbox-exec -f p.sb' 'sandbox-exec -p x' 'sandbox-exec -D K=V -f p.sb' 'doas -n -u root' 'doas -u root --'
+  # An option the hook does not know: its value could be read as the command. Asked outside a lane,
+  # denied in one, at the top level and after xargs.
+  expect ask   'sudo -X x rm -rf ~/.ssh' "$MAIN" "sudo -X: an option the hook does not know"
+  expect ask   'sudo -Ez x rm -rf ~/.ssh' "$MAIN" "sudo -Ez: an option the hook does not know"
+  expect ask   'nice --frob 5 rm -rf ~/.ssh' "$MAIN" "nice --frob: an option the hook does not know"
+  expect ask   'timeout --frob 5 rm -rf ~/.ssh' "$MAIN" "timeout --frob"
+  expect ask   'nice --frob=5 rm -rf ~/.ssh' "$MAIN" "nice --frob=5: an option the hook does not know"
+  expect ask   'time -Q x rm -rf ~/.ssh' "$MAIN" "time -Q"
+  expect ask   'env -Z x rm -rf ~/.ssh' "$MAIN" "env -Z"
+  expect ask   'ls | xargs -0 sudo -X x rm -rf' "$MAIN" "sudo -X"
+  expect deny  'sudo -X x rm -rf build' "$LANE" "sudo -X: an option the hook does not know"
+  expect deny  'ls | xargs -0 nice --frob 5 rm -rf' "$LANE" "nice --frob"
+  # Decoded under xargs: the command is still xargs rm -r.
+  expect deny  'ls | xargs -0 sudo -Eu x rm -rf' "$MAIN" "xargs rm -r"
+  expect deny  'ls | xargs time -o f rm -rf' "$MAIN" "xargs rm -r"
+  # env -S/--split-string runs a command line from a string, -C/--chdir in another directory: asked
+  # outside a lane, denied in one.
+  expect ask   "env -S 'rm -rf ~/.ssh'" "$MAIN" "env -S: the hook cannot judge the command env runs"
+  expect ask   "env -S'rm -rf ~/.ssh'" "$MAIN" "env -Srm"
+  expect ask   "env --split-string='rm -rf ~/.ssh'" "$MAIN" "env --split-string="
+  expect ask   "env --split-string 'rm -rf ~/.ssh'" "$MAIN" "env --split-string"
+  expect ask   'env -iS x' "$MAIN" "env -iS"
+  expect ask   'env -C / rm -rf ~/.ssh' "$MAIN" "env -C"
+  expect ask   'env --chdir / rm -rf x' "$MAIN" "env --chdir"
+  expect deny  'env --chdir=.. rm -rf lane' "$LANE" "env --chdir=.."
+  expect deny  "nice env -S 'rm -rf x'" "$LANE" "env -S"
+  # Pins: known options and nothing destructive.
+  expect allow 'nice -n 10 make' "$LANE"
+  expect allow 'timeout 60 bats x.bats' "$LANE"
+  expect allow 'sudo -Eu x ls ~' "$MAIN"
+  expect allow 'time -o out/t.txt make' "$LANE"
+  expect allow 'env -i PATH=/usr/bin make' "$LANE"
   done_
 }
 

@@ -657,10 +657,19 @@ decide_as() {
   # A wrapper before the command, in any order: find -exec rm all the same.
   local w
   for w in 'nice' 'nice -n 5' 'nice -5' 'timeout 5' 'timeout -k 1 5' 'sudo' 'sudo -u root' 'doas -u root' \
-    'command' 'nohup' 'time' 'caffeinate' 'stdbuf -o0' 'stdbuf -o 0' 'ionice -c 3' 'ionice -c3 env nice' 'env A=1 nohup'; do
+    'command' 'nohup' 'time' 'caffeinate' 'stdbuf -o0' 'stdbuf -o 0' 'ionice -c 3' 'ionice -c3 env nice' 'env A=1 nohup' \
+    'timeout --signal KILL 5' 'timeout -s KILL -k 1 5' 'nice --adjustment 5' 'nice --adjustment=5' 'sudo --user x' \
+    'caffeinate -w 1' 'caffeinate -i' 'busybox' 'toybox' 'command -p' 'time -p' 'env -i FOO=x' 'arch -arm64' \
+    'sandbox-exec -n no-network' 'chronic' 'sudo -- nice --' 'sudo -Eu x' 'time -o f' 'time -po f' 'arch -arch arm64' \
+    'stdbuf --output L' 'ionice --class 3' 'nohup --' 'env -u X --' 'env A=1 -i' 'env --unset X B=2'; do
     decide "find $HOME/.ssh -exec $w rm {} +" "$MAIN"; denied "find -exec rm $HOME/.ssh/*: protected path"
   done
   decide "find $HOME -exec env -S 'nice rm' {} \;" "$MAIN"; asked "env -S"
+  decide "find $HOME -exec env --split-string='nice rm' {} \;" "$MAIN"; asked "env --split-string="
+  decide "find $HOME -exec nice env -C / rm {} \;" "$MAIN"; asked "env -C"
+  # An option the hook does not know: asked outside a lane, denied in one (#566 review 2).
+  decide "find $HOME/.ssh -exec sudo -X x rm {} +" "$MAIN"; asked "find -exec sudo -X: an option the hook does not know"
+  decide "find $HOME/.ssh -exec nice --frob 5 rm {} +"; denied "find -exec nice --frob: an option the hook does not know"
   # A find run directly: its own starts and -delete, through a link among the matches too.
   decide "find src -maxdepth 0 -exec find ../home -delete \;"; denied "find -delete ../home: protected path $HOME"
   ln -s "$HOME" "$LANE/src/hm"
@@ -705,6 +714,105 @@ decide_as() {
   decide "cd d/hm && find . -delete"; denied "find -delete .: protected path"
   decide "cd d/hm/.ssh && find .. -name id -delete"; denied "protected path"
   decide "cd d && find . -name id -delete"; allowed
+}
+
+@test "find's start relaxation: an operator after the first action, or a -name built from an expansion, judges the start itself (#566 review)" {
+  # An -o, -or, comma, ! or parenthesis anywhere in find's own expression: a later branch can match
+  # the start, and -delete empties it first and then removes it.
+  decide "find $LANE -name '*.orig' -delete -o -delete"; denied "that is the lane worktree itself"
+  decide "find $LANE -name x -exec rm -rf {} + -o -exec rm -rf {} +"; denied "that is the lane worktree itself"
+  decide "find $LANE -name x -delete , -delete"; denied "that is the lane worktree itself"
+  decide "find $LANE -type f -delete -or -delete"; denied "that is the lane worktree itself"
+  decide "find $LANE -name x -delete -o ! -name y -delete"; denied "that is the lane worktree itself"
+  decide "find $LANE -name x -delete -o \( -type d \) -delete"; denied "that is the lane worktree itself"
+  decide "find ../lane -name x -delete -o -delete"; denied "find -delete ../lane: that is the lane worktree itself"
+  mkdir -p "$LANE/src"
+  decide "find src/.. -name x -delete -o -delete"; denied "find -delete src/..: that is the lane worktree itself"
+  decide "find \$WAAAGH_LANE_TEMP -name x -delete -o -delete"; denied "find -delete"
+  # A -name pattern holding $ or a backtick is an expansion the hook cannot read: it may be `*`.
+  decide "find $LANE -name \"\$PAT\" -delete"; denied "that is the lane worktree itself"
+  decide "find $LANE -name \"\${PAT}\" -delete"; denied "that is the lane worktree itself"
+  decide "find $LANE -name \$(echo '*') -delete"; denied "that is the lane worktree itself"
+  decide "find $LANE -name \`echo '*'\` -delete"; denied "that is the lane worktree itself"
+  decide "find $LANE -iname \"x\$PAT\" -exec rm -rf {} +"; denied "that is the lane worktree itself"
+  # -empty can match the start only when the lane is empty, but the hook does not prove it: still
+  # the lane worktree itself (a known false denial; write -mindepth 1).
+  decide "find . -empty -delete"; denied "that is the lane worktree itself"
+  decide "find . -type d -empty -delete"; denied "that is the lane worktree itself"
+  # Pins: a plain chain, an operator only inside an -exec'd command, and -mindepth 1.
+  decide "find $LANE -name '*.orig' -delete"; allowed
+  decide "find $LANE -name x -exec sh -c 'test -f \"\$1\" || true' _ {} \\; -delete"; allowed
+  decide "find . -mindepth 1 -name x -delete -o -delete"; allowed
+  decide "find . -mindepth 1 -type d -empty -delete"; allowed
+}
+
+@test "find's start relaxation: an unquoted * or any ? in a -name pattern is not trusted (#566 review 2)" {
+  # The shell expands an unquoted glob against the cwd first: with a file named `l*` there, `l?`
+  # reaches find as `l*`, which matches the lane itself.
+  decide "touch 'l*' && find $LANE -name l? -delete"; denied "that is the lane worktree itself"
+  decide "find $LANE -name ? -delete"; denied "that is the lane worktree itself"
+  decide "find $LANE -name l* -delete"; denied "that is the lane worktree itself"
+  decide "find $LANE -iname 'L?NE' -exec rm -rf {} +"; denied "that is the lane worktree itself"
+  decide "find . -name x?y -delete"; denied "that is the lane worktree itself"
+  # Brace expansion: {l..l}ane and {,lane} reach find as `lane` (#566 review 3).
+  decide "find $LANE -name {l..l}ane -delete"; denied "that is the lane worktree itself"
+  decide "find $LANE -name {,lane} -delete"; denied "that is the lane worktree itself"
+  # Pins: a quoted or escaped * reaches find as written, and so does a quoted brace.
+  decide "find $LANE -name '*.{c,h}' -delete"; allowed
+  decide "find $LANE -name '*.orig' -delete"; allowed
+  decide "find $LANE -name \"*.orig\" -delete"; allowed
+  decide "find $LANE -name \\*.orig -delete"; allowed
+}
+
+@test "git clean: a git dir the hook cannot spell out or read is refused; --git-dir X, -C and a relative core.worktree (#566 review 2)" {
+  mkdir -p "$T/other/repo" "$LANE/src"
+  git -C "$T/other/repo" init -q
+  git -C "$T/other/repo" config core.worktree "$T/other"
+  local G="$T/other/repo/.git"
+  decide "G=$G; GIT_DIR=\$G git clean -fdx"; denied "git clean (git dir \$G): a git dir the hook cannot spell out or read"
+  decide "GIT_DIR=\$G git clean -fdx"; denied "a git dir the hook cannot spell out or read"
+  decide "git --git-dir=\"\$G\" clean -fdx"; denied "a git dir the hook cannot spell out or read"
+  decide "env GIT_DIR=\$G git clean -fd"; denied "a git dir the hook cannot spell out or read"
+  decide "GIT_DIR=\$G git clean -fdx" "$MAIN"; asked "a git dir the hook cannot spell out or read"
+  # A config written earlier on the same line does not exist yet when the hook reads it.
+  decide "git init -q newr && git -C newr config core.worktree $T/other && GIT_DIR=newr/.git git clean -fdx"; denied "git clean (git dir newr/.git)"
+  # --git-dir as two words; a git dir relative to -C; a core.worktree relative to the git dir.
+  decide "git --git-dir $G clean -fdx"; denied "git clean $T/other/*: outside the lane worktree"
+  decide "git -C $T/other --git-dir=repo/.git clean -fd"; denied "git clean $T/other/*: outside the lane worktree"
+  git init -q "$LANE/src/r2"
+  git -C "$LANE/src/r2" config core.worktree "$T/other"
+  decide "git -C src --git-dir r2/.git clean -fd"; denied "git clean $T/other/*: outside the lane worktree"
+  git -C "$T/other/repo" config core.worktree ../..
+  decide "GIT_DIR=$G git clean -fd"; denied "outside the lane worktree"
+  # A config git cannot parse, a gitfile instead of a git dir, an unreadable config (#566 review 3).
+  mkdir -p "$T/bad"; printf '[core\n' >"$T/bad/config"
+  decide "GIT_DIR=$T/bad git clean -fdx"; denied "a git dir the hook cannot spell out or read"
+  printf 'gitdir: %s\n' "$G" >"$T/gitfile"
+  decide "GIT_DIR=$T/gitfile git clean -fdx"; denied "a git dir the hook cannot spell out or read"
+  mkdir -p "$T/locked"; : >"$T/locked/config"; chmod 000 "$T/locked/config"
+  decide "GIT_DIR=$T/locked git clean -fdx"; denied "a git dir the hook cannot spell out or read"
+  chmod 644 "$T/locked/config"
+  # Pins: a dry run, a git dir with no core.worktree (the cwd), and an explicit work tree.
+  decide "GIT_DIR=\$G git clean -n"; allowed
+  decide "GIT_DIR=$MAIN/.git git clean -fdx"; allowed
+  decide "GIT_DIR=\$G git --work-tree=src clean -fdx"; allowed
+}
+
+@test "git clean with GIT_WORK_TREE or GIT_DIR set for the command cleans there (#566 review)" {
+  mkdir -p "$T/other/repo" "$LANE/src"
+  git -C "$T/other/repo" init -q
+  git -C "$T/other/repo" config core.worktree "$T/other"
+  decide "GIT_WORK_TREE=$T/other git clean -fdx"; denied "git clean $T/other/*: outside the lane worktree"
+  decide "env GIT_WORK_TREE=$T/other git clean -fdx"; denied "git clean $T/other/*: outside the lane worktree"
+  decide "env -i GIT_DIR=x GIT_WORK_TREE=$HOME git clean -fd" "$MAIN"; denied "git clean $HOME/*: protected path"
+  decide "GIT_WORK_TREE=../../main git -C src clean -fdx -- x"; denied "outside the lane worktree"
+  # A git dir whose config sets core.worktree cleans that work tree.
+  decide "GIT_DIR=$T/other/repo/.git git clean -fdx"; denied "git clean $T/other/*: outside the lane worktree"
+  decide "git --git-dir=$T/other/repo/.git clean -fdx"; denied "git clean $T/other/*: outside the lane worktree"
+  # Pins: a work tree inside the lane, --work-tree on the command line wins, and a dry run.
+  decide "GIT_WORK_TREE=src git clean -fdx"; allowed
+  decide "GIT_WORK_TREE=$T/other git --work-tree=src clean -fdx"; allowed
+  decide "GIT_WORK_TREE=$T/other git clean -n"; allowed
 }
 
 @test "rmdir, shred, rsync --delete and git clean are judged as deletions; xargs hides their paths (#566)" {

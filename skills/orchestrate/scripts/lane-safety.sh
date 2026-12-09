@@ -36,15 +36,24 @@
 #   each symlink among the matches when it writes or deletes (sed/perl -i, git clean, an inner find's
 #   -delete or -exec); under -execdir/-okdir such a command's relative words, and git clean, are
 #   refused. A wrapper before the -exec'd command (nice, timeout, sudo, doas, command, nohup, time,
-#   caffeinate, stdbuf, ionice, env) is skipped. Only find's own expression counts for -delete. A start find surely does not yield
-#   itself (-mindepth >= 1; or, in a plain chain of tests before the first action, a -name/-iname
-#   pattern without [ or \ that cannot match its last part, or a -type without d on a directory) is
-#   judged by its contents (START/*) for -delete and -exec rm/mv, not as itself
-#   (`find . -name '*.orig' -delete`). A deletion of . or .. is judged through the cwd's symlinks,
-#   as the shell's cwd is physical (`cd LINK && find . -delete`).
+#   caffeinate, stdbuf, ionice, arch, sandbox-exec, chronic, busybox, toybox, env; exec and nohup at
+#   the top level), with its options and their values (--adjustment N, --signal X, --user X, -w PID,
+#   a cluster ending in one: sudo -Eu X, time -o F, arch -arch X) and a `--`, is skipped, at the top
+#   level and after xargs too; an option the hook does not list fails closed (asked, denied in a
+#   lane), and env -S/-C (a command line in one string, another directory) is asked (denied in a
+#   lane at the top level).
+#   Only find's own expression counts for -delete. A start find surely does not yield itself
+#   (-mindepth >= 1; or, with no -o, -or, comma, !, -not or parenthesis anywhere in find's own
+#   expression, a -name/-iname before the first action whose pattern holds no [, \, $, backtick,
+#   unquoted * or ? (the shell expands those against the cwd first) and cannot match its last part,
+#   or a -type without d on a directory) is judged by its contents
+#   (START/*) for -delete and -exec rm/mv, not as itself (`find . -name '*.orig' -delete`;
+#   `find . -empty -delete` is still the start itself). A deletion of . or .. is judged through the
+#   cwd's symlinks, as the shell's cwd is physical (`cd LINK && find . -delete`).
 #   rmdir (each parent too with -p) and shred -u are judged as rm without -r, shred's files also as
 #   writes; rsync --delete as rm -r DEST/* (a local DEST); git clean (not -n) as rm -r DIR/* (the
-#   cwd, -C, --work-tree) and each pathspec as rm -r. Under xargs, rmdir, shred and rsync --delete
+#   cwd, -C, --work-tree or GIT_WORK_TREE set for the command, a git dir's core.worktree; a git dir
+#   the hook cannot spell out or whose config it cannot read is refused) and each pathspec as rm -r. Under xargs, rmdir, shred and rsync --delete
 #   are asked (denied in a lane), as xargs rm is; tee, truncate and dd are refused in a lane; sh -c
 #   whose script deletes or moves (rm, unlink, rmdir, mv, rsync, shred) and refers to its input
 #   ($..., the -I string) is asked (denied in a lane). stdbuf and ionice are skipped as wrappers.
@@ -1237,14 +1246,20 @@ check_git() {
 # git_clean BASE ARG...: git clean deletes the untracked files below its directory (BASE, -C DIR,
 # --work-tree): judged as rm -r DIR/*, and each pathspec as rm -r of it (#566). -n (--dry-run) deletes
 # nothing; -e (--exclude) takes a value. git clean refuses paths outside its work tree, so pathspecs
-# fed by xargs or find stay below DIR.
+# fed by xargs or find stay below DIR. GIT_WORK_TREE set for the command (gwt, from an assignment or
+# env) acts as --work-tree when none is given; a git dir (GIT_DIR, gdir, or --git-dir) without a work
+# tree cleans its core.worktree when its config sets one (#566), and one the hook cannot spell out or
+# whose config it cannot read is refused (denied in a lane, asked elsewhere).
 git_clean() {
-  local base=$1 w="" t o ch dry=no ends=no ps=() sub=no; shift
+  local base=$1 w="" t o ch dry=no ends=no ps=() sub=no wt=no gd=${gdir:-} cw rc gbad=no; shift
   while (($#)); do
     case "$1" in
-      -C | --work-tree) (($# >= 2)) || return 0; t=$2; shift 2 ;;
-      --work-tree=*) t=${1#*=}; shift ;;
-      -c | --git-dir | --namespace) shift; if (($#)); then shift; fi; continue ;;
+      -C) (($# >= 2)) || return 0; t=$2; shift 2 ;;
+      --work-tree) (($# >= 2)) || return 0; t=$2 wt=yes; shift 2 ;;
+      --work-tree=*) t=${1#*=} wt=yes; shift ;;
+      --git-dir) (($# >= 2)) || return 0; gd=$2; shift 2; continue ;;
+      --git-dir=*) gd=${1#*=}; shift; continue ;;
+      -c | --namespace) shift; if (($#)); then shift; fi; continue ;;
       -*) shift; continue ;;
       clean) sub=yes; shift; break ;;
       *) return 0 ;;
@@ -1252,6 +1267,22 @@ git_clean() {
     if [[ "$t" == /* || -z "$w" ]]; then w=$t; else w="$w/$t"; fi
   done
   [[ $sub == yes ]] || return 0
+  if [[ $wt == no && -n "${gwt:-}" ]]; then
+    if [[ "$gwt" == /* || -z "$w" ]]; then w=$gwt; else w="$w/$gwt"; fi
+    wt=yes
+  fi
+  if [[ $wt == no && -n "$gd" ]]; then
+    [[ "$gd" == /* || -z "$w" ]] || gd="$w/$gd"
+    # A git dir the hook cannot spell out or read (a variable; no config yet, as one written earlier
+    # on the same line; an unreadable config; a gitfile) may name any work tree: refused below, never
+    # judged as the cwd.
+    rc=0
+    if cw=$(expand "$gd" "$base") && [[ -d "$cw" && -f "$cw/config" && -r "$cw/config" ]]; then
+      cw=$(git config -f "$cw/config" core.worktree 2>/dev/null) || rc=$?
+      if ((rc == 0)) && [[ -n "$cw" ]]; then [[ "$cw" == /* ]] || cw="$gd/$cw"; w=$cw; fi
+      ((rc <= 1)) || gbad=yes
+    else gbad=yes; fi
+  fi
   while (($#)); do
     t=$1; shift
     if [[ $ends == no && "$t" == -?* ]]; then
@@ -1275,6 +1306,7 @@ git_clean() {
     [[ -z "$t" ]] || ps+=("$t")
   done
   [[ $dry == no ]] || return 0
+  if [[ $gbad == yes ]]; then glob_refuse "git clean (git dir $gd)" "a git dir the hook cannot spell out or read, so it cannot tell which work tree git cleans; give --work-tree a literal path"; return 0; fi
   t=${w:-.}
   check_delete "${t%/}/*" "$base" "git clean"
   for t in ${ps[@]+"${ps[@]}"}; do
@@ -1996,10 +2028,90 @@ find_plain_run() {
 }
 # find_excl START: find surely yields no START itself as a match, so -delete or an -exec'd rm -r
 # takes only what lies below it (#566): -mindepth N >= 1; or, in a plain chain of tests before the
-# first action (fcx no: no -o, !, -not, comma or parenthesis), a -type without d when START is a
-# directory and no link, or a -name or -iname whose pattern matches neither START's last part nor
-# it with a slash after it (`find . -name '*.orig' -delete`). A pattern holding [ or \ is not
-# trusted (the shell's matching may differ from find's), nor a START the hook cannot spell out.
+# first action (fcx no: no -o, !, -not, comma or parenthesis anywhere in find's own expression), a
+# -type without d when START is a directory and no link, or a -name or -iname whose pattern matches
+# neither START's last part nor it with a slash after it (`find . -name '*.orig' -delete`). A
+# pattern holding [ or \ is not trusted (the shell's matching may differ from find's), nor one
+# holding $ or a backtick (an expansion: `-name "$PAT"` can be `*`), nor one holding an unquoted *
+# or any ? (the shell expands an unquoted glob against the cwd before find sees it: with a file
+# named `l*` there, `-name l?` is `-name 'l*'`; a quoted ? is not told from an unquoted one), nor a
+# START the hook cannot spell out.
+# wrap_spec WRAPPER: the options of a wrapper the hook skips to reach the command it runs (#566): ws
+# the one-letter flags, wv the letters taking a value (glued or the next word; a cluster ending in
+# one, `sudo -Eu x`, takes the next word), wl and wlv the long flags and long options taking a value
+# (--opt=V or --opt V), wd and wdv whole words after one dash (arch -arm64, -arch X). env's -S/-C
+# (--split-string/--chdir) run a command from a string or in another directory (wrap_opts: 2).
+ws="" wv="" wl="" wlv="" wd="" wdv=""
+wrap_spec() {
+  ws="" wv="" wl="" wlv="" wd="" wdv=""
+  case "${1##*/}" in
+    nice) wv=n wlv=adjustment ;;
+    timeout | gtimeout) ws=fpv wv=sk wl="foreground preserve-status verbose" wlv="signal kill-after" ;;
+    sudo)
+      ws=AbBEHiKklnNPSsVv wv=ugChpDRTrtU
+      wl="askpass background bell login non-interactive preserve-env preserve-groups remove-timestamp reset-timestamp set-home shell stdin"
+      wlv="user group host prompt chdir chroot close-from role type other-user command-timeout" ;;
+    doas) ws=nsL wv=uC ;;
+    command) ws=pvV ;;
+    time) ws=plhvqa wv=of wl="portability verbose quiet append" wlv="output format" ;;
+    caffeinate) ws=dimsu wv=tw ;;
+    stdbuf | gstdbuf) wv=ioe wlv="input output error" ;;
+    ionice) ws=t wv=cnpPu wl=ignore wlv="class classdata pid pgid uid" ;;
+    arch) ws=c wv=ed wd="32 64 i386 x86_64 x86_64h arm64 arm64e" wdv=arch ;;
+    sandbox-exec) wv=nfpD ;;
+    chronic) ws=ev ;;
+    exec) ws=cl wv=a ;;
+    env)
+      ws=iv0 wv=uPLUa wlv="unset argv0"
+      wl="ignore-environment null debug list-signal-handling block-signal default-signal ignore-signal" ;;
+  esac
+}
+# wrap_opts WRAPPER WORD...: WORDs are what follows WRAPPER; sets wn to the number of its options,
+# their values and a `--`, so the command it runs is the next word (timeout's DURATION and env's
+# NAME=VALUE words are the caller's). Returns 1 for an option wrap_spec does not list (wbad: the
+# word; its value, if it takes one, could be read as the command: fails closed), 2 for env -S/-C.
+wn=0 wbad=""
+wrap_opts() {
+  local w=${1##*/} t o ch n=0; shift
+  wn=0 wbad=""
+  wrap_spec "$w"
+  while (($#)); do
+    t=$1 o=""
+    case "$t" in
+      --) wn=$((n + 1)); return 0 ;;
+      -) [[ $w == env ]] || break ;;
+      --?*)
+        o=${t#--}
+        if [[ $w == env ]]; then case "${o%%=*}" in chdir | split-string) wbad=$t; return 2 ;; esac; fi
+        if [[ "$o" == *=* ]]; then
+          [[ " $wl $wlv " == *" ${o%%=*} "* ]] || { wbad=$t; return 1; }
+          o=""
+        elif [[ " $wlv " == *" $o "* ]]; then o=v
+        elif [[ " $wl " == *" $o "* ]]; then o=""
+        else wbad=$t; return 1; fi ;;
+      -?*)
+        o=${t#-}
+        if [[ " $wd " == *" $o "* ]]; then o=""
+        elif [[ " $wdv " == *" $o "* ]]; then o=v
+        elif [[ $w == nice && "$o" =~ ^[0-9]+$ ]]; then o=""
+        else
+          while [[ -n "$o" ]]; do
+            ch=${o:0:1} o=${o:1}
+            if [[ $w == env && ( $ch == S || $ch == C ) ]]; then wbad=$t; return 2; fi
+            if [[ "$wv" == *"$ch"* ]]; then if [[ -n "$o" ]]; then o=""; else o=v; fi; break; fi
+            [[ "$ws" == *"$ch"* ]] || { wbad=$t; return 1; }
+          done
+        fi ;;
+      *) break ;;
+    esac
+    shift; n=$((n + 1))
+    if [[ "$o" == v ]]; then
+      (($#)) || break
+      shift; n=$((n + 1))
+    fi
+  done
+  wn=$n
+}
 find_excl() {
   local s=$1 b p k S
   ((mind == 0)) || return 0
@@ -2009,8 +2121,11 @@ find_excl() {
   while [[ "$b" == */ && "$b" != / ]]; do b=${b%/}; done
   [[ "$b" == / ]] || b=${b##*/}
   for ((k = 1; k < ${#fnm[@]}; k += 2)); do
+    # An unquoted * or { (quoted ones arrive marked, MK) or any ? is expanded by the shell first:
+    # `{l..l}ane` reaches find as `lane` (#566 review 3).
+    [[ "${fnm[k]}" != *[*?\{]* ]] || continue
     unmark "${fnm[k]}"; p=$um
-    [[ "$p" != *'['* && "$p" != *\\* ]] || continue
+    [[ "$p" != *'['* && "$p" != *\\* && "$p" != *'$'* && "$p" != *'`'* ]] || continue
     [[ "${fnm[k-1]}" != -iname ]] || shopt -s nocasematch
     # shellcheck disable=SC2053
     if [[ "$b" != $p && "$b/" != $p ]]; then shopt -u nocasematch; return 0; fi
@@ -2021,7 +2136,7 @@ find_excl() {
 
 analyze_simple() {
   local term=$1 base=$2 depth=$3; shift 3
-  local args=() t i via_xargs=no xrepl="" silenced=no nredir=0 only_err=no kill_quiet=no kill_literal=no filered=no stop_named=no
+  local args=() t i wrc gwt="" gdir="" via_xargs=no xrepl="" silenced=no nredir=0 only_err=no kill_quiet=no kill_literal=no filered=no stop_named=no
   # split redirections from words
   while (($#)); do
     t=$1; shift
@@ -2048,34 +2163,36 @@ analyze_simple() {
   while ((i < ${#args[@]})); do
     t=${args[i]}
     case "$t" in
-      [A-Za-z_]*=*) [[ "${t%%=*}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || break; ((i += 1)) ;;
-      command | builtin | exec | nohup | time | noglob | caffeinate) ((i += 1)) ;;
+      [A-Za-z_]*=*)
+        [[ "${t%%=*}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || break
+        # GIT_WORK_TREE / GIT_DIR set for the command: git clean cleans there (#566).
+        case "$t" in GIT_WORK_TREE=*) gwt=${t#*=} ;; GIT_DIR=*) gdir=${t#*=} ;; esac
+        ((i += 1)) ;;
+      builtin | noglob) ((i += 1)) ;;
+      # A wrapper's options and their values (wrap_opts, #566); an option it does not list fails
+      # closed. timeout's DURATION comes before the command; env's NAME=VALUE words too.
+      command | time | caffeinate | nice | sudo | doas | stdbuf | gstdbuf | ionice | timeout | gtimeout | \
+        arch | sandbox-exec | chronic | exec | nohup | env)
+        # env: options again after NAME=VALUE words (`env A=1 -i`: env itself runs `-i`, read as an
+        # option here, which only judges more).
+        while :; do
+          wrc=0
+          wrap_opts "$t" "${args[@]:i+1}" || wrc=$?
+          if ((wrc == 2)); then glob_refuse "env $wbad" "the hook cannot judge the command env runs from a string or in another directory; run it directly"; return 0; fi
+          if ((wrc == 1)); then glob_refuse "$t $wbad" "an option the hook does not know, whose value could be read as the command; run the command directly"; return 0; fi
+          ((i += 1 + wn))
+          [[ "$t" != *timeout ]] || ((i += 1))
+          [[ "$t" == env ]] || break
+          while ((i < ${#args[@]})) && [[ "${args[i]}" == *=* ]]; do
+            case "${args[i]}" in GIT_WORK_TREE=*) gwt=${args[i]#*=} ;; GIT_DIR=*) gdir=${args[i]#*=} ;; esac
+            ((i += 1))
+          done
+          [[ "${args[i]:-}" == -?* ]] || break
+          ((i -= 1))
+        done ;;
       # A multi-call binary runs its first argument as that tool (`busybox ln`, `toybox rm`, #389).
       busybox | toybox) ((i += 1)) ;;
       '{' | '}' | '!' | then | do | else | elif | if | while | until) plain=no; ((i += 1)) ;;
-      sudo | doas)
-        ((i += 1))
-        while ((i < ${#args[@]})) && [[ "${args[i]}" == -* ]]; do
-          case "${args[i]}" in -u | -g | -C | -h | -p) ((i += 2)) ;; *) ((i += 1)) ;; esac
-        done ;;
-      env)
-        ((i += 1))
-        while ((i < ${#args[@]})) && [[ "${args[i]}" == -* || "${args[i]}" == *=* ]]; do
-          case "${args[i]}" in -u | -C | -S) ((i += 2)) ;; *) ((i += 1)) ;; esac
-        done ;;
-      nice) ((i += 1)); [[ "${args[i]:-}" != -n ]] || ((i += 2)); [[ "${args[i]:-}" != -[0-9]* ]] || ((i += 1)) ;;
-      # stdbuf -i/-o/-e MODE and ionice -c/-n VALUE take the next word when not glued (#566).
-      stdbuf | gstdbuf | ionice)
-        ((i += 1))
-        while ((i < ${#args[@]})) && [[ "${args[i]}" == -* ]]; do
-          case "${args[i]}" in -i | -o | -e | -c | -n) ((i += 2)) ;; *) ((i += 1)) ;; esac
-        done ;;
-      timeout | gtimeout)
-        ((i += 1))
-        while ((i < ${#args[@]})) && [[ "${args[i]}" == -* ]]; do
-          case "${args[i]}" in -s | -k) ((i += 2)) ;; *) ((i += 1)) ;; esac
-        done
-        ((i += 1)) ;;
       xargs | gxargs)
         via_xargs=yes; ((i += 1))
         while ((i < ${#args[@]})) && [[ "${args[i]}" == -* ]]; do
@@ -2379,13 +2496,14 @@ analyze_simple() {
       # the -t / --target-directory value) writes into the matches, so it is judged once per start
       # point with {} read as that start (`find ~/.ssh -exec cp f {} \;` writes below ~/.ssh).
       local xw xl="" k xa xself="" mind=0 xlost xp xv xend
-      local xk xc xt xno xlo xsk xgt xdi xs xr o ch xi xo xdir xsx xm xsc xwh xsf xmt xf
+      local xk xc xt xno xlo xsk xgt xdi xs xr o ch xi xdir xsx xm xsc xwh xsf xmt xf
       local -a xb xam xms xpr
       # -mindepth among find's own expression only, not inside an -exec'd command (`-exec echo
       # -mindepth 1 \;`): each -exec... runs to its `;`, or a `+` right after {}.
       # -delete too, so an -exec'd find's own -delete is not this find's (#566). Before the first
       # action (fact), the tests that keep the start itself from being a match (find_excl): -name,
-      # -iname and -type in a plain chain of tests (fcx: an -o, !, -not, a comma or a parenthesis).
+      # -iname and -type in a plain chain of tests. fcx: an -o, !, -not, a comma or a parenthesis
+      # anywhere in find's own expression, after an action too (`-name x -delete -o -delete`).
       local inx=no fact=no fcx=no fnm=() ftp=""
       for ((k = 0; k < n; k++)); do
         if [[ $inx == yes ]]; then
@@ -2393,11 +2511,11 @@ analyze_simple() {
           [[ "${a[k]}" != + || "${a[k-1]//$'\021\022'/'{}'}" != '{}' ]] || inx=no
           continue
         fi
+        case "${a[k]}" in -o | -or | '!' | -not | , | '(' | ')' | $'\024'* | $'\025'*) fcx=yes ;; esac
         if [[ $fact == no ]]; then
           case "${a[k]}" in
             -name | -iname) fnm+=("${a[k]}" "${a[k+1]:-*}") ;;
             -type) ftp+="${a[k+1]:-d}" ;;
-            -o | -or | '!' | -not | , | '(' | ')' | $'\024'* | $'\025'*) fcx=yes ;;
           esac
         fi
         case "${a[k]}" in
@@ -2411,63 +2529,37 @@ analyze_simple() {
       done
       for ((j = 0; j < n; j++)); do
         case "${a[j]}" in -exec | -execdir | -ok | -okdir) ;; *) continue ;; esac
-        xi=$((j + 1)) xw=${a[j+1]:-} xw=${xw##*/} xo=""
-        # A wrapper runs the command after its own options (#566): nice [-n N | -N], timeout [opts]
-        # DURATION, sudo/doas [opts], command [-p], nohup, time, caffeinate, stdbuf [-i/-o/-e MODE],
-        # ionice [-c/-n N] and env (below), in any order; that command is judged as the -exec'd one.
-        while :; do
+        xi=$((j + 1)) xw=${a[j+1]:-} xw=${xw##*/}
+        # A wrapper runs the command after its own options (#566; wrap_opts): nice, timeout [opts]
+        # DURATION, sudo/doas, command, nohup, time, caffeinate, stdbuf, ionice, arch, sandbox-exec,
+        # chronic, busybox/toybox and env [opts] [NAME=VALUE]..., in any order; that command is judged
+        # as the -exec'd one. env -S/-C (a command line in one string, another directory) is asked;
+        # an option the hook does not know fails closed.
+        wrc=0
         while :; do
           case "$xw" in
-            nice) xi=$((xi + 1)); [[ "${a[xi]:-}" != -n ]] || xi=$((xi + 2)); [[ "${a[xi]:-}" != -[0-9]* ]] || xi=$((xi + 1)) ;;
-            timeout | gtimeout | sudo | doas | stdbuf | gstdbuf | ionice | command | nohup | time | caffeinate)
-              xi=$((xi + 1))
-              while ((xi < n)) && [[ "${a[xi]}" == -* ]]; do
-                case "$xw:${a[xi]}" in
-                  *timeout:-[sk] | sudo:-[ugChp] | doas:-[uC] | *stdbuf:-[ioe] | ionice:-[cn]) xi=$((xi + 2)) ;;
-                  *) xi=$((xi + 1)) ;;
-                esac
-              done
-              # timeout's DURATION comes before the command.
-              [[ "$xw" != *timeout ]] || xi=$((xi + 1)) ;;
+            busybox | toybox) xi=$((xi + 1)) ;;
+            nice | timeout | gtimeout | sudo | doas | stdbuf | gstdbuf | ionice | command | nohup | time | caffeinate | \
+              arch | sandbox-exec | chronic | env)
+              wrap_opts "$xw" "${a[@]:xi+1}" || wrc=$?
+              ((wrc == 0)) || break
+              xi=$((xi + 1 + wn))
+              [[ "$xw" != *timeout ]] || xi=$((xi + 1))
+              if [[ "$xw" == env ]]; then
+                while ((xi < n)) && [[ "${a[xi]}" == *=* ]]; do xi=$((xi + 1)); done
+                # Options again after NAME=VALUE words, as at the top level.
+                if [[ "${a[xi]:-}" == -?* ]]; then xi=$((xi - 1)) xw=env; continue; fi
+              fi ;;
             *) break ;;
           esac
           xw=${a[xi]:-} xw=${xw##*/}
         done
-        # env [-i] [-u NAME] [NAME=VALUE]... CMD runs CMD (#515): CMD is judged as the -exec'd command.
-        # env -S (a command line in one string) and -C (another directory) are asked.
-        [[ "$xw" == env ]] || break
-          xi=$((xi + 1))
-          while ((xi < n)); do
-            t=${a[xi]}
-            case "$t" in
-              --)
-                # env still applies NAME=VALUE words after its `--`.
-                xi=$((xi + 1))
-                while ((xi < n)) && [[ "${a[xi]}" == *=* ]]; do xi=$((xi + 1)); done
-                break ;;
-              --[cs]*) xo=$t; break ;;
-              --[ua]*=* | -) ;;
-              --[ua]*) xi=$((xi + 1)) ;;
-              --*) : ;;
-              -*)
-                o=${t#-}
-                while [[ -n "$o" ]]; do
-                  ch=${o:0:1} o=${o:1}
-                  case "$ch" in
-                    [SC]) xo=$t; break 2 ;;
-                    [uaPLU]) [[ -n "$o" ]] || xi=$((xi + 1)); o="" ;;
-                  esac
-                done ;;
-              *=*) : ;;
-              *) break ;;
-            esac
-            xi=$((xi + 1))
-          done
-          [[ -z "$xo" ]] || break
-          xw=${a[xi]:-} xw=${xw##*/}
-        done
-        if [[ -n "$xo" ]]; then
-          ask "find ${a[j]} env $xo: the hook cannot judge the command env runs from a string or another directory; run it directly"
+        if ((wrc == 2)); then
+          ask "find ${a[j]} env $wbad: the hook cannot judge the command env runs from a string or another directory; run it directly"
+          continue
+        fi
+        if ((wrc == 1)); then
+          glob_refuse "find ${a[j]} $xw $wbad" "an option the hook does not know, whose value could be read as the command; run the command directly"
           continue
         fi
         case "$xw" in
@@ -2833,6 +2925,7 @@ analyze_simple() {
     avdmanager) [[ " ${a[*]:-} " != *" delete "* ]] || destructive=yes ;;
     git)
       [[ " ${a[*]:-} " != *" worktree remove "* && " ${a[*]:-} " != *" clean "* ]] || destructive=yes
+      # git_clean reads gwt / gdir, GIT_WORK_TREE / GIT_DIR set for the command (#566).
       ((n == 0)) || { check_git "$base" "${a[@]}"; git_clean "$base" "${a[@]}"; } ;;
     bash | sh | zsh | dash | ksh)
       # The script after the shell's options, `--` included (sh_cidx, #515).
