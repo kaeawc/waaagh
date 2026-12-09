@@ -23,6 +23,12 @@
 #   too many starts times commands to judge in time, is asked (#515). install -d makes every operand
 #   a directory, each judged; a prefix of --target-directory (`--target`) is it; GNU install's -D
 #   and -T are flags before an option word (`-D -t DIR`, `-Dt DIR`) (#515).
+#   A symlink find can yield as a match (below a start, within -mindepth/-maxdepth; listed by a
+#   bounded find -P scan) is judged as that link's path wherever a {} word leads through the match
+#   ({}/x, {}/), is a cp/ln/install destination, mv's last operand or -t value, or an sh -c script
+#   deletes, moves, writes or runs find; a symlink start is one, and is followed where find follows
+#   it (-H, -L, s2/, s2/.); under -L/-follow below each link too, following chains of links; over
+#   16 links, an unspellable link or a failed scan is asked (#541).
 #   On a case-insensitive filesystem the protected and forbidden roots match in any case
 #   (`rm -r ~/.GRADLE`, #467): WAAAGH_LANE_CASEFOLD=yes|no, default yes when $OSTYPE is macOS or a
 #   Windows shell; lane, temp and allowed-root bounds stay exact;
@@ -42,7 +48,8 @@
 #   busybox/toybox ln, cp -s/-l, #389) whose link or target (a symlink's relative target
 #   from the link's directory) is out of them (#384). A glob in any path part is expanded and every
 #   match judged (`.?` and `.[.]` match `..`, as bash 3.2 globs them, #515); over 100 matches in one
-#   command is too many to judge (#384). A brace expansion
+#   command is too many to judge (#384); a deletion's glob word is judged as its literal path too,
+#   as the shell passes it when it matches nothing or is quoted (#542). A brace expansion
 #   ({a,b}, {1..3}) is judged word by word, a glob in a cd target by its one match; a glob with
 #   more than 2 globbed path parts, unquoted zsh glob syntax (( ), ^, **/, # after a glob character,
 #   ~ past the start), a brace around an unknown variable or beside a quoted brace or comma, and a
@@ -871,6 +878,11 @@ check_delete() {
       judge_delete "$m" "$base" "$what $w (glob match $m)" "$rec"
     done
   fi
+  # The shell passes a glob that matches nothing as written (nullglob and failglob off), and a quoted
+  # one always (the hook cannot tell `"[h]x"` from `[h]x`): judged as that literal path too, through
+  # its symlinks as any literal is (#542).
+  [[ "${#denies}.${#asks}" == "$mk" ]] || return 0
+  if globbed "$ww"; then judge_delete "$ww" "$base" "$what $w (as the literal path)" "$rec" lit; fi
 }
 # take_source WORD BASE WHAT: a source a command takes away (mv #465, rsync --remove-source-files
 # #467), judged as a deletion: like rm -r for a directory, like rm for anything else: a file, a
@@ -889,13 +901,15 @@ take_source() {
   fi
   check_delete "$1" "$2" "$3" "$rec"
 }
-# judge_delete WORD BASE LABEL REC: WORD (no variables left) judged as one deletion target.
+# judge_delete WORD BASE LABEL REC [lit]: WORD (no variables left) judged as one deletion target;
+# with lit, a glob character in it is a plain one (#542).
 judge_delete() {
   local w=$1 base=$2 what=$3 rec=$4 t glob=no prefix="" r
   t=$(expand "$w" "$base") || return 0
   # A glob is judged by the directory it lists (t) and the literal start of the globbed name
   # (prefix): "dir/*" empties dir, "dir/x*" reaches only the entries starting with x.
-  case "$t" in
+  case "${5:-}:$t" in
+    lit:*) glob=no ;;
     *[*?[]*) glob=yes; t=${t%%[*?[]*}; prefix=${t##*/}; t=${t%/*}; t=${t:-/} ;;
   esac
   # rt: the entry the deletion acts on, physically (#380): T's directory resolved and T's own name
@@ -1570,6 +1584,81 @@ sh_cidx() {
     k=$((k + 1))
   done
 }
+# Symlinks among find's matches (#541). find yields a symlink below a start as a match without
+# following it, so `find . -name hm -exec rm -rf {}/.ssh \;` with `hm -> $HOME` deletes ~/.ssh, and
+# under -L (or -follow) a match can lie anywhere below such a link. find_links (dynamic scope:
+# starts mind maxd fl fh base fl_done fl_why fls fla flx, find's locals): sets fls to the symlinks find
+# can yield as matches, below each start within -mindepth/-maxdepth, listed once per find by a
+# bounded scan (find_links_list), each spelled as find yields it (the start as typed, then the path
+# below it: `./d/hm` for a start of `.`), so a `./{}` or `"./$1"` word reads it from the cwd as
+# find's does; fla[i] is its absolute path, for -execdir/-okdir, whose {} is the link in its own
+# directory. flx[i] is yes when fls[i] is itself a match, no for a link find only walks through:
+# a followed start or, under -L, a link shallower than -mindepth (find still descends through it,
+# so the scan lists links from depth 1 and judges what lies below them). A start that is itself a
+# symlink is one (find -P yields it), and the scan follows it where find does: under -H or -L, or
+# spelled `s2/` or `s2/.`. Under -L the scan follows every link it lists whose target is a
+# directory, link by link, so a chain (lane/t -> /tmp/d, /tmp/d/h -> $HOME) is listed whole. Returns 1 with fl_why set when the scan cannot be trusted whole: more than link_max links
+# (a loop of links reaches it), a listing not done in time, a start it cannot spell out, an
+# unreadable directory, or a link whose path it cannot spell plainly. Nothing is listed once the
+# command is denied anyway.
+link_max=16
+find_links() {
+  if [[ $fl_done == yes ]]; then [[ -z "$fl_why" ]]; return; fi
+  fl_done=yes fls=() fla=() flx=()
+  [[ -z "$denies" ]] || return 0
+  local s S h m r ok left md mx q=() qd=() qn=() qh=() i=0 d dd sp mn=$((mind > 0 ? mind : 1))
+  for s in "${starts[@]}"; do
+    if lost_rel "$s" || ! S=$(expand "$s" "$base"); then fl_why="the hook cannot spell out the start $s to list the symlinks below it"; return 1; fi
+    # find's spelling of the start: as typed, or as the shell expands it (~, $HOME).
+    unmark "$s"; sp=$um
+    [[ "$sp" =~ ^[A-Za-z0-9_./@%+:,=-]+$ ]] || sp=$S
+    q+=("$S") qd+=(0) qn+=("$sp") qh+=(-P)
+    if [[ $fl == yes || $fh == yes || "$s" =~ /\.?/*$ ]]; then qh[${#qh[@]}-1]=-H; fi
+    [[ -L "$S" ]] || continue
+    if ((mind == 0)); then find_links_add "$sp" yes "$S" || return 1
+    elif [[ ${qh[${#qh[@]}-1]} == -H ]]; then find_links_add "$sp" no "$S" || return 1; fi
+  done
+  while ((i < ${#q[@]})); do
+    S=${q[i]} d=${qd[i]} h=${qh[i]} sp=${qn[i]} i=$((i + 1))
+    # Depth bounds below this directory: -mindepth/-maxdepth less the depth it lies at. Under -L
+    # from depth 1: a link shallower than -mindepth is walked through all the same.
+    md=$((mn - d)) md=$((md > 1 ? md : 1)) mx=-1
+    [[ $fl == no ]] || md=1
+    if ((maxd >= 0)); then mx=$((maxd - d)); fi
+    if ((maxd >= 0 && mx < md)); then continue; fi
+    # The hook's time left, at least a second (an alarm of 0 is none): the deadline still holds.
+    left=$((hook_budget - SECONDS)) left=$((left > 0 ? left : 1))
+    ok=no
+    while IFS= read -r -d '' m; do
+      if [[ "$m" == END ]]; then ok=yes; break; fi
+      r=${m#"${S%/}"/} dd=${r//[!\/]/} dd=$((d + ${#dd} + 1))
+      if ((dd >= mn)); then find_links_add "${sp%/}/$r" yes "$m" || return 1
+      elif [[ -d "$m" ]]; then find_links_add "${sp%/}/$r" no "$m" || return 1
+      else continue; fi
+      [[ $fl == yes && -d "$m" ]] || continue
+      # Under -L find walks on into the link's target: list the links there too.
+      q+=("$m") qd+=("$dd") qn+=("${sp%/}/$r") qh+=(-H)
+    done < <(find_links_list "$S" "$md" "$left" "$mx" "$h")
+    if [[ $ok == no ]]; then fl_why="the hook could not list the symlinks below ${qn[i-1]} in time"; return 1; fi
+  done
+}
+# find_links_add LINK yes|no ABS: adds LINK to fls, whether it is a match itself to flx, and its
+# absolute path ABS to fla; returns 1 with fl_why set past link_max or when it cannot be spelled
+# plainly.
+find_links_add() {
+  if ((${#fls[@]} >= link_max)); then fl_why="more than $link_max symlinks among the matches to judge"; return 1; fi
+  if [[ ! "$1$3" =~ ^[A-Za-z0-9_./@%+:,=-]+$ ]]; then fl_why="the hook cannot spell out the symlink $1 plainly"; return 1; fi
+  fls+=("$1") flx+=("$2") fla+=("$3")
+}
+# find_links_list START MIN SECS MAX -H|-P: prints, NUL-separated, the symlinks below START at
+# depth MIN to MAX (none: -1), then END once the listing is whole. -H follows START itself when it
+# is a link, and no link below it; perl's alarm stops find after SECS seconds, and an error (unreadable
+# directory, no perl) leaves END out.
+find_links_list() {
+  local fd=()
+  (($4 < 0)) || fd=(-maxdepth "$4")
+  { perl -e 'alarm shift @ARGV; exec @ARGV or exit 127' "$3" find "$5" "$1" -mindepth "$2" ${fd[@]+"${fd[@]}"} -type l -print0 && printf 'END\0'; } 2>/dev/null
+}
 # find_bare WORD: WORD is the match itself: {} or ./{}, then only / and . parts ({}/, {}//, {}/.;
 # #527), so a command taking it takes the start point itself as a bare {} does.
 find_bare() {
@@ -1601,6 +1690,9 @@ find_sh() {
   local res='(^|[;&|({[:space:]])set[[:space:]]+(--|[^-+[:space:]])'
   local rtk='(^|[^A-Za-z0-9_.-])g?(rm|unlink|rmdir|mv|rsync)($|[^A-Za-z0-9_.-])'
   local htx="" hrefs="" hdot=no hl
+  local rwr='(^|[^A-Za-z0-9_.-])g?(cp|ln|install|tee|touch|truncate|mkdir|dd|sed|perl)($|[^A-Za-z0-9_.-])|>'
+  # A find in the script can delete or run rm itself (-delete, -exec rm): the symlink pass too.
+  local rfd='(^|[^A-Za-z0-9_.-])g?find($|[^A-Za-z0-9_.-])'
   for ((k = $1 + 1; k < n; k++)); do
     ht=${a[k]//$'\021\022'/'{}'}
     case "$ht" in
@@ -1682,6 +1774,18 @@ find_sh() {
       find_sh_pass "${hS%/}/MATCH" "$text" || break
     fi
   done
+  # Symlinks among the matches (#541), for a script that deletes, moves, writes or runs find (or
+  # any, under -L): each one a match too, read as the link's path, and under -L as a match below it.
+  if [[ -z "$why" ]] && [[ $fl == yes || "$text" =~ $rtk || "$text" =~ $rwr || "$text" =~ $rfd ]]; then
+    if find_links; then
+      for ((k = 0; k < ${#fls[@]}; k++)); do
+        hs=${fls[k]}
+        case "${a[j]}" in -execdir | -okdir) hs=${fla[k]} ;; esac
+        [[ ${flx[k]} == no ]] || find_sh_pass "$hs" "$text" || break
+        [[ $fl == no ]] || find_sh_pass "$hs/MATCH" "$text" || break
+      done
+    else why=$fl_why; fi
+  fi
   cwd_lost=$hlost
   [[ -z "$why" ]] || ask "find ${a[j]} $hxw -c: $why; name the paths, or run the command on each match yourself"
 }
@@ -2024,10 +2128,15 @@ analyze_simple() {
     find)
       # Start paths: the operands after find's own options (-H -L -P, BSD -E -X -d -s -x and -f
       # PATH, GNU -D LIST and -OLEVEL) and before the first expression word; `.` when there are none.
-      local starts=() del=no xdel=no
+      local starts=() del=no xdel=no fl=no fh=no maxd=-1 fl_done=no fl_why="" fls=() fla=() flx=()
       for ((j = 0; j < n; j++)); do
         case "${a[j]}" in
-          -H | -L | -P | -E | -X | -d | -s | -x | -O*) ;;
+          # -L follows every symlink below the starts (#541); the last of -H, -L, -P counts.
+          # -H follows only a start that is a symlink (fh).
+          -L) fl=yes fh=no ;;
+          -H) fl=no fh=yes ;;
+          -P) fl=no fh=no ;;
+          -E | -X | -d | -s | -x | -O*) ;;
           -f) ((j += 1)); [[ -z "${a[j]:-}" ]] || starts+=("${a[j]}") ;;
           -D) ((j += 1)) ;;
           --) ((j += 1)); break ;;
@@ -2060,7 +2169,7 @@ analyze_simple() {
       # the -t / --target-directory value) writes into the matches, so it is judged once per start
       # point with {} read as that start (`find ~/.ssh -exec cp f {} \;` writes below ~/.ssh).
       local xw xl="" k xa xself="" mind=0 xlost xp xv xend
-      local xk xc xt xno xlo xsk xgt xdi xs xr o ch xi xo xdir xsx xm xsc xwh
+      local xk xc xt xno xlo xsk xgt xdi xs xr o ch xi xo xdir xsx xm xsc xwh xsf xmt xf
       local -a xb xam xms
       # -mindepth among find's own expression only, not inside an -exec'd command (`-exec echo
       # -mindepth 1 \;`): each -exec... runs to its `;`, or a `+` right after {}.
@@ -2074,6 +2183,9 @@ analyze_simple() {
         case "${a[k]}" in
           -exec | -execdir | -ok | -okdir) inx=yes ;;
           -mindepth) if [[ "${a[k+1]:-}" =~ ^[0-9]+$ ]]; then mind=$((10#${a[k+1]})); fi ;;
+          # The deepest -maxdepth bounds the symlink scan (#541); none or another value: no bound.
+          -maxdepth) if [[ "${a[k+1]:-}" =~ ^[0-9]+$ ]] && ((10#${a[k+1]} > maxd)); then maxd=$((10#${a[k+1]})); fi ;;
+          -follow) fl=yes ;;
         esac
       done
       for ((j = 0; j < n; j++)); do
@@ -2121,7 +2233,7 @@ analyze_simple() {
           sh | bash | zsh | dash | ksh) find_sh "$xi"; continue ;;
           *) continue ;;
         esac
-        xa=() xend=no xc=${xw#g} xt="" xno=0 xlo=-1 xsk="" xdir=no xam=() xsx=no xsc="" xwh=no
+        xa=() xend=no xc=${xw#g} xt="" xno=0 xlo=-1 xsk="" xdir=no xam=() xsx=no xsc="" xwh=no xsf=no xmt=no
         if [[ $xk == take ]]; then
           xdel=yes xl="${xl:+$xl/}$xc"
           case "$xw" in rmdir | grmdir) xsc=rec ;; mv | gmv) xsc="mv" ;; esac
@@ -2172,6 +2284,23 @@ analyze_simple() {
           elif [[ $xk == write ]] && ! [[ $xend == no && "$t" == -- ]]; then
             xno=$((xno + 1)) xlo=$((${#xa[@]} - 1))
           fi
+          # mv's -t / --target-directory value is its destination: a {} there writes into each
+          # match, a symlink match included, as a {} last operand does (#541). The -S / --suffix
+          # value is skipped (`mv -S -t -t {} f` targets {}).
+          if [[ $xmt == yes ]]; then xmt=no; [[ "$t" != *'{}'* ]] || xsf=yes
+          elif [[ $xmt == skip ]]; then xmt=no
+          elif [[ $xc == mv && $xend == no ]]; then
+            case "$lo" in
+              --target-directory=*) [[ "$t" != *'{}'* ]] || xsf=yes ;;
+              --target-directory) xmt=yes ;;
+              --suffix) xmt=skip ;;
+              --*) : ;;
+              -?*)
+                # The first t or S of a cluster takes the rest of it, or else the next word.
+                o=${t#-} o=${o#"${o%%[tS]*}"}
+                case "$o" in t) xmt=yes ;; t*) [[ "$t" != *'{}'* ]] || xsf=yes ;; S) xmt=skip ;; esac ;;
+            esac
+          fi
           # After the command's own `--` every word is an operand, `--a/../x` included.
           if [[ $xend == no && "$t" == -- ]]; then xend=yes; continue; fi
           if [[ $xend == no ]]; then
@@ -2183,6 +2312,8 @@ analyze_simple() {
           fi
           if [[ "$t" == *'{}'* ]]; then
             if find_bare "$t"; then xwh=yes; else xsx=yes; fi
+            # Any {} word but the match itself leads through it, a symlink match included (#541).
+            [[ "$t" == '{}' || "$t" == './{}' ]] || xsf=yes
             xp="/${t%/}/"
             if [[ "$xp" == */../* ]]; then
               glob_refuse "find ${a[j]} $xw $t" "a {} word with a .. part leads from each match to where the hook cannot know; name the path"
@@ -2277,10 +2408,55 @@ analyze_simple() {
             done
           done
         else
-          for ((k = ${#xa[@]} - 1; k > 0; k--)); do [[ "${xa[k]}" != *'{}'* ]] || unset 'xa[k]'; done
-          analyze_simple ";" "$base" "$depth" "${xa[@]}"
+          xb=("${xa[@]}")
+          for ((k = ${#xb[@]} - 1; k > 0; k--)); do [[ "${xb[k]}" != *'{}'* ]] || unset 'xb[k]'; done
+          analyze_simple ";" "$base" "$depth" "${xb[@]}"
+        fi
+        # Symlinks among the matches (#541): a {} word that leads through the match ({}/x, {}/), a {}
+        # destination, mv's last operand, or any {} word under -L, is judged once more per symlink
+        # find can yield (find_links), {} read as that link's path, and under -L as a match below it.
+        [[ $xc != mv || "${xa[${#xa[@]}-1]}" != *'{}'* ]] || xsf=yes
+        if [[ $fl == yes || $xsf == yes || $xdir == yes ]] || ((xdi >= 0)); then
+          if find_links; then
+            for ((xf = 0; xf < ${#fls[@]}; xf++)); do
+              xm=${fls[xf]} xms=()
+              case "${a[j]}" in -execdir | -okdir) xm=${fla[xf]} ;; esac
+              [[ ${flx[xf]} == no ]] || xms+=("$xm")
+              [[ $fl == no ]] || xms+=("$xm/MATCH")
+              for xs in ${xms[@]+"${xms[@]}"}; do
+                xb=("${xa[@]}")
+                # find's own spelling of the link: `./{}` and `.//{}/x` read it from the cwd. Under
+                # -execdir/-okdir {} is the link in its own directory: its absolute path.
+                for ((k = ${#xb[@]} - 1; k > 0; k--)); do
+                  xr=${xb[k]}
+                  [[ "$xr" == *'{}'* ]] || continue
+                  case "${a[j]}:$xr" in -execdir:./{}* | -okdir:./{}*) xr=${xr#./} ;; esac
+                  xp="/${xr%/}/"
+                  if [[ "$xp" == */../* ]]; then unset 'xb[k]'; else xb[k]=${xr//'{}'/$xs}; fi
+                done
+                analyze_simple ";" "$base" "$depth" "${xb[@]}"
+              done
+            done
+          else ask "find ${a[j]} $xw: $fl_why; name the paths, or run the command on each match yourself"; fi
         fi
       done
+      # find -L -delete deletes below each symlink's target: each one judged as rm -r LINK/* (#541).
+      if [[ $del == yes && $fl == yes ]]; then
+        if find_links; then
+          for t in ${fls[@]+"${fls[@]}"}; do check_delete "$t/*" "$base" "find -L -delete"; done
+        else ask "find -L -delete: $fl_why; name the paths"; fi
+      fi
+      # A start that is a symlink and that find follows (-H, or spelled `s2/`, `s2/.`) has its
+      # target's contents deleted: judged as rm -r START/* (#541).
+      if [[ $del == yes && $fl == no ]]; then
+        for t in "${starts[@]}"; do
+          [[ $fh == yes || "$t" =~ /\.?/*$ ]] || continue
+          # A start the hook cannot spell out is refused below as find -delete's own start.
+          if lost_rel "$t" || ! xs=$(expand "$t" "$base"); then continue; fi
+          xr=${t%/} xr=${xr%/.}
+          [[ ! -L "$xs" ]] || check_delete "${xr:-/}/*" "$base" "find -H -delete"
+        done
+      fi
       if [[ $del == yes || $xdel == yes ]]; then
         destructive=yes
         # -delete judges each start as a recursive deletion of itself (#389); an -exec'd command as
