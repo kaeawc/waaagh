@@ -787,7 +787,7 @@ decide_as() {
   # A config git cannot parse, a gitfile instead of a git dir, an unreadable config (#566 review 3).
   mkdir -p "$T/bad"; printf '[core\n' >"$T/bad/config"
   decide "GIT_DIR=$T/bad git clean -fdx"; denied "a git dir the hook cannot spell out or read"
-  printf 'gitdir: %s\n' "$G" >"$T/gitfile"
+  printf 'gitdir: %s\n' "$T/bad" >"$T/gitfile"
   decide "GIT_DIR=$T/gitfile git clean -fdx"; denied "a git dir the hook cannot spell out or read"
   mkdir -p "$T/locked"; : >"$T/locked/config"; chmod 000 "$T/locked/config"
   decide "GIT_DIR=$T/locked git clean -fdx"; denied "a git dir the hook cannot spell out or read"
@@ -855,6 +855,141 @@ decide_as() {
   decide "cat l | xargs sh -c 'grep x \"\$1\"' _"; allowed
   decide "cat l | xargs sh -c 'rm -rf build'"; allowed
   decide "cat l | xargs tee" "$MAIN"; allowed
+}
+
+@test "xargs sh -c: a write or deletion through xargs's input in the script is judged (#580)" {
+  mkdir -p "$LANE/out"
+  decide "cat l | xargs -I{} sh -c 'find {} -delete'"; denied "find -delete /XARGS-INPUT: it deletes the paths read from xargs's input"
+  decide "cat l | xargs -I{} sh -c 'find {} -delete'" "$MAIN"; asked "find -delete /XARGS-INPUT"
+  decide "cat l | xargs sh -c 'cd \"\$1\" && find . -delete' _"; denied "it deletes the paths read from xargs's input"
+  decide "cat l | xargs sh -c 'truncate -s0 \"\$1\"' _"; denied "truncate /XARGS-INPUT: it writes the paths read from xargs's input"
+  decide "cat l | xargs sh -c 'truncate -s0 \"\${1}\" \"\$@\"' _"; denied "truncate /XARGS-INPUT"
+  # The input inside a longer word, in a script that may write, is refused (#580 review).
+  decide "cat l | xargs -I{} sh -c 'cp x {}.bak'"; denied "xargs's input inside a longer word"
+  decide "cat l | xargs --replace={} sh -c 'cp x {}'"; denied "cp /XARGS-INPUT"
+  decide "cat l | xargs --replace sh -c 'cp x {}'"; denied "cp /XARGS-INPUT"
+  decide "cat l | xargs -i sh -c 'cp x {}'"; denied "cp /XARGS-INPUT"
+  decide "cat l | xargs -iFF sh -c 'cp x FF'"; denied "cp /XARGS-INPUT"
+  decide "cat l | xargs -I '%' sh -c 'tee %'"; denied "tee /XARGS-INPUT"
+  # A replace string that could be part of the script's own words, or the input passed on through
+  # another expansion, is refused unjudged.
+  decide "cat l | xargs -I f sh -c 'cp x f'"; denied "xargs -I f sh -c: the hook cannot tell the replace string"
+  decide "cat l | xargs sh -c 'for f in \"\$@\"; do cp x \"\$f\"; done' _"; denied "passes xargs's input on through an expansion"
+  decide "cat l | xargs sh -c 'cp x \"\${1%.c}\"' _" "$MAIN"; asked "passes xargs's input on through an expansion"
+  # Pins: writes are allowed outside a lane (as xargs tee), the input only read, writes that do not
+  # reach it, and a script that does not name it.
+  decide "cat l | xargs sh -c 'truncate -s0 \"\$1\"' _" "$MAIN"; allowed
+  decide "cat l | xargs -I{} sh -c 'cp {} out/'"; allowed
+  decide "cat l | xargs sh -c 'echo \$HOME; cp \"\$1\" out/' _"; allowed
+  decide "cat l | xargs sh -c 'echo \"\$1\" > out/list.txt' _"; allowed
+  decide "cat l | xargs -I{} sh -c 'find {} -name x -print'"; allowed
+  decide "cat l | xargs -I f sh -c 'echo \$1 >/dev/null' _"; allowed
+  decide "cat l | xargs sh -c 'truncate -s0 out/x'"; allowed
+}
+
+@test "git clean: a pathspec naming the lane root cleans below it; exported GIT_WORK_TREE / GIT_DIR earlier on the line (#580)" {
+  mkdir -p "$T/other/repo" "$LANE/src"
+  git -C "$T/other/repo" init -q
+  git -C "$T/other/repo" config core.worktree "$T/other"
+  # `-- ..` from src is the lane root: git cleans what is below it, never the root.
+  decide "git -C src clean -fdx -- .."; allowed
+  decide "git clean -fdx -- ."; allowed
+  decide "git clean -fdx -- $LANE"; allowed
+  decide "git -C src clean -fdx -- ../../main"; denied "git clean src/../../main: outside the lane worktree"
+  decide "git -C src clean -fdx -- ../.."; denied "git clean src/../..: protected path $HOME"
+  # An earlier export or assignment, in sh -c or eval too: judged, and so is the command without it.
+  decide "export GIT_WORK_TREE=$T/other; git clean -fdx"; denied "git clean $T/other/*: outside the lane worktree"
+  decide "GIT_WORK_TREE=$T/other; git clean -fd"; denied "git clean $T/other/*"
+  decide "sh -c 'export GIT_WORK_TREE=$T/other; git clean -fd'"; denied "git clean $T/other/*"
+  decide "eval 'export GIT_DIR=$T/other/repo/.git'; git clean -fd"; denied "git clean $T/other/*"
+  decide "declare -x GIT_DIR=$T/other/repo/.git; git -C src clean -fd"; denied "git clean $T/other/*"
+  decide "export GIT_WORK_TREE=\$HOME; git clean -fdx" "$MAIN"; denied "git clean \$HOME/*: protected path $HOME"
+  # A value the hook cannot spell out or follow is refused.
+  decide "export GIT_WORK_TREE=\$X; git clean -fdx"; denied "git clean (earlier GIT_WORK_TREE=\$X): a work tree the hook cannot spell out"
+  decide "export GIT_DIR=\$X; git clean -fdx" "$MAIN"; asked "git clean (git dir \$X): a git dir the hook cannot spell out or read"
+  decide "read GIT_DIR; git clean -fdx"; denied "git clean (earlier read GIT_DIR): a GIT_WORK_TREE or GIT_DIR the hook cannot follow"
+  decide "GIT_WORK_TREE+=/x; git clean -fdx"; denied "earlier GIT_WORK_TREE+=/x"
+  # Pins: an earlier value inside the lane, one set for the command or --work-tree wins, a dry
+  # run, an export or unset with no value, and a later export.
+  decide "export GIT_WORK_TREE=src; git clean -fdx"; allowed
+  decide "export GIT_WORK_TREE=$T/other; GIT_WORK_TREE=src git clean -fdx"; allowed
+  decide "export GIT_WORK_TREE=$T/other; git --work-tree=src clean -fdx"; allowed
+  decide "export GIT_WORK_TREE=$T/other; git clean -n"; allowed
+  decide "export GIT_DIR; unset GIT_WORK_TREE; git clean -fdx"; allowed
+  decide "git clean -fdx; export GIT_WORK_TREE=$T/other"; allowed
+}
+
+@test "git clean: a gitfile is followed one hop; GIT_DIR=.git in a lane worktree cleans the lane (#580)" {
+  mkdir -p "$T/other/repo" "$LANE/src"
+  git -C "$T/other/repo" init -q
+  git -C "$T/other/repo" config core.worktree "$T/other"
+  printf 'gitdir: %s\n' "$T/other/repo/.git" >"$T/gitfile"
+  decide "GIT_DIR=$T/gitfile git clean -fdx"; denied "git clean $T/other/*: outside the lane worktree"
+  # A relative gitdir: line, from the gitfile's directory.
+  mkdir -p "$T/g2"; printf 'gitdir: ../other/repo/.git\n' >"$T/g2/gf"
+  decide "git --git-dir=$T/g2/gf clean -fd"; denied "git clean $T/other/*"
+  # A gitfile to a gitfile, one that is no gitfile, an unreadable one, a commondir's config that
+  # cannot be read: refused.
+  printf 'gitdir: %s\n' "$T/gitfile" >"$T/gf2"
+  decide "GIT_DIR=$T/gf2 git clean -fdx"; denied "git clean (git dir $T/gf2): a git dir the hook cannot spell out or read"
+  printf 'nonsense\n' >"$T/gf3"
+  decide "GIT_DIR=$T/gf3 git clean -fdx"; denied "a git dir the hook cannot spell out or read"
+  : >"$T/gf4"; chmod 000 "$T/gf4"
+  decide "GIT_DIR=$T/gf4 git clean -fdx"; denied "a git dir the hook cannot spell out or read"
+  chmod 644 "$T/gf4"
+  mkdir -p "$T/wt1"; printf 'gone\n' >"$T/wt1/commondir"
+  decide "GIT_DIR=$T/wt1 git clean -fdx"; denied "a git dir the hook cannot spell out or read"
+  : >"$T/wt2"; mkdir -p "$T/wt3"
+  chmod 000 "$T/wt2"
+  printf '%s\n' "$T/wt2" >"$T/wt3/commondir"
+  decide "GIT_DIR=$T/wt3 git clean -fdx"; denied "a git dir the hook cannot spell out or read"
+  chmod 644 "$T/wt2"
+  # A linked worktree's git dir: its commondir's config, and config.worktree too.
+  local wg="$MAIN/.git/worktrees/lane"
+  git -C "$T/other/repo" config core.worktree "$T/other"
+  printf '[core]\n\tworktree = %s\n' "$T/other" >"$wg/config.worktree"
+  decide "GIT_DIR=.git git clean -fdx"; denied "git clean $T/other/*: outside the lane worktree"
+  rm "$wg/config.worktree"
+  git -C "$MAIN" config core.worktree "$T/other"
+  decide "GIT_DIR=$LANE/.git git -C src clean -fdx"; denied "git clean $T/other/*"
+  git -C "$MAIN" config --unset core.worktree
+  # Pins: the lane's own gitfile, from the lane or below it, names no core.worktree: the cwd.
+  decide "GIT_DIR=.git git clean -fdx"; allowed
+  decide "GIT_DIR=../.git git -C src clean -fdx"; allowed
+  decide "git --git-dir=$LANE/.git clean -fd"; allowed
+}
+
+@test "wrappers: --help and --version run nothing; time -o F writes F (#580)" {
+  mkdir -p "$HOME/.ssh" "$LANE/out"
+  # Pins: help and version, at the top level, after xargs and under find -exec.
+  local w
+  for w in 'timeout --help' 'nice --version' 'env --help' 'sudo --help' 'time --version' 'stdbuf --help rm -rf ~'; do
+    decide "$w"; allowed
+  done
+  decide "cat l | xargs nice --help"; allowed
+  decide "find $HOME/.ssh -exec timeout --help rm {} +"; allowed
+  # time -o F, -oF, a cluster, --output=F and --output F: F is a write.
+  for w in "time -o $HOME/t" "time -o$HOME/t" "time -po $HOME/t" "time --output=$HOME/t" "time --output $HOME/t"; do
+    decide "$w ls"; denied "time -o $HOME/t: writes outside the lane worktree"
+  done
+  decide "cat l | xargs time -o $HOME/t ls"; denied "time -o $HOME/t"
+  decide "find . -exec time -o $HOME/t ls \;"; denied "find -exec time -o $HOME/t: writes outside the lane worktree"
+  decide "find . -exec time -o {}.t ls \;"; denied "find -exec time -o {}.t: it writes a file named from each match"
+  decide "find . -execdir time -o t ls \;" "$MAIN"; asked "find -execdir time -o t"
+  # Pins: inside the lane, outside a lane, and an unknown option still fails closed.
+  decide "time -o out/t ls"; allowed
+  decide "time -o $HOME/t ls" "$MAIN"; allowed
+  decide "find . -exec time -o out/t ls \;"; allowed
+  decide "timeout --frob 5 ls"; denied "timeout --frob: an option the hook does not know"
+}
+
+@test "find -empty -delete stays the start itself: the lane is empty only when nothing is below it (#580)" {
+  decide "find . -empty -delete"; denied "find -delete .: that is the lane worktree itself"
+  decide "find . -type d -empty -delete"; denied "that is the lane worktree itself"
+  decide "find $LANE -empty -delete" "$LANE"; denied "that is the lane worktree itself"
+  # Pins: -mindepth 1 leaves the start alone.
+  decide "find . -mindepth 1 -empty -delete"; allowed
+  decide "find . -mindepth 1 -type d -empty -delete"; allowed
 }
 
 @test "find -exec sh -c: discarded output and sed -n are no writes; links a command earlier in the line brings in are asked (#566)" {
