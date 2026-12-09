@@ -91,6 +91,18 @@ ENV=env_0123abc
   [[ "$output" == review$'\t'trig_01B* ]]
 }
 
+@test "render: a source is listed once when the target repository is the waaagh checkout itself" {
+  for role in orchestrator review; do
+    run rt render --role "$role" --repo kaeawc/waaagh --env "$ENV"
+    [ "$status" -eq 0 ]
+    urls=$(jq -r '[.job_config.ccr.session_context.sources[].git_repository.url] | join(" ")' <<<"$output")
+    [ "$(tr ' ' '\n' <<<"$urls" | sort | uniq -d)" = "" ]
+    [[ "$urls" == "https://github.com/kaeawc/waaagh"* ]]
+  done
+  run rt render --role orchestrator --repo kaeawc/waaagh --env "$ENV"
+  [ "$(jq '.job_config.ccr.session_context.sources | length' <<<"$output")" -eq 2 ]
+}
+
 @test "labels: dry run by default, --apply creates only the missing ones" {
   run rt labels --repo o/r
   [ "$status" -eq 0 ]

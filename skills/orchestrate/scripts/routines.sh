@@ -14,7 +14,8 @@
 #        routines.sh labels --repo OWNER/REPO [--apply]
 #   roles    the four roles, one per line: orchestrator implement repair review
 #   render   the body for RemoteTrigger create: the prompt from templates/routines/ROLE.txt with
-#            {{REPO}}, {{STORE}} and {{WAAAGH}} filled in, the sources the role needs, its model, and
+#            {{REPO}}, {{STORE}} and {{WAAAGH}} filled in, the sources the role needs (each once, so
+#            waaagh's own routines do not list it twice), its model, and
 #            enabled=false. The orchestrator runs hourly at minute M (default 7); a worker has no
 #            schedule (hook wires its GitHub trigger). --update prints the body for RemoteTrigger
 #            update instead (prompt, sources, model, schedule; never the name or enabled), which is
@@ -92,7 +93,9 @@ case "$op" in
           session_context: {
             allowed_tools: ["Bash", "Read", "Write", "Edit", "Glob", "Grep"],
             model: $model,
-            sources: [$sources | split(" ")[] | {git_repository: {url: "https://github.com/\(.)"}}]}}}}
+            sources: [$sources | split(" ")
+                      | reduce .[] as $s ([]; if index([$s]) then . else . + [$s] end)
+                      | .[] | {git_repository: {url: "https://github.com/\(.)"}}]}}}}
       + (if $cron == "" then {} else {cron_expression: $cron} end)
       + (if $update == "yes" then {} else {name: $name, enabled: false, clear_mcp_connections: true} end)' ;;
   hook)
