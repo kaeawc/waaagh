@@ -1172,9 +1172,10 @@ A=x\"\$0\" git clean -fdx'" "$LANE" "inside a longer word"
     'parallel --results=$HOME/.ssh/r echo ::: a'; do
     expect deny "$c" "$LANE" "writes outside the lane worktree"
   done
-  # A ! alias runs from the top of the work tree.
+  # A ! alias runs from the top of the work tree: ../main there is the main checkout, not lane/main.
+  # (Not `..`: that is $T, an ancestor of $HOME, judged as a protected path where TMPDIR is real.)
   mkdir -p "$LANE/src"
-  expect deny "git -c alias.x='!rm -rf ..' x" "$LANE/src" "outside the lane worktree"
+  expect deny "git -c alias.x='!rm -rf ../main' x" "$LANE/src" "outside the lane worktree"
   # Paths from parallel's input (`:::` too), as from xargs's; what it cannot follow: refused.
   for c in 'parallel rm -rf ::: ~' 'ls | parallel rm' 'parallel -j4 rm {} ::: a' 'parallel --jobs 4 rm {.} ::: a' \
     'parallel -I ,, rm ,, ::: a' 'parallel rm {2} ::: a ::: b' 'ls | parallel' 'parallel ::: "$X"' 'parallel "$X" ::: a' \
