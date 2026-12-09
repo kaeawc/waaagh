@@ -13,7 +13,11 @@
 #            holder has it. With --device (an adb serial, simulator UDID, AVD name or golden id)
 #            and no --host it takes one lock per device, <path>.d/<ID>.lock (. and : in ID written
 #            %2E and %3A), all or none, under one token; refused while another live holder has one
-#            of them or the whole host. Otherwise (--host, or no --device) it takes the host lock,
+#            of them or the whole host. A failed claim removes only the locks it created: WHO's own
+#            earlier lock on one of its devices is put back as it was. Usage errors (exit 2): an ID
+#            whose lock file name would pass 230 bytes, and two IDs in one call that differ only in
+#            case (one lock file on a case-insensitive disk; an ID given twice counts once).
+#            Otherwise (--host, or no --device) it takes the host lock,
 #            <path>, recording any --device there; refused while another name holds a live device
 #            lock: a whole-host claim waits for a drained host.
 #   release  removes every lock (host and device) whose token is --token, or whose holder is WHO
@@ -22,8 +26,8 @@
 #            held name=<who> pid=<pid> age=<seconds> live=<yes|no> [devices=<id,...>]
 #   record   adds each --device to the live claim whose token is T (a simulator created after the
 #            claim): to a host lock's list, or, for a device claim, as a new device lock under the
-#            same name and token (exit 3 while another live holder has it); prints
-#            "recorded <id,...>"; exit 4 when T does not hold a live lock
+#            same name and token, all or none (exit 3, adding none, while another live holder has
+#            one of them); prints "recorded <id,...>"; exit 4 when T does not hold a live lock
 #   check    run before every adb or simctl command: exit 0 ("owned <ID> by <who>") only when a
 #            live lock is held by WHO (or token T) and lists ID as its device (ID's own lock, else
 #            the host lock); with --avd,
@@ -59,7 +63,15 @@
 # still reads exactly as it did when judged (token, pid and start included).
 # Device locks are taken, judged and removed under the same guard as the host lock, so a host
 # claim and a device claim never both pass their checks. models/device-lock models the host lock
-# only. An older copy knows no device locks: it takes the host lock over live device locks.
+# only. An older copy knows no device locks, only <path>. So while any device lock is live, and no
+# live host claim is there, <path> holds a marker in the format older copies read as a live holder
+# that never goes stale: "0 9999999999 per-device-locks" (no PID, so no PID check; a timestamp far
+# in the future, so never too old), then a random token. An older copy's claim (device or host),
+# record and check are then refused. This copy reads the marker as "device locks present", never
+# as a host holder (status does not list it), and refuses --name per-device-locks. Under the
+# guard, every claim, release and record ends by writing the marker when a device lock is live
+# and <path> is absent or stale, and removing it when none is live. A device holder that dies
+# without a release leaves the marker until the next claim, release or record of this copy.
 # Residuals with an older copy (models/device-lock, DeviceLock_flock_mixed.cfg); between older
 # copies the same races were there before. Update every copy together.
 # - An older copy breaks a guard on a kill -0 verdict that may be out of date: one that judged a
@@ -91,6 +103,19 @@ case "${1:-}" in -h | --help) orch_usage; exit 0 ;; -*) echo "device-lock.sh: un
 cmd=${1:-}
 if [[ -n "$cmd" ]]; then shift; fi
 name="" pid=$PPID path="" repo="" stale=9 token="" sdir="" devs="" avd="" sim=0 host=0
+marker_name=per-device-locks marker_at=9999999999   # the marker in <path> (see the header)
+# add_dev ID: append ID to devs once; exit 2 when its lock file name would be too long, or when
+# another ID of this call differs from it only in case.
+add_dev() {
+  local e=${1//./%2E}
+  e=${e//:/%3A}
+  ((${#e} <= 225)) || { echo "device-lock.sh: --device too long for a lock file name (${#e} bytes encoded, at most 225): $1" >&2; exit 2; }
+  if [[ ",$devs," == *",$1,"* ]]; then return 0; fi
+  shopt -s nocasematch
+  if [[ ",$devs," == *",$1,"* ]]; then shopt -u nocasematch; echo "device-lock.sh: --device $1 and another --device differ only in case (one lock file on a case-insensitive disk)" >&2; exit 2; fi
+  shopt -u nocasematch
+  devs=${devs:+$devs,}$1
+}
 while (($#)); do
   case "$1" in
     --name) name=$2; shift 2 ;;
@@ -103,7 +128,7 @@ while (($#)); do
     --stale-hours) stale=$2; shift 2 ;;
     --device)
       [[ "${2:-}" =~ ^[A-Za-z0-9._:-]+$ ]] || { echo "device-lock.sh: bad --device: ${2:-}" >&2; exit 2; }
-      devs=${devs:+$devs,}$2; shift 2 ;;
+      add_dev "$2"; shift 2 ;;
     --avd) avd=$2; shift 2 ;;
     --simulator) sim=1; shift ;;
     --host) host=1; shift ;;
@@ -113,6 +138,7 @@ done
 case "$cmd" in claim | release | status | record | check) ;; *) orch_usage >&2; exit 2 ;; esac
 [[ "$cmd" == claim || "$host" == 0 ]] || { echo "device-lock.sh: --host is for claim" >&2; exit 2; }
 [[ "$cmd" != claim || -n "$name" ]] || { echo "device-lock.sh: --name is required" >&2; exit 2; }
+[[ "$name" != "$marker_name" ]] || { echo "device-lock.sh: --name $marker_name is reserved" >&2; exit 2; }
 [[ "$cmd" != release || -n "$name" || -n "$token" ]] || { echo "device-lock.sh: --name or --token is required" >&2; exit 2; }
 [[ "$cmd" != record || ( -n "$token" && -n "$devs" ) ]] || { echo "device-lock.sh: record needs --token and --device" >&2; exit 2; }
 [[ "$cmd" != check || ( ( -n "$name" || -n "$token" ) && -n "$devs" && "$devs" != *,* ) ]] ||
@@ -272,6 +298,7 @@ take_guard() {
 # kernel drops the flock when the run ends.
 drop_guard() {
   if [[ "$held" == yes ]] && own_guard; then
+    sync_marker || true
     rm -f "$guard/pid" "$guard/start" 9>&-
     rmdir "$guard" 9>&- 2>/dev/null || true
   fi
@@ -297,7 +324,7 @@ put_lock() {
 clear_judged() {
   lk=$1
   read_lock || return 0
-  [[ "$live" != yes || "$h_name" == "$name" ]] || return 1
+  [[ "$live" != yes || "$h_name" == "$name" ]] || is_marker || return 1
   lock_unchanged || return 1
   rm -f "$1" 9>&-
 }
@@ -328,12 +355,63 @@ token_devices_into() {
   done
   printf -v "$1" '%s' "$l"
 }
+# is_marker: the lock just read is the marker older copies see while device locks are live.
+is_marker() { [[ "$h_name" == "$marker_name" && "$h_pid" == 0 && "$h_at" == "$marker_at" ]]; }
+# sync_marker (under the guard, as a claim, release or record ends): the marker is in <path>
+# exactly while a device lock is live and no live host claim is there.
+sync_marker() {
+  local f any=no t tmp="$path.new.$$"
+  for f in "$ddir"/*.lock; do
+    [[ -e "$f" ]] || continue
+    lk=$f
+    if read_lock && [[ "$live" == yes ]]; then any=yes; break; fi
+  done
+  lk=$path
+  if read_lock; then
+    if is_marker; then
+      if [[ "$any" == no ]] && lock_unchanged; then rm -f "$path" 9>&-; fi
+      return 0
+    fi
+    # A live host claim (or one an older copy is still writing): older copies see it already.
+    [[ "$live" != yes && "$any" == yes ]] || return 0
+    lock_unchanged || return 0
+    rm -f "$path" 9>&-
+  fi
+  [[ "$any" == yes ]] || return 0
+  t=$(exec 9>&-; od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
+  if { printf '0 %s %s\ntoken=%s start=\n' "$marker_at" "$marker_name" "$t" >"$tmp"; } 2>/dev/null; then
+    perl -e 'link($ARGV[0], $ARGV[1]) or exit 1' "$tmp" "$path" 9>&- 2>/dev/null || true
+  fi
+  rm -f "$tmp" 9>&- 2>/dev/null || true
+}
+# take_device FILE ID: put this claim's lock on ID in FILE. WHO's own earlier lock there is kept
+# as FILE.old.<pid> until the claim ends, so give_back can put it back.
+take_device() {
+  rm -f "$1.old.$$" 9>&-
+  lk=$1
+  if read_lock && [[ "$live" == yes && "$h_name" == "$name" ]]; then
+    lock_unchanged || return 1
+    perl -e 'link($ARGV[0], $ARGV[1]) or exit 1' "$1" "$1.old.$$" 9>&- 2>/dev/null || return 1
+    rm -f "$1" 9>&-
+  else
+    clear_judged "$1" || return 1
+  fi
+  put_lock "$1" "$2"
+}
+# give_back FILE: undo take_device: remove this claim's lock, then put back WHO's earlier one.
+give_back() {
+  lk=$1
+  if read_lock && [[ "$h_token" == "$new_token" ]] && lock_unchanged; then rm -f "$1" 9>&-; fi
+  if [[ -e "$1.old.$$" ]]; then perl -e 'link($ARGV[0], $ARGV[1])' "$1.old.$$" "$1" 9>&- 2>/dev/null || true; fi
+  rm -f "$1.old.$$" 9>&-
+}
 
 case "$cmd" in
   status)
     any=no
     lk=$path
-    if read_lock; then echo "held name=$h_name pid=$h_pid age=$age live=$live${h_devs:+ devices=$h_devs}"; any=yes; fi
+    # The marker is no holder: the device locks it stands for are listed below.
+    if read_lock && ! is_marker; then echo "held name=$h_name pid=$h_pid age=$age live=$live${h_devs:+ devices=$h_devs}"; any=yes; fi
     # One line per device claim: its device locks grouped by token (a partly written one alone).
     keys=() heads=() kdevs=()
     for f in "$ddir"/*.lock; do
@@ -360,7 +438,7 @@ case "$cmd" in
     lk=$path
     if [[ -n "$devs" && "$host" == 0 ]]; then
       # A device claim: refused while another name holds the whole host or one of its devices.
-      if read_lock && [[ "$live" == yes && "$h_name" != "$name" ]]; then echo "held by $h_name (pid $h_pid, ${age}s) for the whole host"; exit 3; fi
+      if read_lock && ! is_marker && [[ "$live" == yes && "$h_name" != "$name" ]]; then echo "held by $h_name (pid $h_pid, ${age}s) for the whole host"; exit 3; fi
       for d in ${devs//,/ }; do
         dev_file_into lk "$d"
         if read_lock && [[ "$live" == yes && "$h_name" != "$name" ]]; then echo "held by $h_name (pid $h_pid, ${age}s) on device $d"; exit 3; fi
@@ -369,18 +447,20 @@ case "$cmd" in
       taken=()
       for d in ${devs//,/ }; do
         dev_file_into f "$d"
-        if clear_judged "$f" && put_lock "$f" "$d"; then taken+=("$f"); continue; fi
-        # All or none: give back the device locks this run took.
-        for f in "${taken[@]}"; do lk=$f; if read_lock && [[ "$h_token" == "$new_token" ]] && lock_unchanged; then rm -f "$f" 9>&-; fi; done
+        if take_device "$f" "$d"; then taken+=("$f"); continue; fi
+        # All or none: undo this run's device locks (this one included), putting back WHO's own
+        # earlier ones. ${a[@]+...}: bash 3.2 calls an empty array unbound.
+        for f in ${taken[@]+"${taken[@]}"} "$f"; do give_back "$f"; done
         echo "lost the race for $d"; exit 3
       done
+      for f in ${taken[@]+"${taken[@]}"}; do rm -f "$f.old.$$" 9>&-; done
       echo "claimed"
       echo "token $new_token"
       exit 0
     fi
     # A host claim (--host, or no --device): refused while another name holds the host lock or
-    # any device lock.
-    if read_lock; then
+    # any device lock (the marker only says device locks are there: they are judged next).
+    if read_lock && ! is_marker; then
       if [[ "$live" == yes && "$h_name" != "$name" ]]; then echo "held by $h_name (pid $h_pid, ${age}s)"; exit 3; fi
     fi
     if other_device_holder; then echo "held by $h_name (pid $h_pid, ${age}s) on device $o_dev"; exit 3; fi
@@ -404,7 +484,7 @@ case "$cmd" in
       if read_lock && holder_match && lock_unchanged; then rm -f "$f" 9>&-; removed=$((removed + 1)); fi
     done
     lk=$path
-    if read_lock; then
+    if read_lock && ! is_marker; then
       if holder_match; then
         if lock_unchanged; then rm -f "$path" 9>&-; removed=$((removed + 1)); fi
       elif [[ -n "$token" ]]; then
@@ -423,7 +503,7 @@ case "$cmd" in
     trap drop_guard EXIT
     take_guard || exit 3
     lk=$path
-    if read_lock && [[ "$live" == yes && "$h_token" == "$token" ]]; then
+    if read_lock && ! is_marker && [[ "$live" == yes && "$h_token" == "$token" ]]; then
       # A host claim: its lock lists the devices.
       all=$h_devs
       for d in ${devs//,/ }; do
@@ -444,13 +524,21 @@ case "$cmd" in
     done
     [[ "$found" == yes ]] || { echo "not the holder: no live lock with that token"; exit 4; }
     pid=$h_pid ts=$h_at name=$h_name new_token=$token start=$h_start
+    # All or none: judge every device first, then add the new ones, removing them all on a failure.
+    add=""
     for d in ${devs//,/ }; do
       dev_file_into f "$d"
       lk=$f
       if read_lock && [[ "$live" == yes && "$h_token" == "$token" ]]; then continue; fi
       if read_lock && [[ "$live" == yes ]]; then echo "held by $h_name (pid $h_pid, ${age}s) on device $d"; exit 3; fi
-      clear_judged "$f" || { echo "lost the race for $d"; exit 3; }
-      put_lock "$f" "$d" || { echo "lost the race for $d"; exit 3; }
+      add=${add:+$add,}$d
+    done
+    made=()
+    for d in ${add//,/ }; do
+      dev_file_into f "$d"
+      if clear_judged "$f" && put_lock "$f" "$d"; then made+=("$f"); continue; fi
+      for f in ${made[@]+"${made[@]}"}; do lk=$f; if read_lock && [[ "$h_token" == "$token" ]] && lock_unchanged; then rm -f "$f" 9>&-; fi; done
+      echo "lost the race for $d"; exit 3
     done
     token_devices_into all
     echo "recorded $all"
@@ -461,7 +549,7 @@ case "$cmd" in
     dev_file_into lk "$dev"
     if ! read_lock || [[ "$live" != yes ]]; then
       lk=$path
-      if ! read_lock || [[ "$live" != yes ]]; then
+      if ! read_lock || [[ "$live" != yes ]] || is_marker; then
         # No lock covers ID: name the caller's own device claim, when it has one.
         for f in "$ddir"/*.lock; do
           [[ -e "$f" ]] || continue

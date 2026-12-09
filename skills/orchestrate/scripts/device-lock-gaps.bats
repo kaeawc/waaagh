@@ -215,7 +215,7 @@ EOF
   run flock_free "$L.flock"
   [ "$status" -eq 0 ]
   [ -s "$BATS_TEST_TMPDIR/sleepers" ]
-  kill $(cat "$BATS_TEST_TMPDIR/sleepers") 2>/dev/null || true
+  while read -r p; do kill "$p" 2>/dev/null || true; done <"$BATS_TEST_TMPDIR/sleepers"
 }
 
 # --- per-device locks (#563) --------------------------------------------------------------------
@@ -257,9 +257,11 @@ EOF
   # A claim with neither --device nor --host is a host claim.
   dl claim --name measure --pid $$ --path "$L"
   [ "$status" -eq 3 ]
-  [ ! -e "$L" ]
+  # The host lock file holds only the marker older copies read (#563), not measure's claim.
+  [ "$(sed -n 1p "$L")" = "0 9999999999 per-device-locks" ]
   dl release --name lane-a --path "$L"
   [ "$output" = released ]
+  [ ! -e "$L" ]
   dl claim --name measure --pid $$ --host --path "$L"
   [ "$status" -eq 0 ]
   dl claim --name lane-b --pid $$ --device emulator-5556 --path "$L"
@@ -309,4 +311,128 @@ EOF
   [ "$output" = released ]
   dl status --path "$L"
   [ "$output" = free ]
+}
+
+# --- older copies, rollback, usage errors (#563 review) -----------------------------------------
+
+# 33fffac: the last device-lock.sh before per-device locks (origin/main when #563 was written).
+old_copy() {
+  local o="$BATS_TEST_TMPDIR/old"
+  mkdir -p "$o"
+  git -C "$SCRIPTS" show 33fffac:skills/orchestrate/scripts/device-lock.sh >"$o/device-lock.sh" 2>/dev/null || return 1
+  cp "$SCRIPTS/_lib.sh" "$o/"
+  chmod +x "$o/device-lock.sh"
+}
+old() { run "$BATS_TEST_TMPDIR/old/device-lock.sh" "$@"; }
+
+@test "an older copy reads a live device lock as a live holder: its device and host claims wait for the release" {
+  old_copy || skip "the pre-#563 device-lock.sh (33fffac) is not in this clone"
+  dl claim --name lane1 --pid $$ --device emulator-5554 --path "$L"
+  [ "$status" -eq 0 ]
+  old claim --name old --pid $$ --device emulator-5554 --path "$L"
+  [ "$status" -eq 3 ]
+  [[ "$output" == "held by per-device-locks (pid 0, "*"s)" ]]
+  old claim --name old --pid $$ --path "$L"
+  [ "$status" -eq 3 ]
+  # Never stale to an older copy, whatever its --stale-hours, and never its check's holder.
+  old claim --name old --pid $$ --device emulator-5554 --stale-hours 0 --path "$L"
+  [ "$status" -eq 3 ]
+  old check --name old --device emulator-5554 --path "$L"
+  [ "$status" -eq 4 ]
+  [ "$output" = "not owned: the lock is held by per-device-locks" ]
+  # This copy: the marker is no holder.
+  dl check --name lane1 --device emulator-5554 --path "$L"
+  [ "$status" -eq 0 ]
+  dl status --path "$L"
+  [[ "$output" == "held name=lane1 pid=$$ age=0 live=yes devices=emulator-5554" ]]
+  dl release --name lane1 --path "$L"
+  [ "$output" = released ]
+  [ ! -e "$L" ]
+  old claim --name old --pid $$ --device emulator-5554 --path "$L"
+  [ "$status" -eq 0 ]
+  old release --name old --path "$L"
+  [ "$output" = released ]
+  old claim --name old --pid $$ --path "$L"
+  [ "$status" -eq 0 ]
+  # The reverse: the older copy's host claim refuses this copy's device claim.
+  dl claim --name lane1 --pid $$ --device emulator-5554 --path "$L"
+  [ "$status" -eq 3 ]
+}
+
+@test "the marker goes when the last device lock is released or reclaimed, and is put back when a host claim ends" {
+  dl claim --name a --no-pid --device X --path "$L"
+  dl claim --name b --no-pid --device Y --path "$L"
+  dl release --name a --path "$L"
+  [ "$(sed -n 1p "$L")" = "0 9999999999 per-device-locks" ]
+  # b's lock goes stale; the next claim of this copy finds no live device lock and removes the marker.
+  ORCHESTRATE_NOW=$((ORCHESTRATE_NOW + 40000)) dl claim --name c --no-pid --host --path "$L"
+  [ "$status" -eq 0 ]
+  [ "$(awk 'NR == 1 { print $3 }' "$L")" = c ]
+  # Back at the first clock b's lock is live again: releasing the host claim puts the marker back.
+  dl release --name c --path "$L"
+  [ "$(sed -n 1p "$L")" = "0 9999999999 per-device-locks" ]
+  dl release --name b --path "$L"
+  [ ! -e "$L" ]
+  dl claim --name per-device-locks --no-pid --device X --path "$L"
+  [ "$status" -eq 2 ]
+  [ "$output" = "device-lock.sh: --name per-device-locks is reserved" ]
+}
+
+@test "under /bin/bash (3.2), a claim whose first device lock cannot be written loses the race" {
+  mkdir -p "$L.d/emulator-5554.lock"   # a directory where the lock file goes: the write fails
+  run /bin/bash "$SCRIPTS/device-lock.sh" claim --name a --no-pid --device emulator-5554 --path "$L"
+  [ "$status" -eq 3 ]
+  [ "$output" = "lost the race for emulator-5554" ]
+  [ ! -e "$L" ]
+}
+
+@test "a failed claim puts back the caller's own earlier lock on one of its devices" {
+  dl claim --name a --pid $$ --device emulator-5554 --path "$L"
+  t1=$(sed -n 's/^token //p' <<<"$output")
+  before=$(cat "$L.d/emulator-5554.lock")
+  mkdir -p "$L.d/emulator-5556.lock"
+  run /bin/bash "$SCRIPTS/device-lock.sh" claim --name a --pid $$ --device emulator-5554 --device emulator-5556 --path "$L"
+  [ "$status" -eq 3 ]
+  [ "$output" = "lost the race for emulator-5556" ]
+  [ "$(cat "$L.d/emulator-5554.lock")" = "$before" ]
+  dl check --token "$t1" --device emulator-5554 --path "$L"
+  [ "$status" -eq 0 ]
+  run ls "$L.d"
+  [ "$output" = "$(printf '%s\n' emulator-5554.lock emulator-5556.lock)" ]
+  [ "$(sed -n 1p "$L")" = "0 9999999999 per-device-locks" ]
+}
+
+@test "ids that differ only in case, or too long for a file name, are usage errors; one given twice counts once" {
+  dl claim --name a --no-pid --device Pixel --device pixel --path "$L"
+  [ "$status" -eq 2 ]
+  [ "$output" = "device-lock.sh: --device pixel and another --device differ only in case (one lock file on a case-insensitive disk)" ]
+  [ ! -e "$L.d" ]
+  long=$(printf 'a%.0s' {1..226})
+  dl claim --name a --no-pid --device "$long" --path "$L"
+  [ "$status" -eq 2 ]
+  [ "$output" = "device-lock.sh: --device too long for a lock file name (226 bytes encoded, at most 225): $long" ]
+  # Each . is written %2E: 76 dots encode to 228 bytes.
+  dl claim --name a --no-pid --device "$(printf '.%.0s' {1..76})" --path "$L"
+  [ "$status" -eq 2 ]
+  dl claim --name a --no-pid --device "${long:1}" --device Pixel --device Pixel --path "$L"
+  [ "$status" -eq 0 ]
+  dl status --path "$L"
+  [ "$output" = "held name=a pid=0 age=0 live=yes devices=${long:1},Pixel" ]
+}
+
+@test "record is all or none: a device another holder has, or one that cannot be written, adds none" {
+  dl claim --name a --no-pid --device emulator-5554 --path "$L"
+  t=$(sed -n 's/^token //p' <<<"$output")
+  dl claim --name b --no-pid --device emulator-5558 --path "$L"
+  dl record --token "$t" --device emulator-5556 --device emulator-5558 --path "$L"
+  [ "$status" -eq 3 ]
+  [ "$output" = "held by b (pid 0, 0s) on device emulator-5558" ]
+  [ ! -e "$L.d/emulator-5556.lock" ]
+  mkdir -p "$L.d/emulator-5560.lock"
+  run /bin/bash "$SCRIPTS/device-lock.sh" record --token "$t" --device emulator-5556 --device emulator-5560 --path "$L"
+  [ "$status" -eq 3 ]
+  [ "$output" = "lost the race for emulator-5560" ]
+  [ ! -e "$L.d/emulator-5556.lock" ]
+  dl check --token "$t" --device emulator-5554 --path "$L"
+  [ "$status" -eq 0 ]
 }
