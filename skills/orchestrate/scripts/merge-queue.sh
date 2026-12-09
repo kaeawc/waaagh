@@ -348,8 +348,9 @@ case "$cmd" in
         fi
         if [[ "$kstate" == MERGED* ]]; then set_outcome "$qid" merged "PR $known (confirmed on re-check)"; continue; fi
         # A duplicate open PR (supersede-label.sh, #578) is held before any fetch, base merge or
-        # check; pr-merge.sh's exit 14 stays the backstop for a PR labelled since this read.
-        if [[ "$kstate" == *" superseded" ]]; then
+        # check; pr-merge.sh's exit 14 stays the backstop for a PR labelled since this read. Only an
+        # open one: the owner closing it is the answer, and its stale label must not hold it forever.
+        if [[ "$kstate" == "OPEN superseded" ]]; then
           set_outcome "$qid" held "PR $known carries the superseded-candidate label (a newer open PR duplicates it; supersede-label.sh report); closing one of the pair, or removing the label, clears it"; continue
         fi
         # The head this queue last pushed stands for the PR's head here (#210).

@@ -111,6 +111,20 @@ load merge_queue_setup
   [ "$(outcome a)" = merged ]
 }
 
+@test "a known PR the owner closed is not held by its stale superseded-candidate label (#578 review)" {
+  wt a
+  enqueue a
+  mkdir -p "$ORCHESTRATE_STATE_DIR/o__r/merge-queue"
+  echo 5 >"$ORCHESTRATE_STATE_DIR/o__r/merge-queue/a.pr"
+  awk 'NR == 1 { print; next } !d && /^echo "\$all" >>/ { print; print "case \"$all\" in \"pr view\"*) echo '"'"'{\"state\":\"CLOSED\",\"labels\":[{\"name\":\"superseded-candidate\"}]}'"'"'; exit 0 ;; esac"; d = 1; next } { print }' \
+    "$BATS_TEST_TMPDIR/bin/gh" >"$BATS_TEST_TMPDIR/gh.new"
+  mv "$BATS_TEST_TMPDIR/gh.new" "$BATS_TEST_TMPDIR/bin/gh"; chmod +x "$BATS_TEST_TMPDIR/bin/gh"
+  run mqr run-once
+  # The early hold is skipped; what a closed known PR does next is main's path (#578 follow-up).
+  [[ "$(sed -n 2p "$ORCHESTRATE_STATE_DIR/o__r/merge-queue/a.outcome")" != "PR 5 carries the superseded-candidate label"* ]]
+  grep -q 'pr view 5' "$FX/calls"
+}
+
 @test "a transient lookup failure parks one item as waiting and the pass goes on" {
   wt a
   wt b
