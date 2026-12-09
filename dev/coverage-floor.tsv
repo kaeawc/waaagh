@@ -58,6 +58,7 @@ skills/orchestrate/scripts/pr-merge.sh	97
 skills/orchestrate/scripts/pr-ready.sh	98
 skills/orchestrate/scripts/push-verify.sh	80
 skills/orchestrate/scripts/regen-merge.sh	94
+skills/orchestrate/scripts/registry-merge.sh	94
 skills/orchestrate/scripts/relay.sh	94
 skills/orchestrate/scripts/repair-writer.sh	94
 skills/orchestrate/scripts/reship.sh	80

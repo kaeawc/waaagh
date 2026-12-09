@@ -586,6 +586,20 @@ and MCP docs tables, the `AGENTS.md` map, the `lib.rs` module lists, CLI flag ta
   descriptions about the budget.
 - Resolve a conflict in these files by keeping both sides, then regenerate what is generated
   (lockfiles, snapshots). A conflict that needs a behavior decision stops the lane.
+- `"$SCRIPTS/registry-merge.sh" --worktree DIR --base main` does this mechanically (#458): it
+  merges the base, resolves a `merge-sensitive` text file only when both sides just insert rows
+  (each side's inserted block kept whole, next to its related row; an identical block at one spot
+  goes in once; two blocks at one spot only when both are plain rows of the table they follow,
+  else it refuses: a block that opens a table or section would take the other side's rows into
+  it), then stops on duplicate keys the merge introduced (TOML, one-key-per-line JSON, Markdown
+  first columns and list items, repeated lines in other files; a duplicate already on a side only
+  warns), on any baseline named by a `budget: PATH` line of `<state dir>/registry-checks` that
+  rose above the base branch's (a comma separates numbers: write `2100`, not `2,100`), and on a
+  failure of the other lines there, run as checks (a lockfile check, the budget test, a
+  cross-target lint). Any failure aborts the merge and names
+  the files and reasons; the worktree is left clean at its pre-merge HEAD (exit 3 conflict, 4
+  duplicate, 5 check, 6 budget, 7 the merge commit failed). Generated files still go through
+  `regen-merge.sh`.
 
 ### Merge queue lessons
 
