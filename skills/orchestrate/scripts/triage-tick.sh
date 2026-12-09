@@ -17,8 +17,8 @@
 #            one gh-snapshot.sh call (which also refreshes the per-head cache review-gate.sh check
 #            reads); omitted with no open PR. A PR the merge pass holds as a duplicate (a labelled
 #            or carried row in <state dir>/superseded, supersede-label.sh, read locally; #578) is
-#            no review candidate: it is left out of the counts and the rounds lines and named in
-#            superseded=.
+#            no review candidate: it is left out of the counts, the rounds lines and the
+#            reviewed-draft and shipped-blocked lines (#590), and named in superseded=.
 #            The count comes from the open-PR read dispatch needs (gh-issues.sh prs-open, over REST
 #            where GraphQL is refused); should that read fail there, from the snapshot.
 #       reviewed-draft #<pr> review=<verdict|none> rollup=<state>: <mark ready?|held (until:<event>)
@@ -412,7 +412,8 @@ if [[ -n "${suspect:-}" ]]; then
   fi
 fi
 # PRs the merge pass holds as duplicates (supersede-label.sh's records, read locally, #578): no
-# review is spent on them, so they leave the reviews= counts and the rounds lines.
+# review is spent on them, so they leave the reviews= counts, the rounds lines, and the
+# reviewed-draft and shipped-blocked lines (#590): the owner's answer is closing one of the pair.
 sup_held=$(awk -F'\t' '($3 == "labelled" || $3 == "carried") && $1 ~ /^[0-9]+$/ { print $1 }' "$state/superseded" 2>/dev/null | sort -un | paste -sd, - || true)
 if [[ "$open" != unknown && "$open" != 0 ]]; then
   reviews="reviews=unknown"
@@ -468,7 +469,7 @@ if [[ -n "$snap" ]]; then
     fi
     [[ "$what" == "marked ready" ]] || ndraft=$((ndraft + 1))
     drafts+="reviewed-draft #$n review=${v:-none} rollup=$roll: $what"$'\n'
-  done < <(jq -r '.[] | select(.draft == true) | [.number, .head, .rollup] | @tsv' <<<"$snap")
+  done < <(jq -r --argjson h "[$sup_held]" '.[] | select(.draft == true and (.number | IN($h[]) | not)) | [.number, .head, .rollup] | @tsv' <<<"$snap")
 fi
 ((ndraft == 0)) || reasons+=("reviewed-draft=$ndraft")
 
@@ -498,9 +499,9 @@ if [[ "$loop" != alive && "$open" != unknown && "$open" != 0 ]]; then reasons+=(
 # READY. pr-ready.sh runs only when there is such a candidate, so a campaign without one pays nothing.
 shipped_lines=""
 if [[ -n "$snap" ]] && sh_rows=$(orch_run review-ledger.sh shipped --repo "$repo" 2>/dev/null) && [[ -n "$sh_rows" ]]; then
-  cands=$(jq -r --rawfile sh <(printf '%s\n' "$sh_rows") '
+  cands=$(jq -r --argjson h "[$sup_held]" --rawfile sh <(printf '%s\n' "$sh_rows") '
     ([$sh | split("\n")[] | select(length > 0) | split("\t")[0]]) as $s
-    | [.[] | select(.draft != true) | .number | tostring | select(IN($s[]))] | unique_by(tonumber) | .[]' <<<"$snap")
+    | [.[] | select(.draft != true and (.number | IN($h[]) | not)) | .number | tostring | select(IN($s[]))] | unique_by(tonumber) | .[]' <<<"$snap")
   if [[ -n "$cands" ]]; then
     sb_args=(--repo "$repo")
     for c in $cands; do sb_args+=(--pr "$c"); done

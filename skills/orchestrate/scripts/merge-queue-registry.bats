@@ -187,3 +187,26 @@ CASES
   grep -q '^fatal: merge-tree spy$' "$ORCHESTRATE_STATE_DIR/o__r/merge-queue/logs/a.log"
   [ -z "$(calls)" ]
 }
+
+@test "generated globs: ** crosses directories and ? matches one character; * stays within one (#578 review)" {
+  spy
+  sensitive 'reg/'
+  printf 'reg/**/gen?.txt\ttrue\n' >"$ORCHESTRATE_STATE_DIR/o__r/generated-files.tsv"
+  on_main reg/sub/gen1.txt 'alpha\nzulu\n'
+  wt a
+  on_lane a reg/sub/gen1.txt 'alpha\nbravo\nzulu\n'
+  on_main reg/sub/gen1.txt 'alpha\ncharlie\nzulu\n'
+  enqueue a
+  run mqr run-once
+  [ "$status" -eq 0 ]
+  [ "$(outcome a)" = conflict ]
+  [[ "$(reason a)" == "reg/sub/gen1.txt: a registry file and a generated file, not row-merged without regenerating; see "* ]]
+  [ -z "$(calls)" ]
+  # `*` does not cross the `/`, and `?` is one character: neither glob names the file, so it is row-merged.
+  printf 'reg/*.txt\ttrue\nreg/**/gen?x.txt\ttrue\n' >"$ORCHESTRATE_STATE_DIR/o__r/generated-files.tsv"
+  run mqr retry a
+  run mqr run-once
+  [ "$status" -eq 0 ]
+  [[ "$(reason a)" != *"a registry file and a generated file"* ]]
+  [ -n "$(calls)" ]
+}

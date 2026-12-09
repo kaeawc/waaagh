@@ -429,6 +429,29 @@ two_rivals_go() {
   [ "$output" = 2 ]
 }
 
+@test "a released PR whose relabel write fails gets a warn line and no relabelled line, and is labelled next pass (#578 review)" {
+  { opr 5 "" 7; opr 8 "" 7; } | open_prs; route_open
+  sl pass
+  labelled ""
+  sl pass
+  [ "$output" = "released 5 label removed by the owner; merges and reviews resume" ]
+  { opr 5 "" 7; opr 8 "" 7; opr 9 "" 7; } | open_prs
+  sed -i.bak '/POST/d' "$FX/routes.tsv"
+  sl pass
+  [ "$status" -eq 10 ]
+  [ "${lines[0]}" = "warn: could not label PR 5 superseded-candidate; excluded this pass, retried next pass" ]
+  [ "${lines[2]}" = "exclude 5" ]
+  run grep -c '^relabelled' <<<"$output"
+  [ "$output" = 0 ]
+  [ "$(awk -F'\t' '$1 == 5 && $3 == "labelled"' "$REC")" = "" ]
+  gh_route 'api -X POST repos/o/r/issues/*/labels -f labels[]=superseded-candidate' ok.json
+  sl pass
+  [ "$status" -eq 10 ]
+  # The next pass labels it. The failed pass swept the released row of the pair that is gone
+  # (sup:5:8), so this relabel prints no relabelled line: the waiver is not remembered past it.
+  [ "$(awk -F'\t' '$1 == 5 { print $2 ":" $3 }' "$REC")" = "sup:5:9:labelled" ]
+}
+
 @test "a pass waits for the record lock: one held past the wait is exit 3, nothing changed (#578)" {
   { opr 5 "" 7; opr 8 "" 7; } | open_prs; route_open
   mkdir -p "$ORCHESTRATE_STATE_DIR/o__r"
