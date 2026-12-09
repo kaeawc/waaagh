@@ -27,9 +27,10 @@ hook() {
 decision() { jq -r '.hookSpecificOutput.permissionDecision' <<<"$out"; }
 reason() { jq -r '.hookSpecificOutput.permissionDecisionReason' <<<"$out"; }
 # stamp: mark the copy's current version as having passed the canary, so the call path runs alone.
+# The key is the wrapper's: both scripts and which awk, jq and bash run them.
 stamp() {
   local k
-  k=$(cksum <"$D/lane-safety.sh")
+  k=$( { cat "$D/lane-safety.sh" "$D/lane-safety-hook.sh"; command -v awk jq bash; } | cksum)
   mkdir -p "$STAMPS"
   : >"$STAMPS/${k// /-}"
 }
@@ -161,4 +162,31 @@ instrument() {
   run "$D/lane-safety-hook.sh" --no-such-flag </dev/null
   [ "$status" -eq 2 ]
   [[ "$output" == *"Usage: lane-safety-hook.sh"* ]]
+}
+
+@test "a broken jq still gives ask, built without jq (#598 review)" {
+  mkdir -p "$T/bin"
+  printf '#!/bin/sh\necho "dyld: Library not loaded" >&2\nexit 127\n' >"$T/bin/jq"
+  chmod +x "$T/bin/jq"
+  local p
+  p=$(payload 'rm -rf ~')
+  rc=0
+  out=$(PATH="$T/bin:$PATH" "$D/lane-safety-hook.sh" <<<"$p" 2>"$T/err") || rc=$?
+  [ "$rc" -eq 0 ]
+  [ "$(decision)" = ask ]
+  [[ "$(reason)" == *"failed its self-check"* ]]
+}
+
+@test "a stamp does not cover a different awk put first on PATH: the canary runs again and asks (#598 review)" {
+  stamp
+  mkdir -p "$T/bin"
+  printf '#!/bin/sh\nexit 0\n' >"$T/bin/awk"
+  chmod +x "$T/bin/awk"
+  local p
+  p=$(payload 'rm -rf ~')
+  rc=0
+  out=$(PATH="$T/bin:$PATH" "$D/lane-safety-hook.sh" <<<"$p" 2>"$T/err") || rc=$?
+  [ "$rc" -eq 0 ]
+  [ "$(decision)" = ask ]
+  [[ "$(reason)" == *"failed its self-check"* ]]
 }

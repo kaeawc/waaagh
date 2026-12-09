@@ -39,10 +39,14 @@ payload=""
 IFS= read -r -d '' payload || true
 wdir=""
 
-# ask WHY: the fail-closed decision, in lane-safety.sh's own shape; exit 0.
+# ask WHY: the fail-closed decision, in lane-safety.sh's own shape; exit 0. Built without jq when jq
+# itself is what broke (#598 review): the reason is cut to printable ASCII, no quote or backslash.
 ask() {
-  jq -cn --arg r "lane safety: $1; approve only if you know the command is safe" \
-    '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: $r}}'
+  local r="lane safety: $1; approve only if you know the command is safe" o=""
+  o=$(jq -cn --arg r "$r" '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: $r}}' 2>/dev/null) || o=""
+  # shellcheck disable=SC1003 # the tr set is a double quote and a backslash, not an escape
+  if [[ "$o" != *'"permissionDecision":"ask"'* ]]; then r=$(LC_ALL=C tr -cd ' -~' <<<"$r" | tr -d '"\\'); o='{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"'"$r"'"}}'; fi
+  printf '%s\n' "$o"
   exit 0
 }
 # first_err: the first line lane-safety.sh wrote to stderr, or "no message".
@@ -60,7 +64,9 @@ watchdog() {
   read -r -t "$1" _ || st=$?
   ((st > 128)) || return 0
   : >"$wdir/to"
-  kill -KILL "$2" 2>/dev/null
+  # TERM first, so lane-safety.sh's own cleanup runs (its worker and watchdog); KILL if it lingers.
+  kill -TERM "$2" 2>/dev/null || return 0
+  read -r -t 1 _ || kill -KILL "$2" 2>/dev/null
 }
 bounded() {
   local secs=$1 input=$2 pid
@@ -80,7 +86,9 @@ wdir=$(mktemp -d "${TMPDIR:-/tmp}/lane-safety-hook.XXXXXX" 2>/dev/null) || wdir=
 trap 'rm -rf "$wdir"' EXIT
 
 # --- self-check, once per version of lane-safety.sh ----------------------------------------------
-key=$(cksum <"$script" 2>/dev/null) || key=""
+# The key covers this wrapper too, and which awk, jq and bash run them (#598 review): a stub awk
+# put first on PATH after a stamp was written would otherwise judge nothing, unchecked.
+key=$( { cat "$script" "${BASH_SOURCE[0]}"; command -v awk jq bash; } 2>/dev/null | cksum) || key=""
 key=${key// /-}
 stamps=${ORCHESTRATE_STATE_DIR:-${HOME:-/nonexistent}/.claude/orchestrate}/lane-safety-canary
 if [[ -z "$key" || ! -e "$stamps/$key" ]]; then
@@ -103,7 +111,9 @@ fi
 # --- the call -------------------------------------------------------------------------------------
 left=$((8 - SECONDS))
 ((left >= 1)) || ask "the self-check used the hook's time; try the call again"
-bounded "$left" "$payload" "$script"
+# lane-safety.sh's own deadline (default 6) kept 2 seconds inside the wrapper's, so it ends itself.
+dl=$((left - 2)); ((dl <= ${WAAAGH_LANE_SAFETY_DEADLINE:-6})) || dl=${WAAAGH_LANE_SAFETY_DEADLINE:-6}; ((dl >= 1)) || dl=1
+bounded "$left" "$payload" env WAAAGH_LANE_SAFETY_DEADLINE="$dl" "$script"
 if [[ $timedout == yes ]]; then ask "lane-safety.sh did not finish in $left seconds"; fi
 case $rc in
   0 | 2)
