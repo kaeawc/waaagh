@@ -96,7 +96,7 @@ line="waaagh: 3 merged, 1 likely merged worktrees in main - review with"
   [ -z "$output" ]
   refreshed
   read -r first <"$(report)"
-  [[ "$first" =~ ^"# wt-cleanup report at="[0-9]+" pr-closed=yes repo-dir=$M"$ ]]
+  [[ "$first" =~ ^"# wt-cleanup report at="[0-9]+" pr-closed=yes fetch=ok repo-dir=$M"$ ]]
   [ "$(cat "$FX/cleanup-calls")" = "--repo-dir $M --pr-closed" ]   # a dry run: never --apply
   grep -q "fetch -q origin" "$FX/fetches"
   run hook "$T/l0"   # from any worktree of the repository: the same report
@@ -190,7 +190,7 @@ line="waaagh: 3 merged, 1 likely merged worktrees in main - review with"
   [ -z "$output" ]
   r=$(report)
   read -r first <"$r"
-  [[ "$first" =~ ^"# wt-cleanup report at="[0-9]+" pr-closed=yes repo-dir=$M"$ ]]
+  [[ "$first" =~ ^"# wt-cleanup report at="[0-9]+" pr-closed=yes fetch=ok repo-dir=$M"$ ]]
   grep -q $'^remove\t'"$T/s1"$'\tclean, idle 72h, merged (' "$r"
   grep -q $'^keep\t'"$T/lk"$'\tlikely merged (subject)' "$r"
   grep -q $'^keep\t'"$T/wip"$'\tHEAD is not on any remote branch' "$r"
@@ -210,6 +210,53 @@ line="waaagh: 3 merged, 1 likely merged worktrees in main - review with"
   [ -d "$r.lock" ]
   [ ! -e "$FX/fetches" ]
   rmdir "$r.lock"
+}
+
+@test "#539: a failed fetch still writes the report, marked fetch=failed; the lock is released; the next hint says the counts may be stale" {
+  cat >"$BIN/git" <<STUB
+#!/bin/sh
+for a in "\$@"; do
+  if [ "\$a" = fetch ]; then echo "\$*" >>"\$FX/fetches"; echo "fatal: unable to access" >&2; exit 128; fi
+done
+exec "$real_git" "\$@"
+STUB
+  "$SCRIPTS/wt-session-hint.sh" --refresh "$M"
+  r=$(report)
+  read -r first <"$r"
+  [[ "$first" =~ ^"# wt-cleanup report at="[0-9]+" pr-closed=yes fetch=failed repo-dir=$M"$ ]]
+  no_lock
+  run hook
+  [[ "$output" == "$line "*"; the last fetch failed, so the merged counts may be stale)" ]]
+}
+
+@test "#539: a fetch that outlasts ORCHESTRATE_GIT_NET_TIMEOUT is cut off, and the report is still written with fetch=failed" {
+  touch "$FX/fetch-hang"
+  s=$SECONDS
+  ORCHESTRATE_GIT_NET_TIMEOUT=1 "$SCRIPTS/wt-session-hint.sh" --refresh "$M"
+  if [[ ":${SHELLOPTS:-}:" != *:xtrace:* ]]; then (( SECONDS - s <= 20 )); fi
+  read -r first <"$(report)"
+  [[ "$first" == *" pr-closed=yes fetch=failed repo-dir=$M" ]]
+  no_lock
+  run hook
+  [[ "$output" == *"the merged counts may be stale)" ]]
+}
+
+@test "#539: ORCHESTRATE_WT_REPORT_FETCH=0 marks the report fetch=skipped, with no stale clause" {
+  ORCHESTRATE_WT_REPORT_FETCH=0 "$SCRIPTS/wt-session-hint.sh" --refresh "$M"
+  read -r first <"$(report)"
+  [[ "$first" =~ ^"# wt-cleanup report at="[0-9]+" pr-closed=yes fetch=skipped repo-dir=$M"$ ]]
+  run hook
+  [[ "$output" == "$line $SCRIPTS/wt-cleanup.sh --repo-dir $M (dry run; removing needs --apply after the owner agrees)" ]]
+}
+
+@test "#539: a report written before fetch= existed (no such field) prints the same summary as ever" {
+  "$SCRIPTS/wt-session-hint.sh" --refresh "$M"
+  r=$(report)
+  sed -i.bak '1s/ fetch=[a-z]*//' "$r"
+  read -r first <"$r"
+  [[ "$first" =~ ^"# wt-cleanup report at="[0-9]+" pr-closed=yes repo-dir=$M"$ ]]
+  run hook
+  [[ "$output" == "$line $SCRIPTS/wt-cleanup.sh --repo-dir $M (dry run; removing needs --apply after the owner agrees)" ]]
 }
 
 @test "silent with nothing to say: no linked worktrees, outside git; bad arguments" {
