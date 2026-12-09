@@ -83,7 +83,8 @@ moved between hives: create the hive and switch to it before launching.
 3. Propose a table: `session id | current title | proposed title | section | pin/archive`. Skip
    rows already correct and rows with `titleSource: "manual"` unless the user asks (they renamed
    it by hand). Mark guesses with `?`.
-4. Wait for the user to approve, edit or drop rows. Never rename, move or archive without that.
+4. Wait for the user to approve, edit or drop rows. Never rename, move or archive without that,
+   except archiving finished workers, which the owner allows standing (`manage-hive-worker`).
 5. Apply. Everything except archive-by-cancel is UI-only, so give the user a checklist grouped by
    action, quickest first:
    - **Move:** Workers page → search the repository → `⌘`-click the rows for one section →

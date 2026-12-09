@@ -134,6 +134,10 @@ engine's claims before dispatching, so that two engines never take the same issu
   reads it. Use `steer` for a running worker. After any message, check with `hive_follow` that the
   worker picked it up before you count it as delivered: four messages to the Hive orchestrator sat
   unread across a whole tick. A message that is only queued is not done. Report it as queued.
+- **One task per worker, from the repository's Snapshot.** Launch a fresh worker for each issue,
+  repair or follow-up, without `environmentSnapshotId` so the repository's Snapshot applies
+  (`hive-cloud-agent` "Repository Snapshots"). Never hand an idle or finished worker new work.
+  Archive a worker once it has finished (merged or closed PR, nothing unpushed, no question).
 - `hive_resume_session` works only on completed or expired runs (HTTP 400 otherwise). A
   `hive_launch_session` 409 "Idempotency-Key was already used" means the same request was already
   sent: list the workers first and launch again only with a changed request.
@@ -764,7 +768,7 @@ their wall caps, and lanes re-run them, which makes it worse.
 A job that only passes on retry, or only from a build-cache hit, hides a red main. The red-main
 fix lane must check whether the greens were real: look for a failed first attempt, a cache restore
 that skipped the work, or a rerun, before declaring the branch healthy. After a burst of merges,
-read main's latest run: a red main becomes an issue and a fix lane (or a steer to the Hive worker
+read main's latest run: a red main becomes an issue and a fix lane (or a fresh Hive worker
 whose PR caused it), and only that fix merges until it is green.
 
 **Known-flake red main reruns itself.** `main-health.sh --auto-rerun` (or
