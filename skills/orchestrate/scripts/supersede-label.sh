@@ -21,7 +21,12 @@
 #   Release, on the next pass, with no sticky state beyond the label and its record:
 #           - the owner removes the label: `released <n> label removed by the owner` and the PR is
 #             merged and reviewed again; the record is kept (`released`) while that same pair is
-#             still reported, so the label is not put back; a different pair labels it again.
+#             still reported, so the label is not put back; a different pair labels it again, with
+#             `relabelled <n> by KEY; the owner released it for KEY...: remove the label again to
+#             release it` (#578: a newer PR joining the chain changes the pair key).
+#           - a PR still held under one pair and reported under a new one (a newer PR joined the
+#             chain, so `sup:P:Q` became `sup:P:R`): the new pair keeps the PR's hold, since and
+#             all, with no second label write (#578); the old pair is carried.
 #           - the pair is no longer reported: one batched read of the states of every such PR and
 #             its rivals (and the PR's labels) decides:
 #             - the PR itself closed or merged (the owner closed the duplicate): nothing printed,
@@ -47,7 +52,10 @@
 #   per PR and pair (key `sup:P:Q` or `conflict:A,B[,...]`); `carried`: a labelled pair no longer
 #   reported while another pair still holds the PR, kept out of `report` and settled with the PR's
 #   other records once none is reported. A label write that fails is warned
-#   (`warn ...`) and retried next pass; the PR is still excluded this pass.
+#   (`warn ...`) and retried next pass; the PR is still excluded this pass. A pass holds a flock
+#   on <state dir>/superseded.lock from reading the records to writing them (#578), waited for
+#   up to 30 s (SUPERSEDE_LABEL_LOCK_WAIT), so two concurrent passes never both act on the same
+#   records (a wrong `released` line); not taken in time: `unknown: ...`, exit 3, nothing changed.
 # Supersede status unknown (the read failed): `unknown: ...`, exit 3, nothing labelled, released
 #   or swept. The merge pass prints it as one warning and goes on: the labels already on PRs still
 #   exclude them, so only a duplicate formed during the failure can be merged. GraphQL refused
@@ -104,12 +112,17 @@ now=$(awk '
     line = (n == 2) ? "PRs " names " each say they supersede the other" : "PRs " names " say they supersede each other in a cycle"
     for (k = 2; k <= NF; k++) printf "%s\tconflict:%s\tsuperseded-conflict: %s — hold both; close one?\n", m[k], key, line
   }' <<<"$out")
+# One pass at a time from here to the record write (#578); the kernel drops the flock at exit.
+{ exec 9>>"$file.lock"; } 2>/dev/null || { echo "unknown: cannot open $file.lock; nothing changed"; exit 3; }
+perl -MFcntl=:flock -e '$SIG{ALRM} = sub { exit 1 }; alarm($ENV{SUPERSEDE_LABEL_LOCK_WAIT} || 30); open(my $f, ">&=", 9) or exit 1; flock($f, LOCK_EX) or exit 1' ||
+  { echo "unknown: another supersede-label.sh pass holds $file.lock; nothing changed"; exit 3; }
 old=$(cat "$file" 2>/dev/null || true)
 nowts=$(orch_iso "$(orch_now)")
 
-# The PRs that carry the label now: read only when a PR labelled on an earlier pass is still reported.
+# The PRs that carry the label now: read only when a PR labelled on an earlier pass is still
+# reported, under the same pair or a new one (#578).
 carrying="" lab_ok=yes
-still=$(awk -F'\t' 'NR == FNR { k[$1 FS $2] = 1; next } ($3 == "labelled" || $3 == "carried") && ($1 FS $2) in k { print $1 }' <(printf '%s\n' "$now") <(printf '%s\n' "$old"))
+still=$(awk -F'\t' 'NR == FNR { k[$1] = 1; next } ($3 == "labelled" || $3 == "carried") && $1 in k { print $1 }' <(printf '%s\n' "$now") <(printf '%s\n' "$old"))
 if [[ -n "$still" ]]; then
   carrying=$("$here/gh-read.sh" --tries 3 -- api --paginate "repos/$repo/issues?labels=$label&state=open&per_page=100" --jq '.[].number' 2>/dev/null) ||
     { lab_ok=no; echo "warn: the PRs labelled $label could not be read; labelled PRs stay excluded"; }
@@ -132,6 +145,11 @@ new="" excl="" lines="" released=" "
 while IFS=$'\t' read -r p key line; do
   [[ -n "$p" ]] || continue
   st=$(awk -F'\t' -v p="$p" -v k="$key" '$1 == p && $2 == k { print ($3 == "carried" ? "labelled" : $3) "\t" $4; exit }' <<<"$old")
+  # A new pair of a PR already held keeps its hold (#578: a newer PR joined the chain); one the
+  # owner released under another pair is labelled again, and says so.
+  waived=""
+  [[ -n "$st" ]] || st=$(awk -F'\t' -v p="$p" '$1 == p && ($3 == "labelled" || $3 == "carried") { print "labelled\t" $4; exit }' <<<"$old")
+  [[ -n "$st" ]] || waived=$(awk -F'\t' -v p="$p" '$1 == p && $3 == "released" { print $2 }' <<<"$old" | paste -sd' ' -)
   status=${st%%$'\t'*} since=${st#*$'\t'}
   if [[ "$status" == released || "$released" == *" $p "* ]]; then
     new+="$p"$'\t'"$key"$'\t'released$'\t'"${since:-$nowts}"$'\t'"$line"$'\n'; continue
@@ -143,6 +161,7 @@ while IFS=$'\t' read -r p key line; do
   fi
   if [[ "$status" != labelled && "$dry" == no ]]; then
     if add_label "$p"; then status=labelled; else echo "warn: could not label PR $p $label; excluded this pass, retried next pass"; fi
+    [[ -z "$waived" || "$status" != labelled ]] || echo "relabelled $p by $key; the owner released it for $waived: remove the label again to release it"
   fi
   [[ "$status" != labelled ]] || new+="$p"$'\t'"$key"$'\t'labelled$'\t'"${since:-$nowts}"$'\t'"$line"$'\n'
   excl+="$p"$'\n' lines+="$line (held since ${since:-$nowts})"$'\n'

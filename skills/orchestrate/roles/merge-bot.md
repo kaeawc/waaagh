@@ -46,7 +46,7 @@ it and run the `gh pr edit N --base <branch>` it prints (the finished base PR's 
    `supersede-check.sh --open` read). Each `exclude <n>` line is a duplicate open PR, or one side of
    a CONFLICT (both sides are held; the owner picks): it now carries the `superseded-candidate`
    label; pass `--hold <n>` for it below, merge it never, and ask no review for it. Report every
-   `superseded-candidate: ...`, `superseded-conflict: ...`, `released <n> ...` and `warn: ...`
+   `superseded-candidate: ...`, `superseded-conflict: ...`, `released <n> ...`, `relabelled <n> ...` and `warn: ...`
    line as printed. You close nothing: the owner closes the duplicate, or removes the label to
    release it; its rival being closed without merging releases it too, and a rival that merged
    keeps it held (`duplicates merged PR #B`). Exit 3 (`unknown: ...`, the read failed) or 4 (no
@@ -118,6 +118,6 @@ it and run the `gh pr edit N --base <branch>` it prints (the finished base PR's 
 Merged (number, merge SHA, admin + evidence if used); holds released this pass and holds kept
 (`#N until:<event>`, age, reason); `ready-but-skipped: <n> (<reasons>)` when
 pr-ready reported any; every `superseded-candidate:` / `superseded-conflict:` line (for the owner:
-close one?) and `released` line; every `shipped-blocked` line; every `refresh` row with the `approval-refresh.sh` result; per unmerged PR one line with the verdict and
+close one?), `released` and `relabelled` line (the owner may remove the label again); every `shipped-blocked` line; every `refresh` row with the `approval-refresh.sh` result; per unmerged PR one line with the verdict and
 reason (`conflict` → needs the rebase bot; `fail:` → failing check and your classification;
 `threads=` → needs a fix pass or a follow-up issue); `{{BASE}}` health; anything denied.

@@ -301,6 +301,20 @@ snap() { "$SCRIPTS/triage-tick.sh" snapshot --repo o/r --branch main "$@"; }
   [[ "$(snap_line verdict)" != *"review-loop"* ]]
 }
 
+@test "tick: a PR held as a duplicate (superseded-candidate) gets no rounds or review-loop line (#578)" {
+  tick_fixture
+  at $((ORCHESTRATE_NOW - 6 * H)) fix --pr 40
+  at $((ORCHESTRATE_NOW - 2 * H)) fix --pr 40
+  at $((ORCHESTRATE_NOW - 1 * H)) fix --pr 41
+  mkdir -p "$ORCHESTRATE_STATE_DIR/o__r"
+  printf '40\tsup:40:41\tlabelled\tT\tline\n' >"$ORCHESTRATE_STATE_DIR/o__r/superseded"
+  run snap
+  [ "$status" -eq 0 ]
+  [ "$(snap_line rounds)" = "rounds #41=1" ]
+  [ "$(grep -c '^review-loop' <<<"$output" || true)" -eq 0 ]
+  [[ "$(snap_line verdict)" != *"review-loop="* ]]
+}
+
 @test "tick: no fix round on an open PR prints no rounds line" {
   tick_fixture
   at "$ORCHESTRATE_NOW" fix --pr 99

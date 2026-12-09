@@ -13,8 +13,12 @@
 #       main green ... | main red <sha> runs=<id>:<class>,... action=<rerun|fix-lane>
 #            | main held rerun-pending runs=<id>,... | main unknown <reason>
 #       prs open=<n|300+|unknown> [reviews=head:<n>,stale:<n>,none:<n> [changes-requested=#a,...]
-#            | reviews=unknown]   last review per open PR from one gh-snapshot.sh call (which also
-#            refreshes the per-head cache review-gate.sh check reads); omitted with no open PR.
+#            [superseded=#a,...] | reviews=unknown]   last review per open PR from
+#            one gh-snapshot.sh call (which also refreshes the per-head cache review-gate.sh check
+#            reads); omitted with no open PR. A PR the merge pass holds as a duplicate (a labelled
+#            or carried row in <state dir>/superseded, supersede-label.sh, read locally; #578) is
+#            no review candidate: it is left out of the counts and the rounds lines and named in
+#            superseded=.
 #            The count comes from the open-PR read dispatch needs (gh-issues.sh prs-open, over REST
 #            where GraphQL is refused); should that read fail there, from the snapshot.
 #       reviewed-draft #<pr> review=<verdict|none> rollup=<state>: <mark ready?|held (until:<event>)
@@ -407,12 +411,17 @@ if [[ -n "${suspect:-}" ]]; then
     ((${ds_n#* } == 0)) || reasons+=("dispatch-capped=${ds_n#* }")
   fi
 fi
+# PRs the merge pass holds as duplicates (supersede-label.sh's records, read locally, #578): no
+# review is spent on them, so they leave the reviews= counts and the rounds lines.
+sup_held=$(awk -F'\t' '($3 == "labelled" || $3 == "carried") && $1 ~ /^[0-9]+$/ { print $1 }' "$state/superseded" 2>/dev/null | sort -un | paste -sd, - || true)
 if [[ "$open" != unknown && "$open" != 0 ]]; then
   reviews="reviews=unknown"
-  [[ -z "$snap" ]] || reviews=$(jq -r 'if length == 0 then "" else
+  [[ -z "$snap" ]] || reviews=$(jq -r --argjson h "[$sup_held]" '[.[] | select(.number | IN($h[]))] as $held
+    | [.[] | select(.number | IN($h[]) | not)] | if length + ($held | length) == 0 then "" else
       "reviews=head:\(map(select(.reviewed == "head")) | length),stale:\(map(select(.reviewed == "stale")) | length)"
       + ",none:\(map(select(.reviewed == "none")) | length)"
       + ([.[] | select(.review == "CHANGES_REQUESTED") | "#\(.number)"] | if length > 0 then " changes-requested=" + join(",") else "" end)
+      + ($held | if length > 0 then " superseded=" + (map("#\(.number)") | join(",")) else "" end)
     end' <<<"$snap")
 fi
 
@@ -642,7 +651,7 @@ fi
 # push drawing a new review round. Omitted when no open PR has had a fix round.
 rounds_lines="" cap=${ORCHESTRATE_REVIEW_ROUND_CAP:-2}
 if [[ -n "$snap" && "$cap" =~ ^[1-9][0-9]*$ ]] && rr=$(orch_run review-ledger.sh rounds --repo "$repo" 2>/dev/null) && [[ -n "$rr" ]]; then
-  rounds_lines=$(jq -r --rawfile rr <(printf '%s\n' "$rr") --argjson cap "$cap" '[.[].number | tostring] as $open
+  rounds_lines=$(jq -r --rawfile rr <(printf '%s\n' "$rr") --argjson cap "$cap" --argjson h "[$sup_held]" '[.[].number | select(IN($h[]) | not) | tostring] as $open
     | [$rr | split("\n")[] | select(length > 0) | split("\t") | select(.[0] | IN($open[]))] as $r
     | select($r | length > 0)
     | ("rounds " + ($r | map("#\(.[0])=\(.[1])") | join(","))),

@@ -359,7 +359,7 @@ Everything a campaign must remember lives in one directory per repository:
 | `locks/`, `sensitive.flock` | `pr-merge.sh` | one lock per merge-sensitive path while a merge over it is in flight; the flock is held only while a run takes, judges, breaks or releases those locks (#525) |
 | `holds`, `holds.log` | `hold.sh` | merge-loop holds, one `<pr> until:<event> since:<iso> <reason>` line each (skipped by `pr-ready.sh`, refused by `pr-merge.sh` exit 14, parked `held` by `merge-queue.sh`, aged by the tick); every hold and release, logged in the same step as the file edit |
 | `reviews.tsv` | `review-ledger.sh` | internal review verdicts, one `iso pr verdict head note [session]` row each, appended; a latest verdict other than `ship` holds the PR from merging, and a repair in flight (`repairing`) refuses `ship` |
-| `superseded` | `supersede-label.sh` | duplicate open PRs the merge pass labelled `superseded-candidate` (or the owner released), one `pr key status since line` row (status labelled or released) per PR and pair; swept when the pair is no longer reported, unless the rival merged and the PR is still open and labelled (then kept until the owner closes it or removes the label) (#556) |
+| `superseded` | `supersede-label.sh` | duplicate open PRs the merge pass labelled `superseded-candidate` (or the owner released), one `pr key status since line` row (status labelled, released or carried) per PR and pair; swept when the pair is no longer reported, unless the rival merged and the PR is still open and labelled (then kept until the owner closes it or removes the label) (#556); written under a flock on `superseded.lock`; `triage-tick.sh` reads its labelled and carried rows to leave those PRs out of the review candidates (#578) |
 | `reruns.log`, `merge-loop.beat`, `triage-cron` | `triage-tick.sh` | known-flake reruns of default-branch runs (one per run; a full rerun once per head SHA for a needs dependency that did not succeed); the merge loop's heartbeat and why it ended; when the session cron was created |
 | `bin/`, `loops/` | `loops.sh` | long-lived loop scripts (merge loop, tick, review snapshot), never in a session scratchpad; one `<name>.heartbeat` per loop, beaten every pass |
 | `merge-queue/` | `merge-queue.sh` | queue rows, one outcome file per item, check and error logs |
@@ -424,7 +424,7 @@ whenever an agent reports or a PR changes. Do not tick on a timer unless the own
    a re-apply. Duplicate open PRs (#556): each merge pass runs `"$SCRIPTS/supersede-label.sh" pass`
    (one `supersede-check.sh --open` read; `merge-pass.sh` does it itself), which labels each
    duplicate, and both sides of a CONFLICT, `superseded-candidate` and holds it from READY, merging
-   and review dispatch; never start a review or repair for a labelled PR. Nothing is closed
+   and review dispatch; never start a review or repair for a labelled PR (the tick's `reviews=` counts and rounds lines leave them out, naming them in `superseded=`; `merge-queue.sh` holds an item whose PR carries the label before its base merge, #578). Nothing is closed
    automatically: report its `superseded-candidate: PR #A duplicates PR #B for #N — close #A?`
    lines (the tick reads them with `supersede-label.sh report`) for the owner. The owner removing
    the label, or the rival being closed without merging, releases the PR on the next pass; a rival
@@ -650,7 +650,7 @@ and MCP docs tables, the `AGENTS.md` map, the `lib.rs` module lists, CLI flag ta
   that `supersede-check.sh` calls a SUPERSEDED-CANDIDATE is `superseded`: off the queue front, for a
   supersede-evidence session. A conflict only in registry files (merge-sensitive patterns) is
   merged by `registry-merge.sh` after `regen-merge.sh` refuses it; its refusal parks `conflict`
-  (`error` for exit 7) with its `stopped:` line as the reason. Ids are never reused (`add`
+  (`error` for exit 7) with its `stopped:` line as the reason; a conflicted registry file that is also a generated file (`generated-files.tsv`) is parked `conflict` instead, never row-merged without regenerating, and `git merge-tree`'s errors go to the item's log (#576). Ids are never reused (`add`
   refuses). Stacked `name-N` branches: the parent of `-2` is the bare name (`parent <branch>`).
 - **GitHub outages: a 5xx or "merge already in progress" is pending, never done.** `pr-merge.sh`
   verifies by reading the PR state, logs githubstatus.com's non-operational components

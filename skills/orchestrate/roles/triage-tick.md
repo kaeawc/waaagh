@@ -142,7 +142,8 @@ from memory (advisory workflows, ready label, device slot types).
      `superseded-conflict: PRs #A and #B each say they supersede the other — hold both; close one? (held since ISO)`.
      Report each for the owner. Close nothing and remove no label: the owner closes the duplicate,
      or removes the label to release the PR (the merge pass then leaves it alone for that pair).
-     Dispatch no review or repair for a PR in these lines.
+     Dispatch no review or repair for a PR in these lines: the `prs` line already leaves them out
+     of its `reviews=` counts and the `rounds`/`review-loop` lines, naming them in `superseded=` (#578).
 3. Re-run the snapshot only if you wrote something in step 2, and report its verdict line.
 
 ## Report (under 150 words)
