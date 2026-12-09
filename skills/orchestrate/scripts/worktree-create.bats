@@ -433,6 +433,64 @@ remove() { printf '{"hook_event_name":"WorktreeRemove","cwd":"%s","worktree_path
   [ ! -L "$(git -C "$M" rev-parse --path-format=absolute --git-common-dir)/waaagh-worktree-create.slow.lock" ]
 }
 
+# slow_branch: $T/xp/git, a `git` first in GIT_EXEC_PATH whose `git branch` (run by `worktree add -b`)
+# waits $1 s first, to hold two creates in the same window.
+slow_branch() {
+  local real
+  real=$(git --exec-path)
+  mkdir -p "$T/xp"
+  printf '#!/bin/bash\nexport GIT_EXEC_PATH=%q\nif [[ "$1" == branch ]]; then sleep %s; fi\nexec "$GIT_EXEC_PATH/git" "$@"\n' "$real" "$1" >"$T/xp/git"
+  chmod +x "$T/xp/git"
+}
+
+@test "a -N fallback and a create of that literal -N name at once both succeed, apart (#614)" {
+  # Path `a` is taken, so create a falls back to a-2, the path a create of the name a-2 wants.
+  # Unlocked, one add fails on the other's index.lock, and the failed add removes the other's tree.
+  mkdir -p "$R/a"; echo stray >"$R/a/file"
+  slow_branch 2
+  GIT_EXEC_PATH=$T/xp create a >"$T/outa" 2>"$T/erra" & local pa=$!
+  GIT_EXEC_PATH=$T/xp create a-2 >"$T/outb" 2>"$T/errb" & local pb=$!
+  local ra=0 rb=0
+  wait "$pa" || ra=$?
+  wait "$pb" || rb=$?
+  [ "$ra" -eq 0 ]
+  [ "$rb" -eq 0 ]
+  [ -n "$(cat "$T/outa")" ]
+  [ "$(cat "$T/outa")" != "$(cat "$T/outb")" ]
+  [ "$(git -C "$(cat "$T/outa")" symbolic-ref --short HEAD)" = worktree-a ]
+  [ "$(git -C "$(cat "$T/outb")" symbolic-ref --short HEAD)" = worktree-a-2 ]
+  [ "$(git -C "$M" branch --list 'worktree-*' --format='%(refname:short)' | sort | tr '\n' ' ')" = "worktree-a worktree-a-2 " ]
+  [ "$(cat "$R/a/file")" = stray ]
+  [ -z "$(find "$(git -C "$M" rev-parse --path-format=absolute --git-common-dir)" -maxdepth 1 -name 'waaagh-worktree-create.*')" ]
+}
+
+@test "a -N fallback never deadlocks against a create of its own -N name, and leaves no lock (#614)" {
+  mkdir -p "$R/a"; echo stray >"$R/a/file"
+  slow_branch 2
+  GIT_EXEC_PATH=$T/xp create a-2 >"$T/outb" 2>/dev/null & local pb=$!
+  sleep 0.5
+  SECONDS=0
+  GIT_EXEC_PATH=$T/xp create a >"$T/outa" 2>/dev/null & local pa=$!
+  local ra=0 rb=0
+  wait "$pa" || ra=$?
+  wait "$pb" || rb=$?
+  [ "$ra" -eq 0 ]
+  [ "$rb" -eq 0 ]
+  [ "$SECONDS" -lt 30 ]
+  [ "$(cat "$T/outb")" = "$R/a-2" ]
+  [ "$(cat "$T/outa")" = "$R/a-3" ]
+  [ -z "$(find "$(git -C "$M" rev-parse --path-format=absolute --git-common-dir)" -maxdepth 1 -name 'waaagh-worktree-create.*')" ]
+}
+
+@test "a single create whose path is taken still gets -2 (#614)" {
+  mkdir -p "$R/a"; echo stray >"$R/a/file"
+  run --separate-stderr create a
+  [ "$status" -eq 0 ]
+  [ "$output" = "$R/a-2" ]
+  [ "$(git -C "$R/a-2" symbolic-ref --short HEAD)" = worktree-a ]
+  [ "$(git -C "$M" branch --list 'worktree-*' --format='%(refname:short)')" = worktree-a ]
+}
+
 @test "a lock left by a create that is gone is taken over" {
   local lock
   lock=$(git -C "$M" rev-parse --path-format=absolute --git-common-dir)/waaagh-worktree-create.stale.lock
