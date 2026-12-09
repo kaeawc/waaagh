@@ -17,6 +17,8 @@
 #   default ~/.claude/orchestrate); after that a call costs the cksum and one file test. A failed
 #   canary is not stamped (it runs again on the next call) and the call is asked: "the hook failed
 #   its self-check". The canary has 3 seconds and lane-safety.sh a 2-second deadline in it.
+# Env: ORCHESTRATE_SCRIPTS_DIR (tests only): a directory whose executable lane-safety.sh runs in
+#   place of the sibling one.
 # Unchanged: WAAAGH_LANE_SAFETY=off exits 0 at once; without jq lane-safety.sh runs alone (its
 #   "jq not found" message, exit 1); a tool lane-safety.sh does not judge gets no output.
 # Exit: 0 (allow, or the decision on stdout); 1 no jq; 2 lane-safety.sh's exit 2, or bad usage: any
@@ -33,6 +35,9 @@ esac
 here=${BASH_SOURCE[0]%/*}
 [[ "$here" != "${BASH_SOURCE[0]}" ]] || here=.
 script=$here/lane-safety.sh
+# Tests put a broken copy of lane-safety.sh in ORCHESTRATE_SCRIPTS_DIR (_lib.sh's orch_run convention),
+# so the real wrapper runs from the tree and coverage credits it.
+[[ -z "${ORCHESTRATE_SCRIPTS_DIR:-}" || ! -x "$ORCHESTRATE_SCRIPTS_DIR/lane-safety.sh" ]] || script=$ORCHESTRATE_SCRIPTS_DIR/lane-safety.sh
 command -v jq >/dev/null 2>&1 || exec "$script"
 
 payload=""

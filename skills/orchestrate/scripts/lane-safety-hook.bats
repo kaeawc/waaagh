@@ -2,7 +2,8 @@
 # lane-safety-hook.sh, the PreToolUse wrapper that makes lane-safety.sh fail closed (#598): a copy
 # with a bash syntax error, a broken awk program (exit 0, no output: allow) or exit 1 gives an ask;
 # the real script's deny and allow pass through unchanged; the self-check canary runs once per
-# version of lane-safety.sh. Each test runs the wrapper beside its own copy of lane-safety.sh.
+# version of lane-safety.sh. Each test runs the real wrapper on its own copy of lane-safety.sh
+# (ORCHESTRATE_SCRIPTS_DIR), so coverage credits the wrapper.
 # Run: bats lane-safety-hook.bats
 
 setup() {
@@ -11,8 +12,8 @@ setup() {
   T=$BATS_TEST_TMPDIR
   D="$T/scripts"
   mkdir -p "$D" "$T/home/Library" "$T/work"
-  cp "$SCRIPTS/lane-safety.sh" "$SCRIPTS/lane-safety-hook.sh" "$D/"
-  export HOME="$T/home" ORCHESTRATE_STATE_DIR="$T/state" WAAAGH_LANE_TEMP="$T/scratch"
+  cp "$SCRIPTS/lane-safety.sh" "$D/"
+  export HOME="$T/home" ORCHESTRATE_SCRIPTS_DIR="$D" ORCHESTRATE_STATE_DIR="$T/state" WAAAGH_LANE_TEMP="$T/scratch"
   unset CDPATH ANDROID_HOME ANDROID_SDK_ROOT WAAAGH_LANE_ROOT WAAAGH_LANE_ALLOW WAAAGH_LANE_FORBID \
     WAAAGH_PROTECTED_PATHS WAAAGH_LANE_SAFETY WAAAGH_LANE_SAFETY_DEADLINE TMPDIR
   STAMPS="$ORCHESTRATE_STATE_DIR/lane-safety-canary"
@@ -22,7 +23,7 @@ payload() { jq -cn --arg c "$1" --arg d "$T/work" '{tool_name: "Bash", tool_inpu
 # hook CMD: the wrapper on a Bash payload; out is its stdout, rc its exit (stderr in $T/err).
 hook() {
   rc=0
-  out=$("$D/lane-safety-hook.sh" <<<"$(payload "$1")" 2>"$T/err") || rc=$?
+  out=$("$SCRIPTS/lane-safety-hook.sh" <<<"$(payload "$1")" 2>"$T/err") || rc=$?
 }
 decision() { jq -r '.hookSpecificOutput.permissionDecision' <<<"$out"; }
 reason() { jq -r '.hookSpecificOutput.permissionDecisionReason' <<<"$out"; }
@@ -30,7 +31,7 @@ reason() { jq -r '.hookSpecificOutput.permissionDecisionReason' <<<"$out"; }
 # The key is the wrapper's: both scripts and which awk, jq and bash run them.
 stamp() {
   local k
-  k=$( { cat "$D/lane-safety.sh" "$D/lane-safety-hook.sh"; command -v awk jq bash; } | cksum)
+  k=$( { cat "$D/lane-safety.sh" "$SCRIPTS/lane-safety-hook.sh"; command -v awk jq bash; } | cksum)
   mkdir -p "$STAMPS"
   : >"$STAMPS/${k// /-}"
 }
@@ -148,18 +149,18 @@ instrument() {
 
 @test "off, other tools, no jq and bad arguments behave as lane-safety.sh does (#598)" {
   instrument
-  out=$(WAAAGH_LANE_SAFETY=off "$D/lane-safety-hook.sh" <<<"$(payload 'rm -rf ~')")
+  out=$(WAAAGH_LANE_SAFETY=off "$SCRIPTS/lane-safety-hook.sh" <<<"$(payload 'rm -rf ~')")
   [ -z "$out" ]
   [ "$(count_canary)" -eq 0 ]
-  out=$("$D/lane-safety-hook.sh" <<<'{"tool_name":"Read","tool_input":{"file_path":"/etc/x"},"cwd":"/"}')
+  out=$("$SCRIPTS/lane-safety-hook.sh" <<<'{"tool_name":"Read","tool_input":{"file_path":"/etc/x"},"cwd":"/"}')
   [ -z "$out" ]
   # No jq: lane-safety.sh's own message and exit 1, as before.
   mkdir -p "$T/bin"
   ln -s "$(command -v bash)" "$T/bin/bash"
-  run env PATH="$T/bin" "$D/lane-safety-hook.sh" <<<"$(payload 'rm -rf ~')"
+  run env PATH="$T/bin" "$SCRIPTS/lane-safety-hook.sh" <<<"$(payload 'rm -rf ~')"
   [ "$status" -eq 1 ]
   [[ "$output" == *"lane-safety.sh: jq not found; lane safety not enforced"* ]]
-  run "$D/lane-safety-hook.sh" --no-such-flag </dev/null
+  run "$SCRIPTS/lane-safety-hook.sh" --no-such-flag </dev/null
   [ "$status" -eq 2 ]
   [[ "$output" == *"Usage: lane-safety-hook.sh"* ]]
 }
@@ -171,7 +172,7 @@ instrument() {
   local p
   p=$(payload 'rm -rf ~')
   rc=0
-  out=$(PATH="$T/bin:$PATH" "$D/lane-safety-hook.sh" <<<"$p" 2>"$T/err") || rc=$?
+  out=$(PATH="$T/bin:$PATH" "$SCRIPTS/lane-safety-hook.sh" <<<"$p" 2>"$T/err") || rc=$?
   [ "$rc" -eq 0 ]
   [ "$(decision)" = ask ]
   [[ "$(reason)" == *"failed its self-check"* ]]
@@ -185,7 +186,7 @@ instrument() {
   local p
   p=$(payload 'rm -rf ~')
   rc=0
-  out=$(PATH="$T/bin:$PATH" "$D/lane-safety-hook.sh" <<<"$p" 2>"$T/err") || rc=$?
+  out=$(PATH="$T/bin:$PATH" "$SCRIPTS/lane-safety-hook.sh" <<<"$p" 2>"$T/err") || rc=$?
   [ "$rc" -eq 0 ]
   [ "$(decision)" = ask ]
   [[ "$(reason)" == *"failed its self-check"* ]]

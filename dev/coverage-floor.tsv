@@ -42,6 +42,7 @@ skills/orchestrate/scripts/issue-route.sh	95
 skills/orchestrate/scripts/issues-ranked.sh	94
 skills/orchestrate/scripts/job-log.sh	91
 skills/orchestrate/scripts/lane-claim.sh	95
+skills/orchestrate/scripts/lane-safety-hook.sh	96
 skills/orchestrate/scripts/lane-safety.sh	94
 skills/orchestrate/scripts/learning.sh	98
 skills/orchestrate/scripts/loops.sh	90
