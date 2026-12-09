@@ -154,6 +154,7 @@ stub-gh-args.bats	3
 stub-gh-routes.bats	2
 subagent-hygiene.bats	15
 supersede-check.bats	12
+supersede-label.bats	10
 test-state-isolation.bats	3
 thread-sweep.bats	3
 threads-rest.bats	12
