@@ -109,8 +109,9 @@ unregister_lane() { rm -f "$ORCHESTRATE_STATE_DIR/o__r/lanes.tsv"; }
   expect allow 'rm -rf ""' "$LANE"
   expect allow "rm -rf ''" "$HOME"
   expect allow 'echo x > ""' "$LANE"
-  # find with no start path deletes under ".".
-  expect deny  "find -name '*.o' -delete" "$LANE" "lane worktree itself"
+  # find with no start path deletes under "."; -name '*.o' keeps "." itself out (#566).
+  expect deny  "find -delete" "$LANE" "lane worktree itself"
+  expect allow "find -name '*.o' -delete" "$LANE"
   expect deny  "find -delete" "$HOME" "protected path $HOME"
   expect allow "find ./build -delete" "$LANE"
   done_
@@ -133,13 +134,14 @@ unregister_lane() { rm -f "$ORCHESTRATE_STATE_DIR/o__r/lanes.tsv"; }
   done_
 }
 
-@test "sudo/doas, env, nice and timeout options are skipped to find the command" {
+@test "sudo/doas, env, nice, timeout, stdbuf and ionice options are skipped to find the command (#566)" {
   expect_each_denied 'sudo' 'sudo -u root' 'sudo -g wheel' 'sudo -C 5' 'sudo -h host' 'sudo -p pw:' 'sudo -E -H' \
     'sudo -n -u root -g wheel' 'doas -u root' \
     'env' 'env FOO=1' 'env -i' 'env -u FOO' 'env -C /' 'env -S x' 'env -i -u FOO BAR=1' \
     'nice' 'nice -n 5' 'nice -5' 'nice -n 5 nohup' \
     'timeout 5' 'timeout -s KILL 5' 'timeout -k 1 5' 'timeout --preserve-status 5' 'timeout -s TERM -k 2 10' \
-    'gtimeout 5' 'sudo -u root env -u X timeout -k 1 5 nice -n 2'
+    'gtimeout 5' 'sudo -u root env -u X timeout -k 1 5 nice -n 2' \
+    'stdbuf -o0' 'stdbuf -i 0 -e L' 'gstdbuf -oL' 'ionice -c 3 -n 7' 'ionice -c3 -t'
   expect deny  'sudo -u root rm -rf ~' "$MAIN" "protected path $HOME"
   expect deny  'sudo -u root killall Simulator' "$MAIN" "never quit Simulator.app"
   expect deny  'env -u X sed -i s/a/b/ ../main/f' "$LANE" "sed -i ../main/f"

@@ -347,7 +347,7 @@ decide_as() {
 @test "find -exec mv/rm/rmdir judges everything below each start point, and the rest of the command (#467)" {
   mkdir -p "$HOME/.gradle" "$T/out/d" "$LANE/build"
   # A known lane: a start outside the lane is denied whatever the -exec'd command takes away.
-  decide "find $T/out -name '*.lock' -exec mv {} /tmp/x \;"; denied "find -exec mv $T/out: outside the lane worktree"
+  decide "find $T/out -name '*.lock' -exec mv {} /tmp/x \;"; denied "find -exec mv $T/out/*: outside the lane worktree"
   decide "find $T/out -exec rm {} +"; denied "find -exec rm $T/out/*: outside the lane worktree"
   decide "find $T/out -type d -execdir rmdir {} \;"; denied "outside the lane worktree"
   decide "find -L $T/out -okdir /bin/mv {} $T/scratch/ ';'"; denied "find -exec mv $T/out"
@@ -642,6 +642,136 @@ decide_as() {
   # Pins: an unmatched glob in the lane, and the link itself.
   decide "rm -rf $LANE/[q]z/x $LANE/src/*.o"; allowed
   decide "rm -rf \"$LANE/[h]x/l\""; allowed
+}
+
+@test "find -exec: truncate, tee, dd, shred, rsync, git clean, an inner find and wrappers are judged as run alone (#566)" {
+  mkdir -p "$HOME/.ssh" "$LANE/src" "$LANE/out"
+  decide "find $HOME -exec truncate -s0 {} \;"; denied "truncate $HOME: writes outside the lane worktree"
+  decide "find $HOME/.ssh -mindepth 1 -exec gtee {} \;"; denied "tee $HOME/.ssh/MATCH: writes outside the lane worktree"
+  decide "find $HOME -exec dd if=/dev/zero of={} \;"; denied "dd $HOME: writes outside the lane worktree"
+  decide "find $HOME -exec shred -u {} \;" "$MAIN"; denied "shred -u $HOME: protected path"
+  decide "find src -maxdepth 0 -exec rsync -a --delete {}/ $HOME/ \;" "$MAIN"; denied "rsync --delete $HOME/*: protected path"
+  decide "find $HOME -maxdepth 0 -exec git -C {} clean -fdx \;" "$MAIN"; denied "git clean $HOME/*: protected path"
+  decide "find $LANE -name .git -execdir git clean -fdx \;"; denied "it cleans each match's directory"
+  decide "find $HOME -exec perl -pi -e s/a/b/ {} \;"; denied "perl -i $HOME: writes outside the lane worktree"
+  # A wrapper before the command, in any order: find -exec rm all the same.
+  local w
+  for w in 'nice' 'nice -n 5' 'nice -5' 'timeout 5' 'timeout -k 1 5' 'sudo' 'sudo -u root' 'doas -u root' \
+    'command' 'nohup' 'time' 'caffeinate' 'stdbuf -o0' 'stdbuf -o 0' 'ionice -c 3' 'ionice -c3 env nice' 'env A=1 nohup'; do
+    decide "find $HOME/.ssh -exec $w rm {} +" "$MAIN"; denied "find -exec rm $HOME/.ssh/*: protected path"
+  done
+  decide "find $HOME -exec env -S 'nice rm' {} \;" "$MAIN"; asked "env -S"
+  # A find run directly: its own starts and -delete, through a link among the matches too.
+  decide "find src -maxdepth 0 -exec find ../home -delete \;"; denied "find -delete ../home: protected path $HOME"
+  ln -s "$HOME" "$LANE/src/hm"
+  decide "find src -name hm -exec find {}/ -delete \;"; denied "find -delete src/hm/: protected path"
+  decide "find src -name hm -exec find {} -name x -exec rm -rf {}/x + \;"; denied "rm -r src/hm/x: outside the lane worktree"
+  # Pins: the writers inside the lane, read-only commands, the link itself, and an inner -delete that
+  # is not this find's (its start $HOME is no deletion).
+  decide "find src -name hm -exec find {} -delete \;"; allowed
+  decide "find $HOME -maxdepth 0 -exec find $LANE/out -name x -delete \;"; allowed
+  rm "$LANE/src/hm"
+  decide "find $LANE/src -exec truncate -s0 {} \;"; allowed
+  decide "find $LANE/src -exec sudo rm -rf {}/build \;"; allowed
+  decide "find $LANE/src -exec sed -n 1p {} \;"; allowed
+  decide "find $LANE -maxdepth 0 -exec git -C {} clean -fdx \;"; allowed
+  decide "find $LANE -name .git -execdir git status \;"; allowed
+  decide "find src -execdir sed -n 1p {} \;"; allowed
+  decide "find src -execdir tee ../../x {} \;"; denied "find -execdir tee ../../x: it runs in each match's directory"
+  decide "find src -exec find {} -name x -print \;"; allowed
+}
+
+@test "find -delete and -exec rm judge a start find does not yield by what is below it; a cd through a link is followed (#566)" {
+  mkdir -p "$HOME/.ssh" "$LANE/d"
+  ln -s "$HOME" "$LANE/d/hm"
+  decide "find . -name '*.orig' -delete"; allowed
+  decide "find . -iname '*.ORIG' -type f -delete"; allowed
+  decide "find . -type f,l -delete"; allowed
+  decide "find . -mindepth 1 -delete"; allowed
+  decide "find $LANE -name '*.orig' -exec rm -rf {} +"; allowed
+  decide "find $LANE -name x -a -name y -exec mv {} $LANE/out/ \;"; allowed
+  # The start may match: itself, as before.
+  decide "find . -delete"; denied "find -delete .: that is the lane worktree itself"
+  decide "find . -name '*' -delete"; denied "that is the lane worktree itself"
+  decide "find $LANE -iname LANE -delete"; denied "that is the lane worktree itself"
+  decide "find . -name '[.]' -delete"; denied "that is the lane worktree itself"
+  decide "find . -name x -o -name y -delete"; denied "that is the lane worktree itself"
+  decide "find . \\( -name x \\) -delete"; denied "that is the lane worktree itself"
+  decide "find . -delete -name x"; denied "that is the lane worktree itself"
+  decide "find . -type d -delete"; denied "that is the lane worktree itself"
+  decide "find $LANE -exec rm -rf {} +"; denied "that is the lane worktree itself"
+  # The shell's cwd after a cd through a link is the link's target.
+  decide "cd d/hm && find . -name id -delete"; denied "find -delete ./*: protected path"
+  decide "cd d/hm && find . -delete"; denied "find -delete .: protected path"
+  decide "cd d/hm/.ssh && find .. -name id -delete"; denied "protected path"
+  decide "cd d && find . -name id -delete"; allowed
+}
+
+@test "rmdir, shred, rsync --delete and git clean are judged as deletions; xargs hides their paths (#566)" {
+  mkdir -p "$HOME/.ssh" "$LANE/src/a/b" "$LANE/out"
+  decide "rmdir $HOME/.ssh"; denied "rmdir $HOME/.ssh: protected path"
+  decide "rmdir ~" "$MAIN"; denied "rmdir ~: protected path $HOME"
+  decide "rmdir -p ../home/.ssh/x"; denied "rmdir -p ../home: protected path $HOME"
+  decide "grmdir -v --parents -- ../out//x"; denied "rmdir ../out//x: outside the lane worktree"
+  decide "shred -u $HOME/.ssh/id"; denied "shred $HOME/.ssh/id: writes outside the lane worktree"
+  decide "shred -n 3 ~ -u" "$MAIN"; denied "shred -u ~: protected path $HOME"
+  decide "rsync -a --delete src/ $HOME/" "$MAIN"; denied "rsync --delete $HOME/*: protected path"
+  decide "rsync -a --delete-after src/ ../main/"; denied "rsync --delete ../main/*: outside the lane worktree"
+  decide "git -C $HOME clean -fdx" "$MAIN"; denied "git clean $HOME/*: protected path"
+  decide "git --work-tree=$HOME clean -fd" "$MAIN"; denied "git clean $HOME/*: protected path"
+  decide "cd ~ && git clean -fdx" "$MAIN"; denied "git clean ./*: protected path $HOME"
+  decide "git -C src clean -fd -- $HOME/.ssh"; denied "git clean $HOME/.ssh: protected path"
+  decide "git --no-pager -C .. -C main clean --force -d"; denied "git clean ../main/*: outside the lane worktree"
+  # Pins: inside the lane, dry runs, remote destinations and other subcommands.
+  decide "rmdir --parents src/a/b"; allowed
+  decide "shred -fzu --iterations 3 src/x"; allowed
+  decide "rsync -a --del src/ out/"; allowed
+  decide "rsync -a --delete src/ host:/x/ && rsync -a --delete src/ rsync://h/m/ && rsync --delete src/ h::m/"; allowed
+  decide "git clean -fdx -e build"; allowed
+  decide "git -c core.x=y clean -fdxebuild src"; allowed
+  decide "git -C $HOME clean -ndx" "$MAIN"; allowed
+  decide "git -C $HOME clean --dry-run -e '*.o' --exclude x -fd" "$MAIN"; allowed
+  decide "git -C $HOME status" "$MAIN"; allowed
+  decide "git -C $HOME" "$MAIN"; allowed
+  # Under xargs the paths come from its input.
+  decide "cat l | xargs rmdir" "$MAIN"; asked "xargs rmdir: it deletes the paths read from its input"
+  decide "cat l | xargs shred -u"; denied "xargs shred"
+  decide "cat l | xargs rsync -a --delete src/"; denied "xargs rsync --delete"
+  decide "cat l | xargs truncate -s0"; denied "xargs truncate: it writes the paths read from its input"
+  decide "cat l | xargs -I{} sh -c 'rm -rf {}'"; denied "xargs sh -c: its script deletes or moves the paths"
+  decide "cat l | xargs -I % bash -c 'mv % out/'" "$MAIN"; asked "xargs bash -c"
+  decide "cat l | xargs -J % sh -c 'rm \$0'"; denied "xargs sh -c"
+  decide "cat l | xargs -i sh -c 'rm {}'"; denied "xargs sh -c"
+  decide "cat l | xargs -I{} sh -c 'rm -rf src/x; echo {}'"; denied "xargs sh -c"
+  # Pins: a script that deletes nothing it is handed, writes outside a lane.
+  decide "cat l | xargs sh -c 'grep x \"\$1\"' _"; allowed
+  decide "cat l | xargs sh -c 'rm -rf build'"; allowed
+  decide "cat l | xargs tee" "$MAIN"; allowed
+}
+
+@test "find -exec sh -c: discarded output and sed -n are no writes; links a command earlier in the line brings in are asked (#566)" {
+  mkdir -p "$LANE/many" "$LANE/src" "$LANE/d2"
+  local i
+  for i in $(seq 17); do ln -s ../src "$LANE/many/l$i"; done
+  decide "find many -exec sh -c 'grep x \"\$1\" >/dev/null 2>&1' _ {} \;"; allowed
+  decide "find many -exec sh -c 'sed -n 1p \"\$1\" >&2' _ {} \;"; allowed
+  decide "find many -exec sh -c 'cat \"\$1\" 2> /dev/stderr 1>&2 &>/dev/null' _ {} \;"; allowed
+  decide "find many -exec sh -c 'grep x \"\$1\"' _ {} \;"; allowed
+  decide "find many -exec sh -c 'sed -i s/a/b/ \"\$1\"' _ {} \;"; asked "more than 16 symlinks"
+  decide "find many -exec sh -c 'sed -n -e p --in-place \"\$1\"' _ {} \;"; asked "more than 16 symlinks"
+  decide "find many -exec sh -c 'perl -pi -e s/a/b/ \"\$1\"' _ {} \;"; asked "more than 16 symlinks"
+  decide "find many -exec sh -c 'grep x \"\$1\" > out.txt' _ {} \;"; asked "more than 16 symlinks"
+  decide "find many -exec sh -c 'grep x \"\$1\" >/dev/null >>log.txt' _ {} \;"; asked "more than 16 symlinks"
+  decide "find many -exec sh -c 'shred \"\$1\"' _ {} \;"; asked "more than 16 symlinks"
+  rm -r "$LANE/many"
+  # The scan lists the tree before the command runs: a link brought in earlier in the line is asked.
+  decide "cp -RP $T/x d2 && find d2 -exec rm -rf {}/y \;"; asked "cp -RP earlier in this command may make symlinks"
+  decide "git checkout x && find src -exec sh -c 'rm -rf \"\$1\"/y' _ {} \;"; asked "git earlier in this command"
+  decide "tar xf a.tar && find src -exec truncate -s0 {} \;"; asked "tar earlier in this command"
+  # Pins: a cp that copies no link, a link maker after the find or inside its own command.
+  decide "cp f g && git status && find src -exec rm -rf {}/y \;"; allowed
+  decide "find src -exec rm -rf {}/y \; && mv a b"; allowed
+  decide "find src -exec cp -R {} {}.bak \; -exec rm -rf {}/y \;"; allowed
 }
 
 @test "find -exec leftovers: option values, install -d, --target prefixes, env and sh -c (#515)" {
