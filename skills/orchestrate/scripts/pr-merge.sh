@@ -49,7 +49,9 @@
 # Exit: 0 merged | 3 ineligible or head moved (also during the merge) | 4 default branch is red
 #       (hold) | 5 merge rejected | 6 --admin not allowed | 7 not ready | 8 accepted but queued
 #       on GitHub (merge queue or auto-merge): not merged yet, do not merge again
-#       | 9 outcome unknown (the PR could not be read back): run again later to reconcile
+#       | 9 outcome unknown (the PR could not be read back): run again later to reconcile; or a
+#       gate could not be verified, one `unverified: ...; nothing was attempted` line (a
+#       merge-sensitive.sh failure that printed nothing is named with its exit, #582)
 #       | 10 pending on GitHub: the merge got a 5xx or "merge already in progress" and the PR is
 #       still OPEN after the waits (`pending:`), or Pull Requests is in an outage (`outage:`);
 #       not merged, not failed: do not merge by other means, run again later to reconcile
@@ -455,6 +457,10 @@ fi
 src=0
 # The head it judges goes along: a PR of 250+ commits is walked from it (#575).
 spats=$(orch_run merge-sensitive.sh paths --repo "$repo" --pr "$pr" --head "$full") || src=$?
+# A failure with nothing printed (a crash, a usage exit) still names itself (#582): merge-queue.sh
+# holds an item on an `unverified: ...; nothing was attempted` line, and an unnamed one reads as a
+# merge whose outcome is unknown.
+((src == 0)) || [[ -n "$spats" ]] || spats="unverified: merge-sensitive.sh paths exited $src with no output"
 if ((src)); then
   log "refused: $spats"; echo "$spats; nothing was attempted"; exit 9
 fi
@@ -506,6 +512,7 @@ if [[ -n "$spats" ]]; then
   [[ -z "$mcheck" ]] || cflags+=(--worktree "$mwt" --check-cmd "$mcheck")
   src=0
   sout=$(orch_run merge-sensitive.sh "${cflags[@]}") || src=$?
+  ((src == 0 || src == 3)) || [[ -n "$sout" ]] || sout="unverified: merge-sensitive.sh check exited $src with no output"
   case "$src" in
     0) log "sensitive $sout" ;;
     3) log "refused $sout"; echo "$sout"; exit 11 ;;

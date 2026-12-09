@@ -62,7 +62,17 @@
 # (#573): the stale file keeps the three fields every version of this script reads; an older copy
 # sharing the state dir (a stale plugin cache, another session) read a 4th field into the value
 # and cleared the PR. A sidecar line counts only beside its entry; a 4-field line an earlier
-# version wrote is still read, and split into the two files on the next write. Once the base is
+# version wrote is still read, and split into the two files on the next write. Orphans (#582): an
+# older copy drops an entry and leaves its sidecar line, and may add the same three fields again
+# later (with no rival: the base had the value); the sidecar line must not come back into force.
+# So while the sidecar has a line, every write ends the stale file with a `#rivals-end` line, and a
+# sidecar line counts only for an entry above the last `#` line: every older copy keeps unknown
+# lines where they are and appends its entries, so an entry it wrote has no rival from the sidecar
+# (fail safe: never swept). A stale file with no `#` line (only this script's #573 version wrote
+# both) is read as before. The mixed period (#582, decided): the 4-field reading stays with no end
+# date; it costs one awk branch, and only copies older than #573 write such lines. A state dir
+# leaves the period at this version's first write after the last such copy stopped (refresh stale
+# plugin caches at session start); drop the 4-field reading only when no such copy can run. Once the base is
 # merged in, the PR's diff may no longer show the constant (git merges two equal bumps cleanly), so
 # while a PR has an entry the file stays in its `paths`, and `check` reads the constant at the PR's
 # head: still `stale` while that value is not above both the recorded value and the base's; above
@@ -113,7 +123,7 @@
 # read of the file on the base, 1 `gh pr list` of the base's open PRs with their file names, and
 # 1 paginated patch read per earlier non-draft one whose files include a hit's file (or list
 # 100+ files). With constants configured, `paths` and `check` also read the PR's commits (1
-# paginated read; with 250+, 1 read of the base and 1 paginated compare); per octopus merge on the
+# paginated read; with 250+, 1 read of the base, which `check` reuses, and 1 paginated compare); per octopus merge on the
 # chain, 2 reads per constant; only when the chain has a merge of the base, per constant 2 reads of
 # its file (head, fork point) and, when those differ, 2 per merge, and up to 2 more for a dropped
 # bump. `check` adds 1 GraphQL read when the PR's entries name a rival. Each read is retried up to
@@ -185,16 +195,26 @@ constants() {
 # entries -> "PR FILE VALUE [RIVAL]" per recorded entry: the stale file's three fields, and the
 # rival from the sidecar line with the same three (#573), or from a 4th field an earlier version
 # of this script wrote into the stale file itself. A sidecar line with no such entry is ignored.
+# Only entries above the stale file's last `#` line (`#rivals-end`, #582) take a sidecar rival; with
+# no such line, every entry does.
 entries() {
   { [[ ! -f "$rfile" ]] || sed 's/^/R /' "$rfile"; [[ ! -f "$sfile" ]] || sed 's/^/S /' "$sfile"; } |
     awk '$1 == "R" { if (NF == 5) rv[$2 " " $3 " " $4] = $5; next }
-      NF < 4 { if (NF > 1) print substr($0, 3); next }
-      { k = $2 " " $3 " " $4; r = NF > 4 ? $5 : rv[k]; print k (r != "" ? " " r : "") }'
+      $2 ~ /^#/ { m = n; next }
+      NF > 1 { s[++n] = $0 }
+      END {
+        for (i = 1; i <= n; i++) {
+          $0 = s[i]
+          if (NF < 4) { print substr($0, 3); continue }
+          k = $2 " " $3 " " $4; r = NF > 4 ? $5 : (m == "" || i <= m ? rv[k] : ""); print k (r != "" ? " " r : "")
+        }
+      }'
 }
 # record PR FILE VALUE [RIVAL]: a constant-stale verdict, kept until the PR's head value is above
 # it; RIVAL is the earlier open PR that caused it. forget PR FILE: drop it. sweep PR "RIVAL...":
 # drop the PR's entries naming one of those rivals (#555). All rewrite both files (the stale file,
-# three fields a line, and the rivals sidecar, #573) through temp files and mv under one flock on
+# three fields a line, then `#rivals-end` when the sidecar has a line, #582; and the rivals
+# sidecar, #573) through temp files and mv under one flock on
 # $sfile.lock (fd 9, waited for up to 30 s), so writers for any constant are serialized and none
 # loses another's entry; a legacy 4-field line is split into the two on the way. Status 1: the
 # lock was not taken or a file could not be written, and the stale file is not replaced.
@@ -207,8 +227,8 @@ stale_edit() { # PR FILE [VALUE [RIVAL [SWEPT RIVALS]]]
     # which the sweep keeps (fail safe), never a rival for an entry it does not have.
     entries | awk -v p="$1" -v f="$2" -v v="${3:-}" -v r="${4:-}" -v c=" ${5:-} " -v so="$sfile.tmp.$$" -v ro="$rfile.tmp.$$" '
       BEGIN { printf "" >so; printf "" >ro }
-      !($1 == p && (f != "" ? $2 == f : NF > 3 && index(c, " " $4 " ") > 0)) { print $1, $2, $3 >so; if (NF > 3) print >ro }
-      END { if (v != "") { print p, f, v >so; if (r != "") print p, f, v, r >ro } }' 2>/dev/null &&
+      !($1 == p && (f != "" ? $2 == f : NF > 3 && index(c, " " $4 " ") > 0)) { print $1, $2, $3 >so; if (NF > 3) { print >ro; nr++ } }
+      END { if (v != "") { print p, f, v >so; if (r != "") { print p, f, v, r >ro; nr++ } } if (nr) print "#rivals-end" >so }' 2>/dev/null &&
       mv "$rfile.tmp.$$" "$rfile" && mv "$sfile.tmp.$$" "$sfile" || { rc=1; rm -f "$sfile.tmp.$$" "$rfile.tmp.$$"; }
   fi
   exec 9>&-
@@ -232,8 +252,10 @@ sweep_closed() {
 }
 
 # hidden_bumps -> "FILE<TAB>REGEX<TAB>VALUE" per configured constant the PR's own commits set but
-# a merge of the base may hide from its diff (#554, header); VALUE is the head's. Status 9 with
-# one `unverified:` line instead when a read fails.
+# a merge of the base may hide from its diff (#554, header); VALUE is the head's. With 250+
+# commits it also prints "<TAB>BASE" (no regex field: the callers' loops skip it), the base branch
+# it read, so `check` does not read it again (#582). Status 9 with one `unverified:` line instead
+# when a read fails.
 hidden_bumps() {
   local rows walk octs pairs f no re tip fork hv fv s e bp sv ev nv nbp o op1 ov pv bv own rc b
   if [[ "$cmd" == constants ]]; then
@@ -249,6 +271,7 @@ hidden_bumps() {
         { echo "unverified: the base branch of PR $pr could not be read"; return 9; }
       rows=$(orch_read_retry 3 gh api --paginate "repos/$repo/compare/$b...$head?per_page=100" --jq '.commits[] | "\(.sha) \([.parents[].sha] | join(" "))"') ||
         { echo "unverified: the commits of PR $pr (250+) could not be read from ${head:0:9}"; return 9; }
+      printf '\t%s\n' "$b"
     fi
   fi
   [[ -n "$rows" ]] || return 0
@@ -558,9 +581,9 @@ if [[ "$cmd" == constants ]]; then
   while read -r rp rf _; do
     if [[ -n "$pr" && "$rp" == "$pr" && " ${touched[*]-} " != *" $rf "* ]] && grep -Fxq -- "$rf" <<<"$kfiles"; then touched+=("$rf"); fi
   done < <([[ ! -f "$sfile" ]] || cat "$sfile")
-  hidden=$(hidden_bumps) || { echo "$hidden"; exit 9; }
-  while IFS=$'\t' read -r f _; do
-    [[ -z "$f" || " ${touched[*]-} " == *" $f "* ]] || touched+=("$f")
+  hidden=$(hidden_bumps) || { echo "${hidden##*$'\n'}"; exit 9; }
+  while IFS=$'\t' read -r f re _; do
+    [[ -z "$re" || " ${touched[*]-} " == *" $f "* ]] || touched+=("$f")
   done <<<"$hidden"
   if ((${#touched[@]} == 0)); then echo "clear: $who touches no version constant's file"; exit 0; fi
   vrc=0
@@ -594,9 +617,9 @@ while read -r rp rf _; do
 done < <([[ ! -f "$sfile" ]] || cat "$sfile")
 consts=$(constants) who="PR $pr"
 if [[ -n "$consts" ]]; then
-  hidden=$(hidden_bumps) || { echo "$hidden"; exit 9; }
-  while IFS=$'\t' read -r f _; do
-    [[ -z "$f" || " ${touched[*]-} " == *" $f "* ]] || touched+=("$f")
+  hidden=$(hidden_bumps) || { echo "${hidden##*$'\n'}"; exit 9; }
+  while IFS=$'\t' read -r f re _; do
+    [[ -z "$re" || " ${touched[*]-} " == *" $f "* ]] || touched+=("$f")
   done <<<"$hidden"
 fi
 
@@ -607,8 +630,10 @@ fi
 if ((${#touched[@]} == 0)); then echo "clear: PR $pr touches no merge-sensitive path"; exit 0; fi
 list=$(IFS=,; echo "${touched[*]}")
 
-base=$(orch_read_retry 3 gh api "repos/$repo/pulls/$pr" --jq .base.ref) && [[ -n "$base" ]] ||
-  { echo "unverified: the base branch of PR $pr could not be read"; exit 9; }
+# Read once: hidden_bumps already read it for a PR of 250+ commits (#582).
+base=$(awk -F'\t' '$1 == "" && NF == 2 { print $2; exit }' <<<"$hidden")
+[[ -n "$base" ]] || base=$(orch_read_retry 3 gh api "repos/$repo/pulls/$pr" --jq .base.ref) || true
+[[ -n "$base" ]] || { echo "unverified: the base branch of PR $pr could not be read"; exit 9; }
 vrc=0 bref=$base
 vout=$(const_check) || vrc=$?
 [[ -z "$vout" ]] || { echo "$vout"; exit "$vrc"; }

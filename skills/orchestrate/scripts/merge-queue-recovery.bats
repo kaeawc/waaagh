@@ -111,18 +111,57 @@ load merge_queue_setup
   [ "$(outcome a)" = merged ]
 }
 
-@test "a known PR the owner closed is not held by its stale superseded-candidate label (#578 review)" {
-  wt a
-  enqueue a
+# known_pr_view JSON: the stubbed `gh pr view` answers JSON for the item's known PR 5.
+known_pr_view() {
   mkdir -p "$ORCHESTRATE_STATE_DIR/o__r/merge-queue"
   echo 5 >"$ORCHESTRATE_STATE_DIR/o__r/merge-queue/a.pr"
-  awk 'NR == 1 { print; next } !d && /^echo "\$all" >>/ { print; print "case \"$all\" in \"pr view\"*) echo '"'"'{\"state\":\"CLOSED\",\"labels\":[{\"name\":\"superseded-candidate\"}]}'"'"'; exit 0 ;; esac"; d = 1; next } { print }' \
+  awk -v j="$1" 'NR == 1 { print; next } !d && /^echo "\$all" >>/ { print; print "case \"$all\" in \"pr view\"*) echo '"'"'" j "'"'"'; exit 0 ;; esac"; d = 1; next } { print }' \
     "$BATS_TEST_TMPDIR/bin/gh" >"$BATS_TEST_TMPDIR/gh.new"
   mv "$BATS_TEST_TMPDIR/gh.new" "$BATS_TEST_TMPDIR/bin/gh"; chmod +x "$BATS_TEST_TMPDIR/bin/gh"
+}
+
+@test "a known PR the owner closed as a duplicate is final: not held by its stale label, nothing pushed or opened (#578 review, #590)" {
+  wt a
+  enqueue a
+  known_pr_view '{"state":"CLOSED","labels":[{"name":"superseded-candidate"}]}'
   run mqr run-once
-  # The early hold is skipped; what a closed known PR does next is main's path (#578 follow-up).
-  [[ "$(sed -n 2p "$ORCHESTRATE_STATE_DIR/o__r/merge-queue/a.outcome")" != "PR 5 carries the superseded-candidate label"* ]]
-  grep -q 'pr view 5' "$FX/calls"
+  [ "$status" -eq 0 ]
+  [ "$(outcome a)" = error ]
+  [ "$(sed -n 2p "$ORCHESTRATE_STATE_DIR/o__r/merge-queue/a.outcome")" = "PR 5 closed without merging as a duplicate (superseded-candidate); re-enqueue under a new id to open a new one" ]
+  run grep -c 'pr list\|pr create\|pr merge' "$FX/calls"
+  [ "$output" = 0 ]
+  run git -C "$BATS_TEST_TMPDIR/origin.git" rev-parse -q --verify refs/heads/a
+  [ "$status" -ne 0 ]
+}
+
+@test "a known PR closed without merging is final: no fetch, push or new PR, and retry finds it closed again (#590)" {
+  wt a
+  enqueue a
+  known_pr_view '{"state":"CLOSED","labels":[]}'
+  run mqr run-once
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"a: error (PR 5 closed without merging; re-enqueue under a new id to open a new one)"* ]]
+  run grep -c 'pr list\|pr create\|pr merge' "$FX/calls"
+  [ "$output" = 0 ]
+  run git -C "$BATS_TEST_TMPDIR/origin.git" rev-parse -q --verify refs/heads/a
+  [ "$status" -ne 0 ]
+  run mqr retry a
+  run mqr run-once
+  [ "$(outcome a)" = error ]
+  run grep -c 'pr create' "$FX/calls"
+  [ "$output" = 0 ]
+}
+
+@test "a known PR merged with the superseded-candidate label still on it is merged, not held (#578 review)" {
+  wt a
+  enqueue a
+  known_pr_view '{"state":"MERGED","labels":[{"name":"superseded-candidate"}]}'
+  run mqr run-once
+  [ "$status" -eq 0 ]
+  [ "$(outcome a)" = merged ]
+  [ "$(sed -n 2p "$ORCHESTRATE_STATE_DIR/o__r/merge-queue/a.outcome")" = "PR 5 (confirmed on re-check)" ]
+  run grep -c 'pr list\|pr merge' "$FX/calls"
+  [ "$output" = 0 ]
 }
 
 @test "a transient lookup failure parks one item as waiting and the pass goes on" {

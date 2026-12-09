@@ -190,6 +190,15 @@ snap() { "$SCRIPTS/triage-tick.sh" snapshot --repo o/r --branch main "$@"; }
   [[ "$(snap_line verdict)" != *"shipped-blocked"* ]]
 }
 
+@test "tick: a ship PR held as a duplicate (superseded-candidate) gets no shipped-blocked line (#590)" {
+  tick_fixture
+  printf '40\tsup:40:41\tlabelled\tT\tline\n' >"$ST/superseded"
+  run snap
+  [ "$status" -eq 0 ]
+  [ "$(grep -c '^shipped-blocked' <<<"$output" || true)" -eq 0 ]
+  [[ "$(snap_line verdict)" != *"shipped-blocked"* ]]
+}
+
 @test "tick: no open ship PR means no pr-ready.sh run" {
   tick_fixture
   "$SCRIPTS/review-ledger.sh" record --repo o/r --pr 40 --verdict fix-first >/dev/null

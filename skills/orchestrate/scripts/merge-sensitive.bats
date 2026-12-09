@@ -131,8 +131,9 @@ open_pr() { jq -nc --argjson n "$1" --argjson d "$2" '{number: $n, isDraft: $d, 
   [ "$status" -eq 3 ]
   [ "$output" = "stale: PR 5 sets version constant src/cache.ts to 8 (export const CACHE_SCHEMA_VERSION = 8;), which earlier open PR #4 sets to 8; after #4 merges, take the next value" ]
   grep -q -- "pr list --repo o/r --state open --base main --limit 1000" "$FX/calls"
-  # The rival goes to the sidecar; the stale file keeps three fields for older readers (#573).
-  [ "$(cat "$STATE/version-constants.stale")" = "5 src/cache.ts 8" ]
+  # The rival goes to the sidecar; the stale file keeps three fields for older readers (#573),
+  # then the line that ends the entries a sidecar line may name (#582).
+  [ "$(cat "$STATE/version-constants.stale")" = "$(printf '5 src/cache.ts 8\n#rivals-end')" ]
   [ "$(cat "$STATE/version-constants.rivals")" = "5 src/cache.ts 8 4" ]
   # pr-merge.sh reaches the same verdict through the recorded entry: refused stale, nothing merged.
   printf 'export const CACHE_SCHEMA_VERSION = 8;\n' >"$FX/head-file"
@@ -459,9 +460,18 @@ two_merges() {
   [ "$status" -eq 0 ]
   [ "$output" = "src/cache.ts" ]
   grep -q "^api repos/o/r/pulls/5 " "$FX/calls"
+  : >"$FX/calls"
   run ms check --head "$HEAD"
   [ "$status" -eq 3 ]
   [[ "$output" == "stale: PR 5 sets version constant src/cache.ts to 8 (its own commits at abcdef123;"* ]]
+  # The base branch the walk read is the one check judges against: read once (#582).
+  [ "$(grep -c "^api repos/o/r/pulls/5 " "$FX/calls")" -eq 1 ]
+  # A read failing after the walk prints its one unverified line, not the base it read.
+  touch "$FX/file-fail-$HEAD"
+  run ms check --head "$HEAD"
+  [ "$status" -eq 9 ]
+  [ "$output" = "unverified: src/cache.ts could not be read at abcdef123" ]
+  rm "$FX/file-fail-$HEAD"
   run merge
   [ "$status" -eq 11 ]
   run ! grep -q "pr merge" "$FX/calls"
@@ -587,13 +597,15 @@ at() { printf 'export const CACHE_SCHEMA_VERSION = %s;\n' "$2" >"$FX/file-$1"; }
   printf '6 src/cache.ts 8\n' >"$STATE/version-constants.stale"
   run ms check --head "$HEAD"
   [ "$status" -eq 3 ]
-  # What a reader of three fields gets: every value is the value, nothing more.
-  while read -r p f v; do [[ "$v" =~ ^[0-9]+$ ]]; done <"$STATE/version-constants.stale"
-  [ "$(cat "$STATE/version-constants.stale")" = "$(printf '6 src/cache.ts 8\n5 src/cache.ts 8')" ]
+  # What a reader of three fields gets: every value is the value, nothing more; it matches its PR
+  # against the first field, which the `#rivals-end` line never equals (#582).
+  while read -r p f v; do [[ "$p" == \#* || "$v" =~ ^[0-9]+$ ]]; done <"$STATE/version-constants.stale"
+  [ "$(cat "$STATE/version-constants.stale")" = "$(printf '6 src/cache.ts 8\n5 src/cache.ts 8\n#rivals-end')" ]
   [ "$(cat "$STATE/version-constants.rivals")" = "5 src/cache.ts 8 4" ]
   # An older writer drops PR 5's entry by its three fields and leaves the sidecar line: an orphan
   # names no entry, so it is never swept or used, and the next write drops it.
   awk '!($1 == 5)' "$STATE/version-constants.stale" >"$STATE/s.tmp"; mv "$STATE/s.tmp" "$STATE/version-constants.stale"
+  [ "$(cat "$STATE/version-constants.stale")" = "$(printf '6 src/cache.ts 8\n#rivals-end')" ]
   printf '5 src/cache.ts 9\n' >>"$STATE/version-constants.stale"
   printf 'export const CACHE_SCHEMA_VERSION = 9;\n' >"$FX/head-file"
   : >"$FX/calls"
@@ -605,6 +617,34 @@ at() { printf 'export const CACHE_SCHEMA_VERSION = %s;\n' "$2" >"$FX/file-$1"; }
   [ "$status" -eq 0 ]
   [ "$(cat "$STATE/version-constants.stale")" = "6 src/cache.ts 8" ]
   [ ! -s "$STATE/version-constants.rivals" ]
+}
+
+@test "an orphaned sidecar line never comes back into force when an older copy re-adds its entry (#582)" {
+  version_constants
+  printf 'export const CACHE_SCHEMA_VERSION = 8;\n' >"$FX/head-file"
+  jq -n '{data: {repository: {p4: {number: 4, state: "CLOSED"}}}}' >"$FX/graphql.json"
+  # This version wrote PR 5's entry with rival #4; an older copy dropped it, then recorded the same
+  # three fields again with no rival (the base had 8), appending below the `#rivals-end` line.
+  printf '6 src/cache.ts 8\n#rivals-end\n5 src/cache.ts 8\n' >"$STATE/version-constants.stale"
+  printf '5 src/cache.ts 8 4\n' >"$STATE/version-constants.rivals"
+  run ms check --head "$HEAD"
+  # #4 closed unmerged, but the entry the older copy wrote is not #4's: no sweep, still held.
+  [ "$status" -eq 3 ]
+  [[ "$output" == "stale: PR 5 sets version constant src/cache.ts to 8 at abcdef123, recorded stale at 8"* ]]
+  run ! grep -q graphql "$FX/calls"
+  # Above the line, the same sidecar line is the entry's rival: swept, and the PR judged afresh.
+  printf '5 src/cache.ts 8\n6 src/cache.ts 8\n#rivals-end\n' >"$STATE/version-constants.stale"
+  run ms check --head "$HEAD"
+  grep -q graphql "$FX/calls"
+  [ "$(cat "$STATE/version-constants.stale")" = "6 src/cache.ts 8" ]
+  [ ! -s "$STATE/version-constants.rivals" ]
+  # A stale file with no `#` line (the #573 version's) attaches the sidecar to every entry.
+  printf '5 src/cache.ts 8\n' >"$STATE/version-constants.stale"
+  printf '5 src/cache.ts 8 4\n' >"$STATE/version-constants.rivals"
+  : >"$FX/calls"
+  run ms check --head "$HEAD"
+  grep -q graphql "$FX/calls"
+  [ ! -s "$STATE/version-constants.stale" ]
 }
 
 @test "sweep: an entry whose rival closed unmerged is dropped and the PR released; merged, open or unreadable keeps it (#555)" {
@@ -641,7 +681,7 @@ at() { printf 'export const CACHE_SCHEMA_VERSION = %s;\n' "$2" >"$FX/file-$1"; }
   [ "$status" -eq 0 ]
   [ "$output" = "clear: PR 5 touches src/cache.ts and its head contains main" ]
   # The legacy 4-field lines are split on this write: three fields stay, the rivals go aside.
-  [ "$(cat "$STATE/version-constants.stale")" = "$(printf '5 other.ts 3\n6 src/cache.ts 8')" ]
+  [ "$(cat "$STATE/version-constants.stale")" = "$(printf '5 other.ts 3\n6 src/cache.ts 8\n#rivals-end')" ]
   [ "$(cat "$STATE/version-constants.rivals")" = "$(printf '5 other.ts 3 7\n6 src/cache.ts 8 4')" ]
   # Entries with no rival (the base had the value) are never swept and cost no read.
   printf '5 src/cache.ts 8\n' >"$STATE/version-constants.stale"
@@ -1242,6 +1282,19 @@ STUB
   [ "$status" -eq 0 ]
   [[ "$output" == *"qa: waiting (merge outcome unknown; will reconcile)"* ]]
   [ "$(grep -c -- '--pr 4' "$FX/pm-calls")" -eq 2 ]
+}
+
+@test "merge-queue: pr-merge's line for a paths failure that printed nothing holds the item under it, not an unknown outcome (#582)" {
+  const_repos
+  queue_stubs
+  rm -rf "$BATS_TEST_TMPDIR/b"
+  sed -i.bak '/\tb\t/d' "$STATE/merge-queue/queue.tsv"
+  echo 9 >"$FX/pm-rc-4"
+  echo "unverified: merge-sensitive.sh paths exited 2 with no output; nothing was attempted" >"$FX/pm-out"
+  run "$SCRIPTS/merge-queue.sh" run-once --repo o/r
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"qa: held (PR 4 not merged, unverified: merge-sensitive.sh paths exited 2 with no output; pr-merge.sh attempted nothing, every pass re-checks it)"* ]]
+  [[ "$output" != *"merge outcome unknown"* ]]
 }
 
 @test "headers: -h prints exactly the header comment" {

@@ -53,7 +53,9 @@
 #              pushed or recorded without a PR; unverified is `waiting`), and pr-merge.sh's stale
 #              refusal (exit 11 whose last `stale:` log line is `stale: PR N sets version constant`).
 #              Parked until `retry`. GitHub's own update-branch merges are not covered
-#   conflict | checkfail | error   parked until `retry`
+#   conflict | checkfail | error   parked until `retry`; `error` also when the item's known PR
+#              is closed without merging (#590): nothing is fetched, pushed or opened for it again,
+#              and `retry` finds it closed again; re-enqueue under a new id for a new PR
 #   superseded a conflict that supersede-check.sh calls a SUPERSEDED-CANDIDATE (later merges ship
 #              the PR's issue another way): taken off the queue front, parked until `retry`, for
 #              an evidence session (roles/supersede-evidence.md), never a re-apply
@@ -64,7 +66,8 @@
 #              any fetch, base merge or check; pr-merge.sh exit 14 is the backstop for a PR
 #              labelled later or not yet known), or pr-merge.sh attempted nothing
 #              as a gate could not be verified (exit 9 and `unverified: ...; nothing was attempted`,
-#              e.g. merge-sensitive.sh paths cannot judge a version bump, #575: named, since it may
+#              e.g. merge-sensitive.sh paths cannot judge a version bump, #575, or failed with nothing
+#              printed, which pr-merge.sh names with its exit, #582: named, since it may
 #              never clear by itself; a transient one clears on the next pass): set aside so
 #              the rest of the queue runs, nothing pushed or merged for it. Every pass re-checks it
 #              (a known PR before any fetch or push) and resumes it once `hold.sh release` (or
@@ -347,6 +350,12 @@ case "$cmd" in
           set_outcome "$qid" waiting "PR $known unreadable (transient); will re-check"; continue
         fi
         if [[ "$kstate" == MERGED* ]]; then set_outcome "$qid" merged "PR $known (confirmed on re-check)"; continue; fi
+        # Closed without merging (#590): the owner's answer, final. Nothing is fetched, pushed or
+        # opened again (a new PR would reopen the work the owner closed); `retry` reads it again.
+        if [[ "$kstate" == CLOSED* ]]; then
+          cwhy=""; [[ "$kstate" != *" superseded" ]] || cwhy=" as a duplicate (superseded-candidate)"
+          set_outcome "$qid" error "PR $known closed without merging$cwhy; re-enqueue under a new id to open a new one"; continue
+        fi
         # A duplicate open PR (supersede-label.sh, #578) is held before any fetch, base merge or
         # check; pr-merge.sh's exit 14 stays the backstop for a PR labelled since this read. Only an
         # open one: the owner closing it is the answer, and its stale label must not hold it forever.

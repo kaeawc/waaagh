@@ -132,6 +132,25 @@ merges() { grep -c '^pr merge' "$FX/calls" || true; }
   [ "$(merges)" -eq 0 ]
 }
 
+@test "merge-sensitive: a paths or check failure that prints nothing is still named unverified, exit 9 (#582)" {
+  export ORCHESTRATE_MERGE_SENSITIVE=gradle/libs.versions.toml
+  mkdir -p "$BATS_TEST_TMPDIR/spy"
+  printf '#!/usr/bin/env bash\n[ ! -f "$FX/ms-$1-rc" ] || exit "$(<"$FX/ms-$1-rc")"\nexec %q "$@"\n' "$SCRIPTS/merge-sensitive.sh" >"$BATS_TEST_TMPDIR/spy/merge-sensitive.sh"
+  chmod +x "$BATS_TEST_TMPDIR/spy/merge-sensitive.sh"
+  export ORCHESTRATE_SCRIPTS_DIR="$BATS_TEST_TMPDIR/spy"
+  echo 2 >"$FX/ms-paths-rc"
+  pm
+  [ "$status" -eq 9 ]
+  [ "$output" = "unverified: merge-sensitive.sh paths exited 2 with no output; nothing was attempted" ]
+  rm "$FX/ms-paths-rc"
+  echo 1 >"$FX/ms-check-rc"
+  pm
+  [ "$status" -eq 9 ]
+  [ "$output" = "unverified: merge-sensitive.sh check exited 1 with no output; nothing was attempted" ]
+  [ -z "$(ls -A "$STATE/locks" 2>/dev/null)" ]
+  [ "$(merges)" -eq 0 ]
+}
+
 @test "merge-sensitive: every touched pattern is locked for the merge, then released" {
   export ORCHESTRATE_MERGE_SENSITIVE='gradle/libs.versions.toml,src/'
   pm

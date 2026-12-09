@@ -167,3 +167,13 @@ calls() { cat "$FX/calls" 2>/dev/null || true; }
   grep -q 'reviewed-draft=<n>' "$ROOT/skills/orchestrate/roles/triage-tick.md"
   grep -q 'campaign.sh" mode autonomous' "$ROOT/skills/orchestrate/roles/triage-tick.md"
 }
+
+@test "a draft held as a duplicate (superseded-candidate) gets no reviewed-draft line (#590)" {
+  printf '20\tsup:20:30\tlabelled\tT\tline\n21\tsup:21:30\treleased\tT\tline\n' >"$ST/superseded"
+  run snap
+  [ "$status" -eq 0 ]
+  [ "$(grep -c '^reviewed-draft ' <<<"$output")" -eq 1 ]
+  [[ "$output" != *"reviewed-draft #20"* ]]
+  [[ "$output" == *$'\nreviewed-draft #21 review=none rollup=SUCCESS: mark ready?\n'* ]]
+  [[ "$(snap_line verdict)" == *"reviewed-draft=1"* ]]
+}
