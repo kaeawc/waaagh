@@ -415,10 +415,12 @@ old() { run "$BATS_TEST_TMPDIR/old/device-lock.sh" "$@"; }
   # Each . is written %2E: 76 dots encode to 228 bytes.
   dl claim --name a --no-pid --device "$(printf '.%.0s' {1..76})" --path "$L"
   [ "$status" -eq 2 ]
-  dl claim --name a --no-pid --device "${long:1}" --device Pixel --device Pixel --path "$L"
+  # status lists device locks in glob order, which follows the locale: lower-case ids sort the
+  # same in every locale.
+  dl claim --name a --no-pid --device "${long:1}" --device pixel --device pixel --path "$L"
   [ "$status" -eq 0 ]
   dl status --path "$L"
-  [ "$output" = "held name=a pid=0 age=0 live=yes devices=${long:1},Pixel" ]
+  [ "$output" = "held name=a pid=0 age=0 live=yes devices=${long:1},pixel" ]
 }
 
 @test "record is all or none: a device another holder has, or one that cannot be written, adds none" {
