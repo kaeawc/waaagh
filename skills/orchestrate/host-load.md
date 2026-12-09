@@ -64,6 +64,7 @@ instead of reaching for `ps`, `lsof` or `top`. Each CLI command takes `--json`; 
 | Out of file descriptors or PTYs | `spectra system` | `system` | Tell the owner; restart nothing yourself |
 | How has one PID's memory trended? | `spectra memtrace <pid>` | `metrics`, `process` (`history`; daemon) | Growing without bound: report the lane and PID |
 | What is left over after lanes finished? | `spectra orphans --root <worktree root>` | `orphans` (`origin` names the starter) | The tick's `orphans` line (#332, `started-by=` names who started each group): tell that lane to stop its PIDs; kill nothing yourself |
+| What is orphaned anywhere on this host? | `orphan-sweep.sh` (reads `spectra orphans --root /`) | `orphans` | The tick's `host-orphans` line (#562): past the threshold, give the owner its evidence file and literal `kill` line; kill nothing yourself |
 | Which processes (with their descendants) sit idle? | `spectra idle --root <worktree root>`, `spectra idle --pids <pid,...>` | `idle` | The tick's `slot-stalled` line (#333): message the lane named by the slot's label to stop |
 | Which emulators, adb devices and booted simulators are there? | `spectra devices --root <worktree root>` | `devices` | A device no lane's lock records: tell the owner; `device-lock.sh check` reads it (#369) |
 | What looks wrong at all? | `spectra whatswrong` | `diagnose`, `triage` | Follow its next steps; file a spectra issue when it cannot answer |

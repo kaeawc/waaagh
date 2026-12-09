@@ -51,6 +51,15 @@ idle --pids {pid} --min-age 0s --window 1s --json	.result.holders[].pid	triage-t
 orphans --json --root {root} --min-age 0s	.groups[].worktree	triage-tick.sh	-
 orphans --json --root {root} --min-age 0s	.groups[].worktree_removed	triage-tick.sh	-
 orphans --json --root {root} --min-age 0s	.groups[].processes[].daemon_by_design	triage-tick.sh	-
+orphans --json --root {root} --min-age 0s	.groups[].processes[].pid	orphan-sweep.sh	-
+orphans --json --root {root} --min-age 0s	.groups[].processes[].user	orphan-sweep.sh	-
+orphans --json --root {root} --min-age 0s	.groups[].processes[].age_seconds	orphan-sweep.sh	-
+orphans --json --root {root} --min-age 0s	.groups[].processes[].rss_kib	orphan-sweep.sh	-
+orphans --json --root {root} --min-age 0s	.groups[].processes[].cwd	orphan-sweep.sh	-
+orphans --json --root {root} --min-age 0s	.groups[].processes[].cwd_missing	orphan-sweep.sh	-
+orphans --json --root {root} --min-age 0s	.groups[].processes[].command	orphan-sweep.sh	-
+orphans --json --root {root} --min-age 0s	.groups[].processes[].command_line	orphan-sweep.sh	-
+orphans --json --root {root} --min-age 0s	.groups[].processes[].daemon_by_design	orphan-sweep.sh	-
 owner --under --json {root}	.holders[].pid	_lib.sh	-
 owner --under --json {root}	.holders[].cwd	_lib.sh	-
 jvm --json	.[].pid	heavy-build-slot.sh	-

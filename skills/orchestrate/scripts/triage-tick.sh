@@ -69,6 +69,14 @@
 #                  nearest agent, else session, else parent from each process's origin; groups with
 #                  no known origin are left out. Everything before started-by= keeps its old form.
 #                  Omitted with no worktree root; "unknown" when spectra is missing or fails.
+#       host-orphans orphans=<n> rss_mb=<m> top=<command>(<n>),...|- | host-orphans orphans=unknown
+#                  orphaned processes anywhere on this host (orphan-sweep.sh, #562): PPID 1, this
+#                  user's, with evidence a lane, a test or a simulator left them (cwd under a lane
+#                  worktree or temp dir, or a simulator runtime whose launchd_sim is gone). Past
+#                  ORCHESTRATE_ORPHAN_MAX_COUNT (50) processes or ORCHESTRATE_ORPHAN_MAX_RSS_MB
+#                  (1024) MiB, two more lines follow:
+#       host-orphans-over <count|rss|count+rss> limit=<N>/<M>mb evidence=<state dir>/orphans-<stamp>.tsv
+#       host-orphans-kill kill <pid> ...   the literal command for the owner; nothing here kills
 #       slot-stalled <pool> pid=<p> held=<m>m label=<l> | slot-stalled unknown pids=<p>,...
 #                  one line per held gate, heavy or boot slot older than
 #                  ORCHESTRATE_SLOT_STALL_MINUTES (10) whose holder and all its descendants are idle
@@ -98,6 +106,8 @@
 #     that PID or say what it waits on; release nothing yourself),
 #     orphans=<n> (leftover lane processes: tell the lane that started them to stop the PIDs it
 #     recorded, or report them; kill nothing yourself),
+#     host-orphans=<n> (orphans host-wide past the threshold: report the evidence file and the
+#     host-orphans-kill line to the owner, who reads the file and runs it; kill nothing yourself),
 #     host-hold (in place of dispatch=<n> while the host line is HOLD or BACKOFF; "host unknown"
 #     holds nothing), cron-expiring (under 24h left), resolve-now=<n> (PRs whose threads only need
 #     resolving: the local orchestrator resolves them, they are not repair targets), stalled=<n> (PRs
@@ -595,6 +605,11 @@ if wtroot=$(orch_worktree_root); then
   fi
   case "$orphans" in "orphans 0 "* | "orphans unknown") ;; *) reasons+=("orphans=$(cut -d' ' -f2 <<<"$orphans")") ;; esac
 fi
+# Orphans anywhere on the host (orphan-sweep.sh, #562): read-only. Past its threshold it names an
+# evidence file and prints a literal kill line for the owner; nothing here kills.
+hosto=$(orch_run orphan-sweep.sh --repo "$repo" 2>/dev/null) || true
+[[ "$hosto" == "host-orphans orphans="* ]] || hosto="host-orphans orphans=unknown"
+if [[ "$hosto" == *$'\n'"host-orphans-over "* ]]; then ho=${hosto%%$'\n'*}; ho=${ho#host-orphans orphans=}; reasons+=("host-orphans=${ho%% *}"); fi
 
 # Session cron age (session crons expire after 7 days).
 cron=none
@@ -675,6 +690,7 @@ echo "cron $cron"
 echo "$threads"
 echo "$host"
 [[ -z "$orphans" ]] || echo "$orphans"
+echo "$hosto"
 [[ -z "$stalled" ]] || printf '%s' "$stalled"
 [[ -z "$holds_line" ]] || echo "$holds_line"
 [[ -z "$stale_holds" ]] || sed 's/^/hold-stale /' <<<"$stale_holds"

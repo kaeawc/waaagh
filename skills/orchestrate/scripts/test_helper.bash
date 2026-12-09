@@ -94,7 +94,8 @@ export ORCHESTRATE_WORKTREE_ROOT="${BATS_TEST_TMPDIR:-${BATS_FILE_TMPDIR:-/nonex
 # an idle host: SPECTRA_STUB_LOAD1 (default 0.5), SPECTRA_STUB_CPUS (8), SPECTRA_STUB_FREE_GB (32;
 # "null" when memory could not be read), read at each call, with $BATS_TEST_TMPDIR/spectra-load.json
 # (cause, top_cpu, top_rss, families, ...) merged over it when it exists. `orphans --json` prints
-# none, or $BATS_TEST_TMPDIR/spectra-orphans.json (and exits 3, as spectra does when it finds some).
+# none, or $BATS_TEST_TMPDIR/spectra-orphans.json (and exits 3, as spectra does when it finds some);
+# the host-wide `orphans --root /` read (orphan-sweep.sh) prints spectra-orphans-host.json first when it exists.
 # HOST_LOAD_BUSY_CMD is a stub too, so no test measures this host's CPU for host-load.sh --lag-admit
 # (#445): it prints SPECTRA_STUB_BUSY busy cores, default every CPU (a load HOLD stays a HOLD).
 # SPECTRA_STUB_FAIL=1 makes load and orphans print an error and exit 1. Every call is appended to
@@ -144,6 +145,7 @@ case "${1:-}" in
   jvm) if [ -f "$BATS_TEST_TMPDIR/spectra-jvm.json" ]; then cat "$BATS_TEST_TMPDIR/spectra-jvm.json"; else echo '[]'; fi ;;
   orphans)
     [ "${SPECTRA_STUB_FAIL:-0}" != 1 ] || { echo "spectra: orphans failed" >&2; exit 1; }
+    case " $* " in *" --root / "*) if [ -f "$BATS_TEST_TMPDIR/spectra-orphans-host.json" ]; then cat "$BATS_TEST_TMPDIR/spectra-orphans-host.json"; exit 3; fi ;; esac
     if [ -f "$BATS_TEST_TMPDIR/spectra-orphans.json" ]; then cat "$BATS_TEST_TMPDIR/spectra-orphans.json"; exit 3; fi
     echo '{"roots":[],"groups":[],"total":0}' ;;
   *) echo "spectra stub: unexpected call: $*" >&2; exit 9 ;;
