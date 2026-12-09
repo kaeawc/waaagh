@@ -40,6 +40,7 @@ case "$all" in
   "api repos/o/r/branches/"*) echo '{"protected":false}' ;;
   *graphql*) echo '{"data":{"repository":{"p5":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}' ;;
   "api repos/o/r/actions/runs?"*) echo '{"workflow_runs":[]}' ;;
+  "api --paginate repos/o/r/pulls/5/commits"*) ;; # no commits: no bump a base merge hides (#554)
   "api --paginate repos/o/r/pulls/5/files"*) [ ! -f "$FX/files-fail" ] || { echo "HTTP 404" >&2; exit 1; }; printf 'f.txt\n' ;;
   "api repos/o/r/pulls/5/reviews"*) cat "$FX/reviews.json" ;;
   "api repos/o/r/issues/5/comments"*) echo '[]' ;;
