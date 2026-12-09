@@ -41,22 +41,36 @@
 #   a cluster ending in one: sudo -Eu X, time -o F, arch -arch X) and a `--`, is skipped, at the top
 #   level and after xargs too; an option the hook does not list fails closed (asked, denied in a
 #   lane), and env -S/-C (a command line in one string, another directory) is asked (denied in a
-#   lane at the top level).
+#   lane at the top level). A wrapper's --help or --version runs nothing: allowed (#580). time's
+#   -o F (-oF, --output[=]F) is judged as a write of F; under -exec a {} in F, or a relative F
+#   under -execdir, is refused (#580).
 #   Only find's own expression counts for -delete. A start find surely does not yield itself
 #   (-mindepth >= 1; or, with no -o, -or, comma, !, -not or parenthesis anywhere in find's own
 #   expression, a -name/-iname before the first action whose pattern holds no [, \, $, backtick,
 #   unquoted * or ? (the shell expands those against the cwd first) and cannot match its last part,
 #   or a -type without d on a directory) is judged by its contents
 #   (START/*) for -delete and -exec rm/mv, not as itself (`find . -name '*.orig' -delete`;
-#   `find . -empty -delete` is still the start itself). A deletion of . or .. is judged through the
+#   `find . -empty -delete`, and -type d -empty, are still the start itself, #580: the hook cannot
+#   prove nothing is below it). A deletion of . or .. is judged through the
 #   cwd's symlinks, as the shell's cwd is physical (`cd LINK && find . -delete`).
 #   rmdir (each parent too with -p) and shred -u are judged as rm without -r, shred's files also as
 #   writes; rsync --delete as rm -r DEST/* (a local DEST); git clean (not -n) as rm -r DIR/* (the
-#   cwd, -C, --work-tree or GIT_WORK_TREE set for the command, a git dir's core.worktree; a git dir
-#   the hook cannot spell out or whose config it cannot read is refused) and each pathspec as rm -r. Under xargs, rmdir, shred and rsync --delete
-#   are asked (denied in a lane), as xargs rm is; tee, truncate and dd are refused in a lane; sh -c
-#   whose script deletes or moves (rm, unlink, rmdir, mv, rsync, shred) and refers to its input
-#   ($..., the -I string) is asked (denied in a lane). stdbuf and ionice are skipped as wrappers.
+#   cwd, -C, --work-tree or GIT_WORK_TREE set for the command, a git dir's core.worktree, else the
+#   cwd; a gitfile followed one hop, a linked worktree's git dir by its commondir's config and
+#   config.worktree, so GIT_DIR=.git in a lane worktree cleans the lane, #580; a git dir the hook
+#   cannot spell out or read is refused) and each pathspec as rm -r, one naming the lane root as
+#   ROOT/* (`git -C src clean -- ..`, #580). GIT_WORK_TREE / GIT_DIR exported or assigned earlier on
+#   the same line (export, declare -x, an assignment alone; in sh -c or eval too) are judged as
+#   well as the command without them; one the hook cannot spell out or follow (+=, read, for) is
+#   refused; one exported before the command is not visible to the hook (#580). Under xargs,
+#   rmdir, shred and rsync --delete are asked (denied in a lane), as xargs rm is; tee, truncate and
+#   dd are refused in a lane; sh -c whose script deletes or moves (rm, unlink, rmdir, mv, rsync,
+#   shred) and refers to its input ($..., the -I/-i/--replace string) is asked (denied in a lane),
+#   and any other write or deletion in it reaching the input (find {} -delete, truncate "$1", cp x
+#   {}.bak) is judged with the input read as a path the hook cannot know: deletions asked, writes
+#   refused in a lane; a script that writes or deletes and passes the input on through another
+#   expansion, or a replace string that could be part of its words (-I f), is refused (#580).
+#   stdbuf and ionice are skipped as wrappers.
 #   On a case-insensitive filesystem the protected and forbidden roots match in any case
 #   (`rm -r ~/.GRADLE`, #467): WAAAGH_LANE_CASEFOLD=yes|no, default yes when $OSTYPE is macOS or a
 #   Windows shell; lane, temp and allowed-root bounds stay exact;
@@ -934,6 +948,8 @@ take_source() {
 judge_delete() {
   local w=$1 base=$2 what=$3 rec=$4 t glob=no prefix="" r
   t=$(expand "$w" "$base") || return 0
+  # A path read from xargs's input (xargs_sh, #580).
+  if [[ "$t" == "$xin"* ]]; then glob_refuse "$what" "it deletes the paths read from xargs's input, which the hook cannot see; list them and delete literal paths"; return 0; fi
   # A glob is judged by the directory it lists (t) and the literal start of the globbed name
   # (prefix): "dir/*" empties dir, "dir/x*" reaches only the entries starting with x.
   case "${5:-}:$t" in
@@ -1065,6 +1081,8 @@ check_write() {
 judge_write() {
   local t f rt why=${4:-"writes outside the lane worktree $lane; enter the worktree (EnterWorktree) and use the edit tools"}
   t=$(expand "$1" "$2") || return 0
+  # A path read from xargs's input (xargs_sh, #580): in a lane, refused, as `xargs tee` is.
+  if [[ "$t" == "$xin"* ]]; then [[ -z "$lane" ]] || lane_deny "$3: it writes the paths read from xargs's input, which the hook cannot see; name literal paths"; return 0; fi
   if f=$(forbidden "$t"); then deny "$3: $(forbid_why "$t" "$f")"; return 0; fi
   [[ -n "$lane" ]] || return 0
   if ! { in_allowed "$t" || claude_memory "$t" || owner_sibling "$t" || { [[ $known_lane != yes ]] && claude_user_dir "$t"; }; }; then lane_deny "$3: $why"; return 0; fi
@@ -1246,12 +1264,16 @@ check_git() {
 # git_clean BASE ARG...: git clean deletes the untracked files below its directory (BASE, -C DIR,
 # --work-tree): judged as rm -r DIR/*, and each pathspec as rm -r of it (#566). -n (--dry-run) deletes
 # nothing; -e (--exclude) takes a value. git clean refuses paths outside its work tree, so pathspecs
-# fed by xargs or find stay below DIR. GIT_WORK_TREE set for the command (gwt, from an assignment or
-# env) acts as --work-tree when none is given; a git dir (GIT_DIR, gdir, or --git-dir) without a work
-# tree cleans its core.worktree when its config sets one (#566), and one the hook cannot spell out or
-# whose config it cannot read is refused (denied in a lane, asked elsewhere).
+# fed by xargs or find stay below DIR; one that resolves to the lane root itself (`git -C src clean
+# -- ..`) cleans the lane's untracked files, never the root: judged as rm -r ROOT/* (#580).
+# GIT_WORK_TREE set for the command (gwt, from an assignment or env) acts as --work-tree when none is
+# given; a git dir (GIT_DIR, gdir, or --git-dir) without a work tree cleans its core.worktree when its
+# config sets one (#566), else the cwd (gc_tree). GIT_WORK_TREE / GIT_DIR exported or assigned earlier
+# on the same command line (env_gwt, env_gdir; git_env_note) may be in effect or not: each is judged
+# as well as the command without it (#580). A git dir the hook cannot spell out or read, or such an
+# earlier value it cannot spell out (env_gbad), is refused (denied in a lane, asked elsewhere).
 git_clean() {
-  local base=$1 w="" t o ch dry=no ends=no ps=() sub=no wt=no gd=${gdir:-} cw rc gbad=no; shift
+  local base=$1 w="" t o ch dry=no ends=no ps=() sub=no wt=no gd=${gdir:-} v wts=() gbad="" gds=(); shift
   while (($#)); do
     case "$1" in
       -C) (($# >= 2)) || return 0; t=$2; shift 2 ;;
@@ -1267,22 +1289,6 @@ git_clean() {
     if [[ "$t" == /* || -z "$w" ]]; then w=$t; else w="$w/$t"; fi
   done
   [[ $sub == yes ]] || return 0
-  if [[ $wt == no && -n "${gwt:-}" ]]; then
-    if [[ "$gwt" == /* || -z "$w" ]]; then w=$gwt; else w="$w/$gwt"; fi
-    wt=yes
-  fi
-  if [[ $wt == no && -n "$gd" ]]; then
-    [[ "$gd" == /* || -z "$w" ]] || gd="$w/$gd"
-    # A git dir the hook cannot spell out or read (a variable; no config yet, as one written earlier
-    # on the same line; an unreadable config; a gitfile) may name any work tree: refused below, never
-    # judged as the cwd.
-    rc=0
-    if cw=$(expand "$gd" "$base") && [[ -d "$cw" && -f "$cw/config" && -r "$cw/config" ]]; then
-      cw=$(git config -f "$cw/config" core.worktree 2>/dev/null) || rc=$?
-      if ((rc == 0)) && [[ -n "$cw" ]]; then [[ "$cw" == /* ]] || cw="$gd/$cw"; w=$cw; fi
-      ((rc <= 1)) || gbad=yes
-    else gbad=yes; fi
-  fi
   while (($#)); do
     t=$1; shift
     if [[ $ends == no && "$t" == -?* ]]; then
@@ -1306,12 +1312,96 @@ git_clean() {
     [[ -z "$t" ]] || ps+=("$t")
   done
   [[ $dry == no ]] || return 0
-  if [[ $gbad == yes ]]; then glob_refuse "git clean (git dir $gd)" "a git dir the hook cannot spell out or read, so it cannot tell which work tree git cleans; give --work-tree a literal path"; return 0; fi
-  t=${w:-.}
-  check_delete "${t%/}/*" "$base" "git clean"
-  for t in ${ps[@]+"${ps[@]}"}; do
-    [[ -z "$w" || "$t" == /* ]] || t="${w%/}/$t"
-    check_delete "$t" "$base" "git clean"
+  # The work wts it may clean: --work-tree; else GIT_WORK_TREE for the command; else each earlier
+  # GIT_WORK_TREE on the line and the git dir's (each git dir: for the command, or each earlier one
+  # and none). A relative work tree is read after -C, as git does.
+  local why="a git dir the hook cannot spell out or read"
+  if [[ $wt == yes ]]; then wts=("$w")
+  elif [[ -n "${gwt:-}" ]]; then wts=("$(gc_rel "$gwt")")
+  else
+    if [[ -n "$env_gbad" ]]; then gbad="earlier $env_gbad" why="a GIT_WORK_TREE or GIT_DIR the hook cannot follow"; fi
+    for v in ${env_gwt[@]+"${env_gwt[@]}"}; do
+      if subst_word "$v" "$base"; then wts+=("$(gc_rel "$v")"); else gbad="earlier GIT_WORK_TREE=$v" why="a work tree the hook cannot spell out"; fi
+    done
+    if [[ -n "$gd" ]]; then gds=("$gd"); else gds=("" ${env_gdir[@]+"${env_gdir[@]}"}); fi
+    for v in "${gds[@]}"; do
+      if gc_tree "$v"; then wts+=("${gcts[@]}"); else gbad="git dir $v"; fi
+    done
+  fi
+  if [[ -n "$gbad" ]]; then glob_refuse "git clean ($gbad)" "$why, so it cannot tell which work tree git cleans; give --work-tree a literal path"; return 0; fi
+  for v in "${wts[@]}"; do
+    t=${v:-.}
+    check_delete "${t%/}/*" "$base" "git clean"
+    for t in ${ps[@]+"${ps[@]}"}; do
+      [[ -z "$v" || "$t" == /* ]] || t="${v%/}/$t"
+      # A pathspec naming the lane root cleans what is below it (#580).
+      if [[ -n "$lane" ]] && o=$(expand "$t" "$base") && [[ "$o" == "$lane" || "$o" == "$lane_phys" ]]; then t="${t%/}/*"; fi
+      check_delete "$t" "$base" "git clean"
+    done
+  done
+}
+# gc_rel P: P read after git's -C directory (w, dynamic scope), as git reads a relative path.
+gc_rel() { if [[ "$1" == /* || -z "$w" ]]; then printf '%s\n' "$1"; else printf '%s\n' "$w/$1"; fi; }
+# gc_tree GD: sets gcts to the work trees git clean cleans with git dir GD (relative to w, the -C
+# dir; none: the cwd) and no work tree given: its core.worktree (relative to the git dir), else w.
+# A gitfile (`gitdir: PATH`, as a linked worktree's .git) is followed one hop (#580); a linked
+# worktree's git dir reads its commondir's config, and its config.worktree too (both judged, and w
+# as well when only the latter sets one). Returns 1 when GD cannot be spelled out or read: a
+# variable, no config yet (one written earlier on the same line), an unreadable or unparsable
+# config, a gitfile to another gitfile.
+gcts=()
+gc_tree() {
+  local gd=$1 cw l cm f rc v found=no
+  gcts=("$w")
+  [[ -n "$gd" ]] || return 0
+  gcts=()
+  [[ "$gd" == /* || -z "$w" ]] || gd="$w/$gd"
+  cw=$(expand "$gd" "$base") || return 1
+  if [[ -f "$cw" ]]; then
+    l=""
+    IFS= read -r l 2>/dev/null <"$cw" || [[ -n "$l" ]] || return 1
+    [[ "$l" == "gitdir: "?* ]] || return 1
+    l=${l#gitdir: }
+    [[ "$l" == /* ]] || l="${cw%/*}/$l"
+    cw=$(resolve "$l") gd=$cw
+  fi
+  [[ -d "$cw" ]] || return 1
+  f="$cw/config"
+  if [[ -f "$cw/commondir" ]]; then
+    cm=""
+    IFS= read -r cm 2>/dev/null <"$cw/commondir" || [[ -n "$cm" ]] || return 1
+    [[ "$cm" == /* ]] || cm="$cw/$cm"
+    f="$cm/config"
+  fi
+  for f in "$f" "$cw/config.worktree"; do
+    [[ "$f" != */config.worktree || -e "$f" ]] || continue
+    [[ -f "$f" && -r "$f" ]] || return 1
+    rc=0
+    v=$(git config -f "$f" core.worktree 2>/dev/null) || rc=$?
+    ((rc <= 1)) || return 1
+    if ((rc == 0)) && [[ -n "$v" ]]; then
+      [[ "$v" == /* ]] || v="$gd/$v"
+      gcts+=("$v")
+      [[ "$f" == */config.worktree ]] || found=yes
+    fi
+  done
+  [[ $found == yes ]] || gcts+=("$w")
+}
+# git_env_note CMD WORD...: GIT_WORK_TREE / GIT_DIR exported or assigned by a command earlier on the
+# line (an assignment alone, export, declare, typeset, local, readonly), at any depth (sh -c, eval):
+# recorded for git clean (env_gwt, env_gdir), the value as written. One the hook cannot follow (`+=`,
+# read, for, getopts, printf -v...) sets env_gbad. A variable inherited from before the command is
+# not visible to the hook (#580).
+env_gwt=() env_gdir=() env_gbad=""
+git_env_note() {
+  local c=$1 w; shift
+  for w in "$@"; do
+    case "$w" in
+      GIT_WORK_TREE=*) env_gwt+=("${w#*=}") ;;
+      GIT_DIR=*) env_gdir+=("${w#*=}") ;;
+      GIT_WORK_TREE+=* | GIT_DIR+=*) env_gbad=$w ;;
+      GIT_WORK_TREE | GIT_DIR) case "$c" in export | declare | typeset | local | readonly | unset) ;; *) env_gbad="$c $w" ;; esac ;;
+    esac
   done
 }
 
@@ -1480,7 +1570,7 @@ analyze() {
   # A bash -c or eval body arrives with its quoted characters marked: the shell reads it afresh.
   unmark "$text"; text=$um
   if ((depth == 0)); then
-    vars_text=$text var_names=() var_vals=()
+    vars_text=$text var_names=() var_vals=() env_gwt=() env_gdir=() env_gbad=""
     local o1='$(' o2='<(' o3='>('
     t=${text//"$o1"/}; t=${t//"$o2"/}; t=${t//"$o3"/}
     [[ "$t" == *'('* ]] || straight=yes
@@ -1662,6 +1752,38 @@ record_vars() {
 shc=-1
 # re_take: a script runs a command that deletes or moves (rm, unlink, rmdir, mv, rsync, shred; #566).
 re_take='(^|[^A-Za-z0-9_.-])g?(rm|unlink|rmdir|mv|rsync|shred)($|[^A-Za-z0-9_.-])'
+# re_write: a script writes: a writing tool, sed or perl with -i, or a redirection (find_sh, xargs_sh).
+re_write='(^|[^A-Za-z0-9_.-])g?(cp|ln|install|tee|touch|truncate|mkdir|dd|shred)($|[^A-Za-z0-9_.-])|(^|[^A-Za-z0-9_.-])g?(sed|perl)[[:space:]]([^;&|]*[[:space:]])?(-[A-Za-z]*i|--in-place)|>'
+# re_find: a script runs find (or git), which can delete (-delete, -exec rm, git clean).
+re_find='(^|[^A-Za-z0-9_.-])g?find($|[^A-Za-z0-9_.-])'
+re_git='(^|[^A-Za-z0-9_.-])git($|[^A-Za-z0-9_.-])'
+# xargs_sh TEXT: the script of `xargs ... sh -c TEXT` (#580), from analyze_simple (dynamic scope:
+# xrepl base depth). Each reference to xargs's input (the -I/-i/--replace string; $0-$9, ${N}, $@,
+# $*) is spelled xin, a path that is no path, and the script judged as sh -c alone judges it: a
+# write or deletion that reaches xin (`find {} -delete`, `truncate -s0 "$1"`, `cp x {}`, `cd "$1" &&
+# find . -delete`) is refused by judge_write / judge_delete. A script that writes, deletes or runs
+# find or git and passes its input on through another expansion (a for loop's variable, ${1%.c},
+# $(...)), or whose replace string could be read as part of a command (anything but upper-case
+# letters, digits and {}%@+:,./_), is refused unjudged: asked, denied in a lane.
+xin=/XARGS-INPUT
+xargs_sh() {
+  local t=$1 k v
+  [[ "$t" == *'$'* || ( -n "$xrepl" && "$t" == *"$xrepl"* ) ]] || return 1
+  if [[ -n "$xrepl" && "$t" == *"$xrepl"* ]]; then
+    if [[ ! "$xrepl" =~ ^[A-Z0-9{}%@+:,./_]+$ ]]; then
+      glob_refuse "xargs -I $xrepl sh -c" "the hook cannot tell the replace string from the script's own words; use -I {}"; return 0
+    fi
+    t=${t//"$xrepl"/$xin}
+  fi
+  for ((k = 9; k >= 0; k--)); do t=${t//"\${$k}"/$xin} t=${t//"\$$k"/$xin}; done
+  t=${t//'${@}'/$xin} t=${t//'${*}'/$xin} t=${t//'$@'/$xin} t=${t//'$*'/$xin}
+  v=$t
+  for k in '$HOME' '${HOME}' '$PWD' '${PWD}' '$TMPDIR' '${TMPDIR}' '$#' '${#}' '$?' '$$' '$!' '$-'; do v=${v//"$k"/}; done
+  if [[ "$v" == *'$'* || "$v" == *'`'* ]] && [[ "$1" =~ $re_take || "$1" =~ $re_write || "$1" =~ $re_find || "$1" =~ $re_git ]]; then
+    glob_refuse "xargs sh -c" "its script passes xargs's input on through an expansion the hook cannot follow (a for loop's variable, \${1%...}, \$(...)); list the paths and name them"; return 0
+  fi
+  analyze "$t" "$base" $((depth + 1))
+}
 sh_cidx() {
   local k=0 w o ch c=no skip=0
   shc=-1
@@ -1796,10 +1918,10 @@ find_sh() {
   local htx="" hrefs="" hdot=no hl
   # A write: a writing tool, sed or perl with -i, or a redirection, but none to /dev/null or the
   # like and no fd duplication (>&2, 2>&1): those leave a read-only script read-only (#566).
-  local rwr='(^|[^A-Za-z0-9_.-])g?(cp|ln|install|tee|touch|truncate|mkdir|dd|shred)($|[^A-Za-z0-9_.-])|(^|[^A-Za-z0-9_.-])g?(sed|perl)[[:space:]]([^;&|]*[[:space:]])?(-[A-Za-z]*i|--in-place)|>'
+  local rwr=$re_write
   local hwt=""
   # A find in the script can delete or run rm itself (-delete, -exec rm): the symlink pass too.
-  local rfd='(^|[^A-Za-z0-9_.-])g?find($|[^A-Za-z0-9_.-])'
+  local rfd=$re_find
   for ((k = $1 + 1; k < n; k++)); do
     ht=${a[k]//$'\021\022'/'{}'}
     case "$ht" in
@@ -2069,11 +2191,13 @@ wrap_spec() {
 # wrap_opts WRAPPER WORD...: WORDs are what follows WRAPPER; sets wn to the number of its options,
 # their values and a `--`, so the command it runs is the next word (timeout's DURATION and env's
 # NAME=VALUE words are the caller's). Returns 1 for an option wrap_spec does not list (wbad: the
-# word; its value, if it takes one, could be read as the command: fails closed), 2 for env -S/-C.
-wn=0 wbad=""
+# word; its value, if it takes one, could be read as the command: fails closed), 2 for env -S/-C,
+# 3 for --help or --version, which make the wrapper print and exit, running nothing (#580). wout:
+# the files time's -o/--output names, which it writes (#580).
+wn=0 wbad="" wout=()
 wrap_opts() {
-  local w=${1##*/} t o ch n=0; shift
-  wn=0 wbad=""
+  local w=${1##*/} t o ch n=0 wo=no; shift
+  wn=0 wbad="" wout=()
   wrap_spec "$w"
   while (($#)); do
     t=$1 o=""
@@ -2082,11 +2206,15 @@ wrap_opts() {
       -) [[ $w == env ]] || break ;;
       --?*)
         o=${t#--}
+        case "$o" in help | version) return 3 ;; esac
         if [[ $w == env ]]; then case "${o%%=*}" in chdir | split-string) wbad=$t; return 2 ;; esac; fi
         if [[ "$o" == *=* ]]; then
           [[ " $wl $wlv " == *" ${o%%=*} "* ]] || { wbad=$t; return 1; }
+          [[ $w != time || "${o%%=*}" != output ]] || wout+=("${o#*=}")
           o=""
-        elif [[ " $wlv " == *" $o "* ]]; then o=v
+        elif [[ " $wlv " == *" $o "* ]]; then
+          [[ $w != time || $o != output ]] || wo=yes
+          o=v
         elif [[ " $wl " == *" $o "* ]]; then o=""
         else wbad=$t; return 1; fi ;;
       -?*)
@@ -2098,7 +2226,11 @@ wrap_opts() {
           while [[ -n "$o" ]]; do
             ch=${o:0:1} o=${o:1}
             if [[ $w == env && ( $ch == S || $ch == C ) ]]; then wbad=$t; return 2; fi
-            if [[ "$wv" == *"$ch"* ]]; then if [[ -n "$o" ]]; then o=""; else o=v; fi; break; fi
+            if [[ "$wv" == *"$ch"* ]]; then
+              [[ $w != time || $ch != o ]] || wo=yes
+              if [[ -n "$o" ]]; then [[ $wo == no ]] || wout+=("$o"); o=""; else o=v; fi
+              break
+            fi
             [[ "$ws" == *"$ch"* ]] || { wbad=$t; return 1; }
           done
         fi ;;
@@ -2107,8 +2239,10 @@ wrap_opts() {
     shift; n=$((n + 1))
     if [[ "$o" == v ]]; then
       (($#)) || break
+      [[ $wo == no ]] || wout+=("$1")
       shift; n=$((n + 1))
     fi
+    wo=no
   done
   wn=$n
 }
@@ -2136,7 +2270,7 @@ find_excl() {
 
 analyze_simple() {
   local term=$1 base=$2 depth=$3; shift 3
-  local args=() t i wrc gwt="" gdir="" via_xargs=no xrepl="" silenced=no nredir=0 only_err=no kill_quiet=no kill_literal=no filered=no stop_named=no
+  local args=() t i v wrc gwt="" gdir="" via_xargs=no xrepl="" silenced=no nredir=0 only_err=no kill_quiet=no kill_literal=no filered=no stop_named=no
   # split redirections from words
   while (($#)); do
     t=$1; shift
@@ -2164,7 +2298,8 @@ analyze_simple() {
     t=${args[i]}
     case "$t" in
       [A-Za-z_]*=*)
-        [[ "${t%%=*}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || break
+        # NAME+=VALUE appends, an assignment too (#580).
+        [[ "${t%%=*}" =~ ^[A-Za-z_][A-Za-z0-9_]*\+?$ ]] || break
         # GIT_WORK_TREE / GIT_DIR set for the command: git clean cleans there (#566).
         case "$t" in GIT_WORK_TREE=*) gwt=${t#*=} ;; GIT_DIR=*) gdir=${t#*=} ;; esac
         ((i += 1)) ;;
@@ -2180,6 +2315,9 @@ analyze_simple() {
           wrap_opts "$t" "${args[@]:i+1}" || wrc=$?
           if ((wrc == 2)); then glob_refuse "env $wbad" "the hook cannot judge the command env runs from a string or in another directory; run it directly"; return 0; fi
           if ((wrc == 1)); then glob_refuse "$t $wbad" "an option the hook does not know, whose value could be read as the command; run the command directly"; return 0; fi
+          # --help / --version: it runs nothing (#580).
+          if ((wrc == 3)); then return 0; fi
+          for v in ${wout[@]+"${wout[@]}"}; do check_write "$v" "$base" "time -o"; done
           ((i += 1 + wn))
           [[ "$t" != *timeout ]] || ((i += 1))
           [[ "$t" == env ]] || break
@@ -2200,7 +2338,10 @@ analyze_simple() {
             # -I (BSD -J too) names the replace string a script may hold (#566).
             -I | -J) xrepl=${args[i+1]:-}; ((i += 2)) ;;
             -I?*) xrepl=${args[i]#-I}; ((i += 1)) ;;
-            -i) xrepl='{}'; ((i += 1)) ;;
+            -i | --replace) xrepl='{}'; ((i += 1)) ;;
+            # GNU's -iR and --replace=R name another replace string (#580).
+            -i?*) xrepl=${args[i]#-i}; ((i += 1)) ;;
+            --replace=*) xrepl=${args[i]#*=}; ((i += 1)) ;;
             -n | -P | -L | -d | -E | -s | -a) ((i += 2)) ;;
             *) ((i += 1)) ;;
           esac
@@ -2211,6 +2352,7 @@ analyze_simple() {
   if ((i == ${#args[@]})); then
     # Assignments only: record the literal ones (subst_var). They change no file (#385).
     [[ $filered == yes ]] || calm=yes
+    git_env_note "" "${args[@]}"
     [[ $plain == yes ]] && record_vars "$term" "$depth" $nredir "${args[@]}"
     return 0
   fi
@@ -2219,6 +2361,8 @@ analyze_simple() {
   case "$c" in grm | gunlink | gln | gcp | gmv | ginstall | gtee | gtouch | gtruncate | gdd | gfind | grmdir | gshred) c=${c#g} ;; esac
   local a=("${args[@]:i+1}")
   local n=${#a[@]} low j
+  # GIT_WORK_TREE / GIT_DIR set here for the rest of the line (git_env_note, #580).
+  case "$c" in export | declare | typeset | local | readonly | unset | read | for | select | getopts | mapfile | readarray | printf) git_env_note "$c" "${a[@]:-}" ;; esac
 
   case "$c" in
     cd | pushd)
@@ -2543,6 +2687,14 @@ analyze_simple() {
               arch | sandbox-exec | chronic | env)
               wrap_opts "$xw" "${a[@]:xi+1}" || wrc=$?
               ((wrc == 0)) || break
+              # time -o F writes F (#580): a {} in it, or a relative F under -execdir, names a path
+              # the hook cannot know.
+              for xv in ${wout[@]+"${wout[@]}"}; do
+                xv=${xv//$'\021\022'/'{}'}
+                if [[ "$xv" == *'{}'* ]] || { [[ "${a[j]}" == -execdir || "${a[j]}" == -okdir ]] && [[ "$xv" != /* ]]; }; then
+                  glob_refuse "find ${a[j]} time -o $xv" "it writes a file named from each match, or in its directory; name an absolute literal path"
+                else check_write "$xv" "$base" "find ${a[j]} time -o"; fi
+              done
               xi=$((xi + 1 + wn))
               [[ "$xw" != *timeout ]] || xi=$((xi + 1))
               if [[ "$xw" == env ]]; then
@@ -2558,6 +2710,8 @@ analyze_simple() {
           ask "find ${a[j]} env $wbad: the hook cannot judge the command env runs from a string or another directory; run it directly"
           continue
         fi
+        # --help / --version: the wrapper runs nothing (#580).
+        ((wrc != 3)) || continue
         if ((wrc == 1)); then
           glob_refuse "find ${a[j]} $xw $wbad" "an option the hook does not know, whose value could be read as the command; run the command directly"
           continue
@@ -2933,10 +3087,13 @@ analyze_simple() {
       # Under xargs a script that deletes or moves the paths it is handed (through $... or the -I
       # string) deletes paths the hook cannot see (#566), as xargs rm does.
       if ((shc >= 0 && shc < n)) && [[ $via_xargs == yes ]]; then
+        unmark "$xrepl"; xrepl=$um
         unmark "${a[shc]}"
         if [[ "$um" =~ $re_take ]] && [[ "$um" == *'$'* || ( -n "$xrepl" && "$um" == *"$xrepl"* ) ]]; then
           glob_refuse "xargs $c -c" "its script deletes or moves the paths read from xargs's input, which the hook cannot see; list them and delete literal paths"
         fi
+        # Its other writes and deletions through the input (#580): xargs_sh.
+        if xargs_sh "$um"; then shc=-1; fi
       fi
       ((shc < 0 || shc >= n)) || analyze "${a[shc]}" "$base" $((depth + 1)) ;;
     eval)
