@@ -110,13 +110,18 @@ allowed() { [ "$status" -eq 0 ] && [ -z "$output" ]; }
   mkdir -p "$T/workspaces/app"
   printf '{"tool_name":"Bash","tool_input":{"command":"make test; git worktree list"},"cwd":"%s"}' "$T/workspaces/app" >"$T/plain.json"
   mkdir -p "$T/bin"; printf '#!/bin/sh\necho jq >>"%s/jq-calls"\nexit 1\n' "$T" >"$T/bin/jq"; chmod +x "$T/bin/jq"
+  # The property is the jq stub's silence; the time bounds only catch a gross slowdown. They scale
+  # with what 50 bare bash starts cost right now, so a loaded host (load 60 in #547) moves both.
+  s=$SECONDS
+  for _ in $(seq 1 50); do bash -c : </dev/null; done
+  base=$((SECONDS - s))
   s=$SECONDS
   for _ in $(seq 1 50); do PATH="$T/bin:$PATH" "$SCRIPTS/worktree-guard.sh" <"$T/plain.json" >/dev/null; done
-  (( SECONDS - s <= 3 ))   # 50 calls; measured about 6 ms each (a bare bash start is about 4)
+  (( SECONDS - s <= 3 + 3 * base ))   # 50 calls; measured about 6 ms each (a bare bash start is about 4)
   [ ! -e "$T/jq-calls" ]
   s=$SECONDS
   for _ in $(seq 1 10); do guard "git worktree add ../x -b x" >/dev/null; done
-  (( SECONDS - s <= 4 ))   # 10 judged calls; measured 40-50 ms each
+  (( SECONDS - s <= 4 + 10 * base ))   # 10 judged calls; measured 40-50 ms each
 }
 
 @test "the plugin registers it on Bash calls with a short timeout, next to lane-safety" {
