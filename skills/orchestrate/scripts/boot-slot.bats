@@ -33,6 +33,9 @@ holders() { find "$ORCHESTRATE_SLOT_DIR/boot" -name holder 2>/dev/null | wc -l |
 held() { echo "while [ ! -e '$T/release-$1' ]; do sleep 0.05; done"; }
 release() { touch "$T/release-$1"; }
 await() { local _; for _ in $(seq 1 200); do eval "$1" && return 0; sleep 0.05; done; echo "timed out: $1"; return 1; }
+# put FILE TEXT: replace FILE in one rename. A boot polling it in the background must never read
+# it half-written: `>` truncates first, and an empty load is unreadable, exit 3 (#602).
+put() { printf '%s\n' "$2" >"$1.tmp" && mv "$1.tmp" "$1"; }
 teardown() { release a; release b; }
 
 @test "a boot runs when the load is below the limit, passes its exit code and frees the slot" {
@@ -63,10 +66,12 @@ teardown() { release a; release b; }
 @test "a boot waits for the load to fall below F x CPUs, and gives up with exit 75" {
   echo 235.00 >"$LOADF"          # the incident: 235 on 16 CPUs, limit 48
   boot -- bash -c "echo booted >'$T/out'" 2>"$T/err" &
+  pid=$!
   await 'grep -c "waiting for the load to fall (235.00, limit 48.0)" "$T/err" >/dev/null'
   [ ! -e "$T/out" ]
-  echo 47.90 >"$LOADF"
-  wait
+  put "$LOADF" 47.90
+  rc=0; wait "$pid" || rc=$?
+  [ "$rc" -eq 0 ]
   [ "$(cat "$T/out")" = booted ]
   # At the limit is not below it; a lower factor moves the limit.
   echo 48.00 >"$LOADF"
@@ -135,10 +140,12 @@ teardown() { release a; release b; }
   # The host has 4 devices booted (the default max): wait, then go once one is shut down.
   echo "4 0" >"$LOADF.devices"
   boot -- bash -c "echo booted >'$T/out'" 2>"$T/err" &
+  pid=$!
   await 'grep -c "waiting for a device to shut down (4 booted, max 4)" "$T/err" >/dev/null'
   [ ! -e "$T/out" ]
-  echo "3 0" >"$LOADF.devices"
-  wait
+  put "$LOADF.devices" "3 0"
+  rc=0; wait "$pid" || rc=$?
+  [ "$rc" -eq 0 ]
   [ "$(cat "$T/out")" = booted ]
   # Three boots in the window (the default max): wait; --max-boots raises it.
   echo "1 3" >"$LOADF.devices"
