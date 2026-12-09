@@ -350,6 +350,8 @@ take_lock() {
       rm -f "$lock/$$" 2>/dev/null || true
     fi
     owner=$(lock_owner)
+    # Put back by another create's takeover after this one's check: it is this create's lock.
+    if [[ "$owner" == "$$" ]]; then trap unlock EXIT; return 0; fi
     if [[ "$owner" =~ ^[0-9]+$ ]]; then
       fails=0 orphan=0
       if ! kill -0 "$owner" 2>/dev/null; then take_over "$owner"; continue; fi
