@@ -837,8 +837,11 @@ A=x\"\$0\" git clean -fdx'" "$LANE" "inside a longer word"
 }
 
 @test "xargs sh -c: a 40 KB script decides well inside the hook's 10 s timeout (#580 review)" {
-  local s="" base t0
-  while ((${#s} < 40000)); do s+='echo "== {} =="; git -C src/{} log -1 -- "$0" 2>/dev/null; '; done
+  local s="" base t0 size=40000 traced=""
+  # Under bashcov (xtrace) every hook line is traced, so the run is many times slower and the bound
+  # means nothing: a 4 KB script still checks both decisions, and the bound is skipped.
+  [[ ":${SHELLOPTS:-}:" != *:xtrace:* ]] || { size=4000; traced=1; }
+  while ((${#s} < size)); do s+='echo "== {} =="; git -C src/{} log -1 -- "$0" 2>/dev/null; '; done
   # The bound scales with what 20 bare bash starts cost right now, so a loaded host moves it.
   t0=$SECONDS
   for _ in $(seq 1 20); do bash -c : </dev/null; done
@@ -846,7 +849,7 @@ A=x\"\$0\" git clean -fdx'" "$LANE" "inside a longer word"
   t0=$SECONDS
   expect allow "cat l | xargs -I{} sh -c '$s'"
   expect deny "cat l | xargs -I{} sh -c '$s cp x {}.bak'" "$LANE" "inside a longer word"
-  (( SECONDS - t0 <= 5 + 10 * base ))   # measured 1.3 s and 0.6 s; the per-word scan it replaced took 13 s
+  [ -n "$traced" ] || (( SECONDS - t0 <= 5 + 10 * base ))   # measured 1.3 s and 0.6 s; the per-word scan it replaced took 13 s
   done_
 }
 @test "GIT_WORK_TREE+= and GIT_DIR+= on git's line append to a value the hook cannot see (#580 review)" {
