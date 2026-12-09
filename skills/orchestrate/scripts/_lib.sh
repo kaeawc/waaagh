@@ -64,6 +64,8 @@ orch_timeout() {
     wait "$s"
     # Fired: ignore the parent's stop request so the kill below finishes, and exit 124 to say so.
     trap '' TERM
+    # CMD already ended on its own just before the limit: its own status stands (#585 review).
+    kill -0 "$pid" 2>/dev/null || exit 0
     _orch_kill_tree "$pid"
     exit 124
   } >/dev/null 2>&1 &
