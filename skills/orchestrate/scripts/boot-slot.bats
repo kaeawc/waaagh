@@ -9,8 +9,9 @@ setup() {
   ROOT="$(cd "$SCRIPTS/../../.." && pwd)"
   T=$BATS_TEST_TMPDIR
   mkdir -p "$T/stubs"
-  export ORCHESTRATE_SLOT_DIR="$T/slots" SLOT_POLL=0.05 ORCHESTRATE_SCRIPTS_DIR="$T/stubs" LOADF="$T/load"
-  unset ORCHESTRATE_BOOT_LOAD_FACTOR ORCHESTRATE_BOOT_SETTLE ORCHESTRATE_BOOT_WAIT ORCHESTRATE_BOOT_SLOT_HELD ORCHESTRATE_BOOT_SLOT_HOLDER
+  # The device lock (#616) lives under the test's own dir, never the real state dir.
+  export ORCHESTRATE_SLOT_DIR="$T/slots" SLOT_POLL=0.05 ORCHESTRATE_SCRIPTS_DIR="$T/stubs" LOADF="$T/load" ORCHESTRATE_DEVICE_LOCK_DIR="$T/locks"
+  unset ORCHESTRATE_BOOT_LOAD_FACTOR ORCHESTRATE_BOOT_SETTLE ORCHESTRATE_BOOT_WAIT ORCHESTRATE_BOOT_SLOT_HELD ORCHESTRATE_BOOT_SLOT_HOLDER ORCHESTRATE_DEVICE_LOCK_NAME
   # host-load.sh's rows, with the load read from a file at each call; exit 3 (HOLD) when it is high.
   cat >"$T/stubs/host-load.sh" <<'STUB'
 #!/usr/bin/env bash
@@ -166,6 +167,108 @@ teardown() { release a; release b; }
   [ "$status" -eq 2 ]
 }
 
+@test "a boot waits while another name holds the whole host (device-lock.sh --host), not for its own claim (#616)" {
+  DL="$SCRIPTS/device-lock.sh"
+  # Held by this test's shell, an ancestor of the boot: a sibling lane under one claude process.
+  "$DL" claim --name measure --pid $$ --host >/dev/null
+  run boot --wait 0 -- bash -c 'echo booted'
+  [ "$status" -eq 75 ]
+  [[ "$output" == *"still waiting for the whole-host device claim of measure to end (device-lock.sh claim --host) after 0s"* ]]
+  [[ "$output" != *booted* ]]
+  [ "$(holders)" -eq 0 ]
+  # The claim's own name boots under it, by flag or by environment.
+  run boot --wait 0 --lock-name measure -- bash -c 'echo booted'
+  [ "$status" -eq 0 ]
+  [ "$output" = booted ]
+  ORCHESTRATE_DEVICE_LOCK_NAME=measure run boot --wait 0 -- bash -c 'echo booted'
+  [ "$output" = booted ]
+  # A waiting boot goes once the claim is released.
+  boot -- bash -c "echo booted >'$T/out'" 2>"$T/err" &
+  pid=$!
+  await 'grep -c "waiting for the whole-host device claim of measure" "$T/err" >/dev/null'
+  [ ! -e "$T/out" ]
+  "$DL" release --name measure >/dev/null
+  rc=0; wait "$pid" || rc=$?
+  [ "$rc" -eq 0 ]
+  [ "$(cat "$T/out")" = booted ]
+  # A device claim, or a host claim whose holder died, does not hold boots.
+  "$DL" claim --name lane-a --pid $$ --device emulator-5554 >/dev/null
+  run boot --wait 0 -- bash -c 'echo booted'
+  [ "$output" = booted ]
+  "$DL" release --name lane-a >/dev/null
+  ( "$DL" claim --name gone --pid "$BASHPID" --host >/dev/null )
+  run boot --wait 0 -- bash -c 'echo booted'
+  [ "$output" = booted ]
+  # A device-lock.sh that cannot answer is named, and the gate is the load alone.
+  printf '#!/bin/sh\nexit 1\n' >"$T/stubs/device-lock.sh"; chmod +x "$T/stubs/device-lock.sh"
+  run boot --wait 0 -- bash -c 'echo booted'
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"device-lock.sh status --host failed; not gating on a whole-host claim"* ]]
+}
+
+@test "a caller's own host claim never holds its boot: by name or by token, never by holder PID (#616)" {
+  DL="$SCRIPTS/device-lock.sh"
+  # The briefs' flow: a bare claim (a host claim) held by this shell, then a boot that names it.
+  # Without the name the boot waits: a shared ancestor (one claude process) is not ownership.
+  "$DL" claim --name verify-x --pid $$ >/dev/null
+  run boot --wait 0 --lock-name verify-x -- bash -c 'echo booted'
+  [ "$status" -eq 0 ]
+  [ "$output" = booted ]
+  run boot --wait 0 --lock-name lane-b -- bash -c 'echo booted'
+  [ "$status" -eq 75 ]
+  [[ "$output" == *"the whole-host device claim of verify-x to end"* ]]
+  "$DL" release --name verify-x >/dev/null
+  # A claim with no holder PID is the caller's own by its token, not by any other token.
+  t=$("$DL" claim --name verify-y --no-pid | sed -n 's/^token //p')
+  ORCHESTRATE_DEVICE_LOCK_TOKEN=$t run boot --wait 0 -- bash -c 'echo booted'
+  [ "$status" -eq 0 ]
+  [ "$output" = booted ]
+  ORCHESTRATE_DEVICE_LOCK_TOKEN=0123abcd run boot --wait 0 -- bash -c 'echo booted'
+  [ "$status" -eq 75 ]
+  [[ "$output" == *"the whole-host device claim of verify-y to end"* ]]
+  run "$DL" status --host --token "$t"
+  [[ "$output" == "held name=verify-y pid=0 age="*" live=yes own=yes" ]]
+  run "$DL" status --host
+  [[ "$output" != *own=yes* ]]
+}
+
+@test "a boot waiting on another's host claim does not hold the slot: the holder's own boot gets it (#616)" {
+  DL="$SCRIPTS/device-lock.sh"
+  "$DL" claim --name measure --no-pid --host >/dev/null
+  # A lane's boot waits on the claim; the measurement's own boot goes while it waits.
+  boot --wait 15 -- bash -c "echo lane >'$T/out'" 2>"$T/err" &
+  pid=$!
+  await 'grep -c "waiting for the whole-host device claim of measure" "$T/err" >/dev/null'
+  run boot --wait 5 --lock-name measure -- bash -c 'echo measured'
+  [ "$status" -eq 0 ]
+  [ "$output" = measured ]
+  [ ! -e "$T/out" ]
+  "$DL" release --name measure >/dev/null
+  rc=0; wait "$pid" || rc=$?
+  [ "$rc" -eq 0 ]
+  [ "$(cat "$T/out")" = lane ]
+  # A claim made while a lane holds the slot (here, waiting for the load): the lane gives the slot
+  # up once the load admits, and the measurement's boot, waiting for the slot, gets it.
+  rm -f "$T/out" "$T/err"
+  echo 235.00 >"$LOADF"
+  boot --wait 15 -- bash -c "echo lane >'$T/out'" 2>"$T/err" &
+  pid=$!
+  await 'grep -c "waiting for the load to fall" "$T/err" >/dev/null'
+  "$DL" claim --name measure --no-pid --host >/dev/null
+  boot --wait 10 --lock-name measure -- bash -c "echo measured >'$T/m'" 2>"$T/merr" &
+  mpid=$!
+  await 'grep -c "waiting for another lane.s boot to settle" "$T/merr" >/dev/null'
+  put "$LOADF" 5.20
+  rc=0; wait "$mpid" || rc=$?
+  [ "$rc" -eq 0 ]
+  [ "$(cat "$T/m")" = measured ]
+  [ ! -e "$T/out" ]
+  "$DL" release --name measure >/dev/null
+  rc=0; wait "$pid" || rc=$?
+  [ "$rc" -eq 0 ]
+  [ "$(cat "$T/out")" = lane ]
+}
+
 @test "usage, and the briefs and docs send device boots through the gate" {
   run "$SCRIPTS/boot-slot.sh"
   [ "$status" -eq 2 ]
@@ -179,5 +282,8 @@ teardown() { release a; release b; }
     grep -qF 'boot-slot.sh' "$f" || { echo "no boot-slot.sh in ${f#"$ROOT"/}"; return 1; }
   done
   grep -qF 'one at a time, shutting each down' "$D/roles/verification.md"
+  # A lane that claims, then boots, names its claim to the gate (#616).
+  grep -qF 'boot-slot.sh --lock-name verify-<batch> --' "$D/roles/verification.md"
+  grep -qF 'boot-slot.sh --lock-name verify-batch-<name> --' "$D/roles/verify-batch.md"
   grep -qF 'pause' "$D/host-load.md"
 }
