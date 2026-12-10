@@ -140,3 +140,9 @@ calls() { [ -f "$FX/calls" ] || { echo 0; return; }; grep -cF -- "$1" "$FX/calls
   run "$SCRIPTS/travel-cycle.sh" go
   [ "$status" -eq 2 ]
 }
+
+@test "readiness ignores orchestrate/review, the status this pass requests and checks itself (#610)" {
+  run cyc
+  [ "$status" -eq 0 ]
+  grep -q -- '^pr-ready.sh --repo o/r --ignore-check orchestrate/review$' "$FX/calls"
+}
