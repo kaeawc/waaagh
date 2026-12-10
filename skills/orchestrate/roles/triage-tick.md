@@ -67,6 +67,21 @@ from memory (advisory workflows, ready label, device slot types).
      them by worktree; if that lane is still running, message it to stop the PIDs it recorded. A
      `(removed:<n>)` worktree has no lane left: report the PIDs to the owner. Kill nothing yourself.
      `orphans unknown` (spectra missing or failed) holds nothing.
+   - `host-orphans=<n>` (#562): the `host-orphans orphans=<n> rss_mb=<m> top=...` line, printed every
+     tick, counts orphaned processes anywhere on this host (`orphan-sweep.sh`: PPID 1, this user's,
+     with evidence: cwd under a lane worktree or a temp dir, a simulator runtime whose
+     `launchd_sim` is gone, or a simulator device that is not booted; a process with a live child,
+     a live group or session leader, or a live Claude session or lane in its worktree is listed in
+     the file as `excluded=<reason>` and never counted). The reason appears only past
+     `ORCHESTRATE_ORPHAN_MAX_COUNT` (50) or `ORCHESTRATE_ORPHAN_MAX_RSS_MB` (1024): report the
+     `host-orphans-over` line's evidence file and the `host-orphans-kill` line to the owner.
+     Cleanup is the owner's: they read the file and run that literal command
+     (`orphan-sweep.sh kill --evidence <file>`), which re-checks each start time and prints, never
+     runs, the `kill` line for the PIDs that still match; they run that themselves. Kill nothing
+     yourself, and add no kill step. Filing one issue per orphan family in the repository that leaked it stays a
+     manual step for the owner or orchestrator, from the evidence file's commands and paths.
+     `host-orphans orphans=unknown` (spectra missing, failed or past `ORCHESTRATE_ORPHAN_TIMEOUT`,
+     20 s) holds nothing.
    - `issue-list-truncated`: the `dispatch` line ends `list=truncated@1000`; the issue read hit its
      limit, so the count may be short. Report it; do not read it as "nothing left to dispatch".
    - `dispatch-stale=<n>` / `dispatch-capped=<m>` (#259): the `dispatch-stale redispatch=… capped=…

@@ -20,7 +20,9 @@
 5. Never kill a process by name or pattern. Kill only a PID you started and recorded, and kill
    those PIDs before you finish: leftover test processes keep the host loaded. Then check with
    `spectra orphans --root <your worktree>` (#332): stop any PID listed there that you recorded,
-   and name the rest in your report; never kill one you did not start.
+   and name the rest in your report; never kill one you did not start. If your tests or tools
+   spawn host processes, also check for survivors under your own temp dirs before you report
+   (`spectra orphans --root <temp dir> --min-age 0s`), and handle them the same way.
 6. Use `git -C <worktree>` for every git command. Never loop git commands over a shell variable
    holding a list: the shell may be zsh, where `$var` does not word-split, and the command will
    run in the wrong checkout. Run multi-step shell as `bash -c '...'` or a bash script, never as a

@@ -333,6 +333,44 @@ host_stub() {
   [ "$(snap_line orphans)" = "orphans unknown" ]
 }
 
+@test "the host-wide orphan sweep: a count below the threshold, a finding past it, unknown without spectra (#562)" {
+  echo "beat=$ORCHESTRATE_NOW deadline=$((ORCHESTRATE_NOW + 60)) pid=0" >"$ST/merge-loop.beat"
+  echo '[]' >"$FX/issues.json"
+  T=$(cd "$BATS_TEST_TMPDIR" && pwd -P)
+  export ORCHESTRATE_ORPHAN_ROOTS="$T"
+  hostfx() { # N: N cat processes of this user, an hour old, 1 MiB each, in a temp dir
+    seq 1 "$1" | jq -s --arg u "$(id -un)" --arg c "$T/t" '{groups: [{worktree: "/", processes: map({pid: (. + 100), user: $u,
+      age_seconds: 3600, rss_kib: 1024, cwd: $c, cwd_missing: false, command: "cat", command_line: "/bin/cat", daemon_by_design: false})}]}' \
+      >"$BATS_TEST_TMPDIR/spectra-orphans-host.json"
+  }
+  hostfx 2
+  run snap
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "verdict ok" ]
+  [ "$(snap_line host-orphans)" = "host-orphans orphans=2 rss_mb=2 top=cat(2)" ]
+  [[ "$output" != *host-orphans-* ]]
+  [ ! -e "$ST/orphans-20260927T120000Z.tsv" ]
+  # Past the count (ORCHESTRATE_ORPHAN_MAX_COUNT) or the RSS threshold: a finding, the evidence file and the kill line.
+  ORCHESTRATE_ORPHAN_MAX_COUNT=2 run snap
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "verdict act host-orphans=2" ]
+  [ "$(snap_line host-orphans-over)" = "host-orphans-over count limit=2/1024mb evidence=$ST/orphans-20260927T120000Z.tsv" ]
+  [ "$(snap_line host-orphans-kill)" = "host-orphans-kill $SCRIPTS/orphan-sweep.sh kill --evidence $ST/orphans-20260927T120000Z.tsv" ]
+  [ "$(awk -F'\t' '!/^#/ { print $1 }' "$ST/orphans-20260927T120000Z.tsv" | paste -sd' ' -)" = "101 102" ]
+  ORCHESTRATE_ORPHAN_MAX_RSS_MB=2 run snap
+  [ "${lines[0]}" = "verdict act host-orphans=2" ]
+  [[ "$(snap_line host-orphans-over)" == "host-orphans-over rss limit=50/2mb "* ]]
+  # spectra failing, or missing: unknown, no finding, and the tick does not fail.
+  SPECTRA_STUB_FAIL=1 ORCHESTRATE_ORPHAN_MAX_COUNT=1 run snap
+  [ "$status" -eq 0 ]
+  [ "$(snap_line host-orphans)" = "host-orphans orphans=unknown" ]
+  [ "${lines[0]}" = "verdict ok" ]
+  SPECTRA="$BATS_TEST_TMPDIR/none" ORCHESTRATE_ORPHAN_MAX_COUNT=1 run snap
+  [ "$status" -eq 0 ]
+  [ "$(snap_line host-orphans)" = "host-orphans orphans=unknown" ]
+  required_snapshot_lines
+}
+
 @test "a slot held past the stall age by an idle holder is named; a young or busy one is not (#333)" {
   echo "beat=$ORCHESTRATE_NOW deadline=$((ORCHESTRATE_NOW + 60)) pid=0" >"$ST/merge-loop.beat"
   export ORCHESTRATE_SLOT_DIR="$BATS_TEST_TMPDIR/slots"
