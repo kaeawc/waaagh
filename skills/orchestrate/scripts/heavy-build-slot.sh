@@ -23,6 +23,10 @@
 # daemon is reused even by a Gradle run with no daemon of its own), and each is named on stderr
 # with its PID and missing java.home: such a daemon fails every build that reconnects to it, so the
 # failure is likely the daemon, not the change. Nothing is stopped here.
+# Cargo (#450): a command with a cargo word gets CARGO_BUILD_JOBS (rustc jobs per cargo, which defaults
+# to every CPU, per process): $HEAVY_BUILD_CARGO_JOBS, else half the CPUs (hw.ncpu, else nproc; 2 when
+# neither reads) and at least 2, because lanes still compile outside the gate. A CARGO_BUILD_JOBS the
+# caller set is kept. Nested in a heavy slot it takes no slot and applies the same rule.
 # Exit: CMD's exit code | 75 not started within --wait | 2 usage
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
@@ -49,6 +53,18 @@ while (($#)); do
 done
 (($#)) || { awk 'NR == 1 { next } /^#/ { print; next } { exit }' "$0" >&2; exit 2; }
 [[ "$wait_s" =~ ^[0-9]+$ && "$workers" =~ ^[1-9][0-9]*$ ]] || { echo "heavy-build-slot.sh: bad --wait or --workers" >&2; exit 2; }
+
+# cargo_jobs_export: CARGO_BUILD_JOBS unless the caller set one.
+cargo_jobs_export() {
+  [[ -z "${CARGO_BUILD_JOBS:-}" ]] || return 0
+  local n=${HEAVY_BUILD_CARGO_JOBS:-}
+  if [[ ! "$n" =~ ^[1-9][0-9]*$ ]]; then
+    n=$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || true)
+    if [[ "$n" =~ ^[1-9][0-9]*$ ]]; then n=$((n / 2)); else n=2; fi
+    ((n >= 2)) || n=2
+  fi
+  export CARGO_BUILD_JOBS=$n
+}
 
 deadline=$(($(date +%s) + wait_s)) slot="" parked=""
 held=$(slot_held) || held=""
@@ -79,6 +95,9 @@ build_dirs_apply "$@"
 if [[ "${HEAVY_BUILD_GRADLE_DAEMON:-0}" != 1 && "${GRADLE_OPTS:-}" != *org.gradle.daemon=* ]]; then
   export GRADLE_OPTS="${GRADLE_OPTS:+$GRADLE_OPTS }-Dorg.gradle.daemon=false"
 fi
+for w in "$@"; do
+  [[ "$(basename -- "${w%% *}")" != cargo ]] || { cargo_jobs_export; break; }
+done
 rc=0
 if [[ -n "$env_file" && -f "$env_file" ]]; then
   # shellcheck disable=SC2016  # expanded by the inner bash

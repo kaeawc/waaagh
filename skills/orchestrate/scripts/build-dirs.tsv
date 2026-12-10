@@ -13,3 +13,5 @@ gradle|gradlew	arg	--project-cache-dir	{dir}/gradle/project-cache
 # Gradle build/ dirs are under the worktree already, so lane-private; a build that writes elsewhere
 # can read ORCHESTRATE_LANE_BUILD_DIR (exported to every gate). Not on by default, since it gives up
 # the shared dependency cache: gradle|gradlew<TAB>env<TAB>GRADLE_USER_HOME<TAB>{dir}/gradle-home
+# Cargo's target/ is under the worktree too (#450), so lane-private. Opt in to moving it under the lane dir,
+# which gives up warm incremental builds: cargo<TAB>env<TAB>CARGO_TARGET_DIR<TAB>{dir}/cargo/target
