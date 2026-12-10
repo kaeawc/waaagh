@@ -17,8 +17,9 @@ change code, commit, push, comment on PRs, relabel, or reopen.
    long-lived shell PID> <lock path flags from your prompt>` (or `--no-pid` from a short-lived
    shell); keep the token, release with `release --token <T>`. Exit 3: another agent holds it —
    stop and report. Use one booted device for the whole batch, booted through
-   `{{SCRIPTS}}/boot-slot.sh -- <boot command>` (it waits for the load and other lanes' boots). Name it in the claim
-   (`--device <serial or UDID>`) and run `device-lock.sh check --name verify-batch-<name> --device
+   `{{SCRIPTS}}/boot-slot.sh --lock-name verify-batch-<name> -- <boot command>` (your claim's
+   name, so your own claim never holds your boot; it waits for the load and other lanes' boots).
+   Name it in the claim (`--device <serial or UDID>`) and run `device-lock.sh check --name verify-batch-<name> --device
    <id>` before any `adb` or `simctl` command; exit 4: it is not yours, stop and report.
 2. **One private daemon.** Build and run from a fresh detached checkout of `origin/{{BASE}}` in
    your own worktree, and start your own instance of any daemon, server or app the test needs

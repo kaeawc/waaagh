@@ -23,11 +23,14 @@
 #   --wait         longest wait for the slot and for the load to fall (default $ORCHESTRATE_BOOT_WAIT
 #                  or 900); then exit 75 and the slot is released
 #   --lock-name    the caller's device-lock.sh --name (default $ORCHESTRATE_DEVICE_LOCK_NAME): a boot
-#                  also waits while a live whole-host claim (`device-lock.sh claim --host`, #616) is
-#                  held by another name, as `device-lock.sh status --host` reads it (the same lock
-#                  path: ORCHESTRATE_DEVICE_LOCK_DIR, else this checkout's repo); a boot by the
-#                  claim's own name goes on. When that status cannot be read, it says so and
-#                  gates on the load alone.
+#                  also waits while a live whole-host claim (`device-lock.sh claim --host`, or a
+#                  claim with no --device; #616) is held by someone else, as `device-lock.sh status
+#                  --host` reads it (the same lock path: ORCHESTRATE_DEVICE_LOCK_DIR, else this
+#                  checkout's repo). The claim is the caller's own, and the boot goes on, when its
+#                  name is WHO, its token is $ORCHESTRATE_DEVICE_LOCK_TOKEN, or its holder PID is
+#                  this script or one of its ancestors. A boot waiting on another's claim does not
+#                  hold the boot slot, so the claim holder's own boot gets it. When that status
+#                  cannot be read, it says so and gates on the load alone.
 # CMD is the boot itself (`xcrun simctl boot <udid>`, an emulator start script), not the test run
 # that follows. Called from inside a command boot-slot.sh is already running (a matrix script
 # wrapped whole, wrapping each boot again), it runs CMD in the slot already held, with no wait.
@@ -93,37 +96,60 @@ over_limit() {
   fi
   if [[ -n "${booted:-}" ]] && ((booted >= max_booted)); then echo "a device to shut down ($booted booted, max $max_booted)"; return 0; fi
   if [[ -n "${recent:-}" ]] && ((recent >= max_boots)); then echo "recent boots to settle ($recent in ${window}s, max $max_boots)"; return 0; fi
-  host_claimed && return 0
   return 1
 }
-# host_claimed: prints why and returns 0 while another name holds a live whole-host device lock.
+lock_token=${ORCHESTRATE_DEVICE_LOCK_TOKEN:-} ancestor_of="" ancestor=no
+# is_ancestor PID: 0 when PID is this script or one of its ancestors (the PPID chain, at most 64
+# steps); the answer is kept for the last PID asked.
+is_ancestor() {
+  local p=$$ i
+  if [[ "$1" == "$ancestor_of" ]]; then [[ "$ancestor" == yes ]]; return; fi
+  ancestor_of=$1 ancestor=no
+  for ((i = 0; i < 64; i++)); do
+    if [[ "$p" == "$1" ]]; then ancestor=yes; return 0; fi
+    p=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ' || true)
+    [[ "$p" =~ ^[0-9]+$ ]] && ((p > 1)) || return 1
+  done
+  return 1
+}
+# host_claimed: prints why and returns 0 while someone else holds a live whole-host device lock.
+# The caller's own claim (by name, token or holder PID) does not hold its boots.
 host_claimed() {
-  local st who=""
-  if ! st=$(orch_run device-lock.sh status --host 2>/dev/null); then
+  local st who hpid
+  if ! st=$(orch_run device-lock.sh status --host ${lock_token:+--token "$lock_token"} 2>/dev/null); then
     echo "boot-slot: device-lock.sh status --host failed; not gating on a whole-host claim" >&2; return 1
   fi
   [[ "$st" == "held name="*" live=yes"* ]] || return 1
+  [[ "$st" != *" own=yes" ]] || return 1
   who=${st#held name=}; who=${who%% pid=*}
   [[ "$who" != "$lock_name" ]] || return 1
+  hpid=${st#* pid=}; hpid=${hpid%% *}
+  if [[ "$hpid" =~ ^[0-9]+$ ]] && ((hpid > 1)) && is_ancestor "$hpid"; then return 1; fi
   echo "the whole-host device claim of $who to end (device-lock.sh claim --host)"
+}
+# wait_for WHY [TIMEOUT-TEXT]: says WHY once, sleeps a poll; exit 75 once --wait has passed.
+wait_for() {
+  (($(date +%s) < deadline)) || { echo "boot-slot: ${2:-still waiting for $1} after ${wait_s}s" >&2; exit 75; }
+  [[ "$said" == "$1" ]] || { echo "boot-slot: waiting for $1" >&2; said=$1; }
+  slot_sleep
 }
 
 deadline=$(($(date +%s) + wait_s)) slot="" said=no
 trap 'slot_release "$slot" $$' EXIT
-until slot=$(slot_try boot 1 $$ "$label"); do
-  (($(date +%s) < deadline)) || { echo "boot-slot: another boot holds the slot after ${wait_s}s" >&2; exit 75; }
-  [[ "$said" == yes ]] || { echo "boot-slot: waiting for another lane's boot to settle" >&2; said=yes; }
-  slot_sleep
-done
-said=no
+# Another's whole-host claim is waited on without the slot (#616): a boot holding the slot while
+# it waits would keep the claim holder's own boot out. It is checked before the slot is taken, and
+# again once the load admits; a claim that came in between releases the slot.
 while :; do
+  if [[ -z "$slot" ]]; then
+    if reading=$(host_claimed); then wait_for "$reading"; continue; fi
+    if ! slot=$(slot_try boot 1 $$ "$label"); then slot=""; wait_for "another lane's boot to settle" "another boot holds the slot"; continue; fi
+  fi
   rc=0
   reading=$(over_limit) || rc=$?
-  ((rc != 1)) || break
   ((rc != 3)) || { echo "boot-slot: the host load could not be read (host-load.sh); not booting blind" >&2; exit 3; }
-  (($(date +%s) < deadline)) || { echo "boot-slot: still waiting for $reading after ${wait_s}s" >&2; exit 75; }
-  [[ "$said" == "$reading" ]] || { echo "boot-slot: waiting for $reading" >&2; said=$reading; }
-  slot_sleep
+  if ((rc == 0)); then wait_for "$reading"; continue; fi
+  if reading=$(host_claimed); then slot_release "$slot" $$; slot=""; wait_for "$reading"; continue; fi
+  break
 done
 
 export ORCHESTRATE_BOOT_SLOT_HELD="$slot" ORCHESTRATE_BOOT_SLOT_HOLDER=$$

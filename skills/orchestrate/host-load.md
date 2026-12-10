@@ -355,8 +355,10 @@ build overlapped. The lane count is the wrong unit; booted devices and boots per
   wait on one another. Only a whole-host measurement claims `--host`; it is refused until no
   device claim is live, its own name's included (release them first), and it records the
   devices it uses with `device-lock.sh record` (#616), so run it on a drained host. While it holds, `boot-slot.sh` makes every
-  other name's boot wait (#616); the measurement boots its own devices by passing its claim name
-  (`--lock-name`, or `ORCHESTRATE_DEVICE_LOCK_NAME`).
+  other holder's boot wait (#616), without holding the boot slot while it waits. A claim is the
+  boot's own when its name is passed (`--lock-name`, or `ORCHESTRATE_DEVICE_LOCK_NAME`), its token
+  is `ORCHESTRATE_DEVICE_LOCK_TOKEN`, or its holder PID is the boot's own shell or an ancestor; a
+  claim with `--device` under the caller's own host claim records the device there.
 - **The gate is in the lane's brief**, not left to the orchestrator noticing a spike
   (`roles/verification.md`, `roles/verify-batch.md`).
 - **On a spike, pause lanes; do not abort them.** Message the running device lanes to stop

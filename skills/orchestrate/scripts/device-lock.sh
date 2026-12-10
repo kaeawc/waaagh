@@ -13,8 +13,10 @@
 #            holder has it. With --device (an adb serial, simulator UDID, AVD name or golden id)
 #            and no --host it takes one lock per device, <path>.d/<ID>.lock (. and : in ID written
 #            %2E and %3A), all or none, under one token; refused while another live holder has one
-#            of them, or while any live claim (WHO's own too) has the whole host: a host claim
-#            records its devices with record instead (#616). A failed claim removes only the locks it created: WHO's own
+#            of them, or while another name's live claim has the whole host. Under WHO's own live
+#            host claim it acts as record: it adds each ID to the host claim's devices and prints
+#            "claimed" and the host claim's token (that claim already keeps every other holder
+#            out, #616). A failed claim removes only the locks it created: WHO's own
 #            earlier lock on one of its devices is put back as it was. Usage errors (exit 2): an ID
 #            whose lock file name would pass 230 bytes, and two IDs in one call that differ only in
 #            case (one lock file on a case-insensitive disk; an ID given twice counts once).
@@ -27,7 +29,8 @@
 #            (a wrong --token is always refused); otherwise prints "not held by WHO", exit 0
 #   status   free, or one line per holder, the host lock first:
 #            held name=<who> pid=<pid> age=<seconds> live=<yes|no> [devices=<id,...>]
-#            With --host, only the whole-host claim's line, or free (boot-slot.sh reads it).
+#            With --host, only the whole-host claim's line, or free (boot-slot.sh reads it); with
+#            --token T too, that line ends " own=yes" when T is the host claim's token.
 #   record   adds each --device to the live claim whose token is T (a simulator created after the
 #            claim): to a host lock's list, or, for a device claim, as a new device lock under the
 #            same name and token, all or none (exit 3, adding none, while another live holder has
@@ -425,6 +428,18 @@ stale_marker() {
   done
   return 0
 }
+# host_record (under the guard, the host lock just read): add each --device to its devices list,
+# setting all to the new list; 1 when the lock changed since it was read.
+host_record() {
+  local d
+  all=$h_devs
+  for d in ${devs//,/ }; do
+    [[ ",$all," == *",$d,"* ]] || all=${all:+$all,}$d
+  done
+  { sed -n '1,2p' "$path" 9>&-; echo "devices=$all"; } >"$path.tmp.$$"
+  lock_unchanged || { rm -f "$path.tmp.$$" 9>&-; return 1; }
+  mv "$path.tmp.$$" "$path" 9>&-
+}
 # take_device FILE ID: put this claim's lock on ID in FILE. WHO's own earlier lock there is kept
 # as FILE.old.<pid> until the claim ends, so give_back can put it back.
 take_device() {
@@ -464,7 +479,11 @@ case "$cmd" in
     any=no
     lk=$path
     # The marker is no holder: the device locks it stands for are listed below.
-    if read_lock && ! is_marker; then echo "held name=$h_name pid=$h_pid age=$age live=$live${h_devs:+ devices=$h_devs}"; any=yes; fi
+    if read_lock && ! is_marker; then
+      mine=""
+      if [[ "$host" == 1 && -n "$token" && "$h_token" == "$token" ]]; then mine=" own=yes"; fi
+      echo "held name=$h_name pid=$h_pid age=$age live=$live${h_devs:+ devices=$h_devs}$mine"; any=yes
+    fi
     if [[ "$host" == 1 ]]; then
       if [[ "$any" == no ]]; then echo free; fi
       exit 0
@@ -498,11 +517,15 @@ case "$cmd" in
     ts=$(exec 9>&-; orch_iso "$n")
     lk=$path
     if [[ -n "$devs" && "$host" == 0 ]]; then
-      # A device claim: refused while any live claim has the whole host (WHO's own too: it records
-      # devices on the host claim), or another name one of its devices.
+      # A device claim: refused while another name's live claim has the whole host, or another
+      # name one of its devices. Under WHO's own live host claim it records the devices there, as
+      # record does: no other holder can be live beside a host claim.
       if read_lock && ! is_marker && [[ "$live" == yes ]]; then
-        if [[ "$h_name" == "$name" ]]; then echo "held by $h_name (pid $h_pid, ${age}s) for the whole host: add devices to it with device-lock.sh record --token <its token> --device <id>"; exit 3; fi
-        echo "held by $h_name (pid $h_pid, ${age}s) for the whole host"; exit 3
+        [[ "$h_name" == "$name" ]] || { echo "held by $h_name (pid $h_pid, ${age}s) for the whole host"; exit 3; }
+        host_record || { echo "lost the race for $path"; exit 3; }
+        echo "claimed"
+        echo "token $h_token"
+        exit 0
       fi
       for d in ${devs//,/ }; do
         dev_file_into lk "$d"
@@ -571,13 +594,7 @@ case "$cmd" in
     lk=$path
     if read_lock && ! is_marker && [[ "$live" == yes && "$h_token" == "$token" ]]; then
       # A host claim: its lock lists the devices.
-      all=$h_devs
-      for d in ${devs//,/ }; do
-        [[ ",$all," == *",$d,"* ]] || all=${all:+$all,}$d
-      done
-      { sed -n '1,2p' "$path" 9>&-; echo "devices=$all"; } >"$path.tmp.$$"
-      lock_unchanged || { rm -f "$path.tmp.$$" 9>&-; echo "not the holder: no live lock with that token"; exit 4; }
-      mv "$path.tmp.$$" "$path" 9>&-
+      host_record || { echo "not the holder: no live lock with that token"; exit 4; }
       echo "recorded $all"
       exit 0
     fi

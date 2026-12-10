@@ -516,7 +516,7 @@ old() { run "$BATS_TEST_TMPDIR/old/device-lock.sh" "$@"; }
   [ "$status" -eq 0 ]
 }
 
-@test "a host claim is refused beside any live device lock, the caller's own too, and a device claim beside its own host claim" {
+@test "a host claim is refused beside any live device lock, the caller's own too" {
   dl claim --name lane-a --pid $$ --device emulator-5554 --path "$L"
   dl claim --name lane-a --pid $$ --host --path "$L"
   [ "$status" -eq 3 ]
@@ -525,13 +525,32 @@ old() { run "$BATS_TEST_TMPDIR/old/device-lock.sh" "$@"; }
   dl release --name lane-a --path "$L"
   dl claim --name lane-a --pid $$ --host --path "$L"
   [ "$status" -eq 0 ]
+}
+
+@test "a device claim under the caller's own live host claim records the device there, as record does (#616)" {
+  # The briefs' flow: a bare claim (a host claim), then the device named in a claim of its own.
+  dl claim --name lane-a --pid $$ --path "$L"
+  [ "$status" -eq 0 ]
   t=$(sed -n 's/^token //p' <<<"$output")
   dl claim --name lane-a --pid $$ --device emulator-5554 --path "$L"
-  [ "$status" -eq 3 ]
-  [ "$output" = "held by lane-a (pid $$, 0s) for the whole host: add devices to it with device-lock.sh record --token <its token> --device <id>" ]
+  [ "$status" -eq 0 ]
+  [ "$output" = "claimed"$'\n'"token $t" ]
+  [ "$(sed -n 3p "$L")" = devices=emulator-5554 ]
   [ ! -e "$L.d/emulator-5554.lock" ]
-  dl record --token "$t" --device emulator-5554 --path "$L"
-  [ "$output" = "recorded emulator-5554" ]
+  dl claim --name lane-a --no-pid --device emulator-5554 --device sim-1 --path "$L"
+  [ "$output" = "claimed"$'\n'"token $t" ]
+  dl record --token "$t" --device sim-2 --path "$L"
+  [ "$output" = "recorded emulator-5554,sim-1,sim-2" ]
+  dl check --name lane-a --device sim-1 --path "$L"
+  [ "$status" -eq 0 ]
+  # Another name's device claim is still refused, and the host claim's release drops every device.
+  dl claim --name lane-b --pid $$ --device sim-3 --path "$L"
+  [ "$status" -eq 3 ]
+  [ "$output" = "held by lane-a (pid $$, 0s) for the whole host" ]
+  dl release --token "$t" --path "$L"
+  [ "$output" = released ]
+  dl status --path "$L"
+  [ "$output" = free ]
 }
 
 @test "an older copy cannot take the host once a host claimer's PID dies while a device lock is live" {
