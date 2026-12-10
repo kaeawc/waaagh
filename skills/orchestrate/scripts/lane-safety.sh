@@ -136,7 +136,7 @@
 #   ~ past the start), a brace around an unknown variable or beside a quoted brace or comma, and a
 #   word over 4096 characters or 64 braces are refused unexpanded (#387; asked outside a lane).
 #   A check undecided after 6 seconds fails closed (#388): denied in a known lane or for a
-#   subagent's call, asked elsewhere, before the hook's 10-second timeout lets the call through.
+#   subagent's call, asked elsewhere, well before the hook's 30-second timeout, which blocks it (#570).
 #   Denied only in a known lane (payload agent_id, $WAAAGH_LANE_ROOT, or an active lanes.tsv row
 #   under the state root); in any other linked worktree, the owner's own session, they ask.
 # Forbidden roots (#218): the orchestrator's own checkout, from $WAAAGH_LANE_FORBID (colon list) and
@@ -369,7 +369,7 @@ user_home() {
 # the literal text. globbed WORD: WORD holds a glob character. deep_glob WORD: one sits before a
 # later `/` (a final part's glob is judged by the directory it lists, check_delete). At most
 # glob_max matches (and brace words) are judged in the whole command (each costs a few forks): more
-# is too many. A timed-out PreToolUse hook does not block (hooks.json gives it 10 seconds), so the
+# is too many. A timed-out hook must not decide (hooks.json gives it 30 seconds and blocks on a timeout), so the
 # expansion is bounded before it runs (#387 review): the literal word is judged first and a word
 # already refused is never expanded; a word with more than glob_parts_max globbed path parts is
 # refused unexpanded (`/System/*/*/*/*/*/*/*/x` walks the disk for minutes); and once the hook has
@@ -4262,9 +4262,9 @@ jq -cn --arg d "$decision" --arg r "$um" \
 }
 
 # --- deadline (#387 review, #388) ---------------------------------------------------------------
-# Claude Code gives the hook 10 seconds (hooks.json), and a hook that times out does not block: the
-# call goes ahead. So the checks run in a worker process (lane_main, its output to a file) while a
-# watchdog, which spawns nothing, waits deadline seconds (default 6) and then signals this process,
+# Claude Code gives the hook 30 seconds (hooks.json, #570) and blocks a call whose hook times out,
+# but an older Claude Code without onFailure lets it through. So the checks run in a worker process
+# (lane_main, its output to a file) while a watchdog, which spawns nothing, waits deadline seconds (default 6) and then signals this process,
 # its recorded parent ($$, never a pattern). On that signal this process kills the worker (its own
 # recorded PID) and prints the fail-closed decision: deny when the call is a subagent's or the
 # session a known lane (lane_main marks it in the temp dir), ask otherwise. Exactly one decision is
