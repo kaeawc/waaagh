@@ -17,13 +17,22 @@ setup() {
 
 dl() { run "$SCRIPTS/device-lock.sh" "$@"; }
 
-@test "--repo puts the lock under that repo's state dir" {
+@test "--repo puts the device locks under that repo's state dir, the host claim at the state root (#626)" {
+  dl claim --name d --no-pid --device emulator-5554 --repo o/r
+  [ "$status" -eq 0 ]
+  [ -f "$ORCHESTRATE_STATE_DIR/o__r/device.lock.d/emulator-5554.lock" ]
+  dl release --name d --repo o/r
   dl claim --name a --no-pid --repo o/r
   [ "$status" -eq 0 ]
   [ "${lines[0]}" = claimed ]
-  [ -f "$ORCHESTRATE_STATE_DIR/o__r/device.lock" ]
+  [ "$(awk 'NR == 1 { print $3 }' "$ORCHESTRATE_STATE_DIR/host-claim.lock")" = a ]
   dl status --repo o/r
   [[ "$output" == "held name=a pid=0 age=0 live=yes" ]]
+  dl where --repo o/r
+  [ "$output" = "path $ORCHESTRATE_STATE_DIR/o__r/device.lock"$'\n'"host $ORCHESTRATE_STATE_DIR/host-claim.lock" ]
+  # A named dir keeps everything in it, the host claim included.
+  dl where --state-dir "$BATS_TEST_TMPDIR/shared"
+  [ "$output" = "path $BATS_TEST_TMPDIR/shared/device.lock"$'\n'"host $BATS_TEST_TMPDIR/shared/device.lock" ]
 }
 
 @test "--stale-hours sets when an old lock may be taken over" {
@@ -566,5 +575,86 @@ old() { run "$BATS_TEST_TMPDIR/old/device-lock.sh" "$@"; }
   old claim --name old --pid $$ --device emulator-5556 --path "$L"
   [ "$status" -eq 3 ]
   dl check --name lane-a --device emulator-5554 --path "$L"
+  [ "$status" -eq 0 ]
+}
+
+# --- one host claim for the whole host (#626) ---------------------------------------------------
+
+# repo_dir DIR SLUG...: a checkout at DIR with one github.com remote per SLUG.
+repo_dir() {
+  local d=$1 i=0 s
+  shift
+  git init -q "$d"
+  for s in "$@"; do git -C "$d" remote add "r$i" "https://github.com/$s.git"; i=$((i + 1)); done
+}
+
+@test "a host claim made in one repo's checkout (or none) is seen from another repo's: claims and status (#626)" {
+  A="$BATS_TEST_TMPDIR/a" B="$BATS_TEST_TMPDIR/b" N="$BATS_TEST_TMPDIR/none"
+  repo_dir "$A" o/a; repo_dir "$B" o/b; mkdir -p "$N"
+  cd "$A"
+  dl claim --name measure --no-pid --host
+  [ "$status" -eq 0 ]
+  cd "$B"
+  dl status --host
+  [[ "$output" == "held name=measure pid=0 age="*" live=yes" ]]
+  dl claim --name lane-b --no-pid --device emulator-5554
+  [ "$status" -eq 3 ]
+  [[ "$output" == "held by measure (pid 0, "*"s) for the whole host" ]]
+  dl check --name measure --device emulator-5554
+  [ "$status" -eq 4 ]
+  cd "$N"
+  dl status --host
+  [[ "$output" == "held name=measure pid=0 age="*" live=yes" ]]
+  dl release --name measure
+  [ "$output" = released ]
+  dl status --host
+  [ "$output" = free ]
+  # The other way: a device lock in repo B keeps a host claim made from repo A (or none) out.
+  cd "$B"
+  dl claim --name lane-b --no-pid --device emulator-5554
+  [ "$status" -eq 0 ]
+  cd "$A"
+  dl claim --name measure --no-pid --host
+  [ "$status" -eq 3 ]
+  [[ "$output" == "held by lane-b (pid 0, "*"s) on device emulator-5554 in $ORCHESTRATE_STATE_DIR/o__b: release the device claims first"* ]]
+  cd "$N"
+  dl claim --name measure --no-pid --host
+  [ "$status" -eq 3 ]
+  [ ! -e "$ORCHESTRATE_STATE_DIR/host-claim.lock" ]
+}
+
+@test "a checkout whose repo cannot be read warns and names the file it falls back to (#626)" {
+  A="$BATS_TEST_TMPDIR/two"
+  repo_dir "$A" o/a o/a-fork
+  mkdir -p "$BATS_TEST_TMPDIR/bin"
+  printf '#!/bin/sh\necho "gh offline" >&2\nexit 1\n' >"$BATS_TEST_TMPDIR/bin/gh"; chmod +x "$BATS_TEST_TMPDIR/bin/gh"
+  cd "$A"
+  PATH="$BATS_TEST_TMPDIR/bin:$PATH" dl status
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"device-lock.sh: warning: could not read this checkout's repository"*"using $ORCHESTRATE_STATE_DIR/device.lock for device locks"* ]]
+  # Outside any checkout the fallback is the documented path: no warning.
+  mkdir -p "$BATS_TEST_TMPDIR/none"; cd "$BATS_TEST_TMPDIR/none"
+  PATH="$BATS_TEST_TMPDIR/bin:$PATH" dl status
+  [ "$output" = free ]
+}
+
+@test "an older copy in the claimant's repo takes no device while the host claim is in its own file (#626)" {
+  old_copy
+  dl claim --name measure --no-pid --host --repo o/a
+  [ "$status" -eq 0 ]
+  [ "$(sed -n 1p "$ORCHESTRATE_STATE_DIR/o__a/device.lock")" = "0 9999999999 per-device-locks" ]
+  old claim --name old --pid $$ --device emulator-5554 --repo o/a
+  [ "$status" -eq 3 ]
+  [[ "$output" == "held by per-device-locks (pid 0, "*"s)" ]]
+  old claim --name old --pid $$ --repo o/a
+  [ "$status" -eq 3 ]
+  # status and check leave the marker while the host claim is live; the release removes it.
+  dl status --repo o/a
+  [[ "$output" == "held name=measure pid=0 age="*" live=yes" ]]
+  [ -e "$ORCHESTRATE_STATE_DIR/o__a/device.lock" ]
+  dl release --name measure --repo o/a
+  [ "$output" = released ]
+  [ ! -e "$ORCHESTRATE_STATE_DIR/o__a/device.lock" ]
+  old claim --name old --pid $$ --device emulator-5554 --repo o/a
   [ "$status" -eq 0 ]
 }

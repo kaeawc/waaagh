@@ -183,7 +183,8 @@ engine's claims before dispatching, so that two engines never take the same issu
   host for a quiet-host measurement and is refused while any device claim is live; `status` lists
   every holder. `claim` prints a token; release with `--token` (or `--name` once the
   holder PID is dead). From a short-lived subshell use `--no-pid`. Dead or reused-PID holders are
-  reclaimable; `--state-dir`/`ORCHESTRATE_DEVICE_LOCK_DIR` work outside a repo. Never run
+  reclaimable; a `--host` claim is one file for the whole host (`<state root>/host-claim.lock`,
+  #626) unless `--state-dir`/`ORCHESTRATE_DEVICE_LOCK_DIR` names one shared dir. Never run
   concurrent whole-suite sweeps on one host.
 - **Device-call safety.** Every device call names its device explicitly or runs inside a held
   session: a sessionless call can auto-target the user's own device. Never read a device-listing
