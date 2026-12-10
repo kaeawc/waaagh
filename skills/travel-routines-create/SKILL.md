@@ -1,6 +1,6 @@
 ---
 name: travel-routines-create
-description: "Create the four waaagh traveling-mode cloud routines (orchestrator, worker-implement, worker-repair, worker-review) for one or more GitHub repositories, disabled, with their GitHub webhook triggers, after checking or installing what they need: the GitHub App and its secrets, the App broker workflow (the kaeawc/waaagh actions/app-broker composite action), the briefs, the labels, the state store and a cloud environment. USE WHEN the user wants to set up traveling mode, cloud routines or the cloud orchestrator for a repository, or to recreate routines that were torn down."
+description: "Create the five waaagh traveling-mode cloud routines (orchestrator, worker-implement, worker-repair, worker-review, worker-triage) for one or more GitHub repositories, disabled, with their GitHub webhook triggers, after checking or installing what they need: the GitHub App and its secrets, the App broker workflow (the kaeawc/waaagh actions/app-broker composite action), the ci-tick workflow, the briefs, the labels, the state store and a cloud environment. USE WHEN the user wants to set up traveling mode, cloud routines or the cloud orchestrator for a repository, or to recreate routines that were torn down."
 ---
 
 # Create the traveling-mode routines
@@ -35,6 +35,8 @@ The full reference is `../orchestrate/routines.md`. Read it first. Also read
    - The broker workflow: open a PR with `"$SCRIPTS/app-broker.sh" workflow` as
      `.github/workflows/app-broker.yml`. In the same PR, add a `github-actions` entry to
      `.github/dependabot.yml` if it has none, so each waaagh release tag reaches the pin as a bump PR.
+   - The ci-tick workflow: in the same PR, `"$SCRIPTS/routines.sh" ci-tick --dir <checkout>` as
+     `.github/workflows/ci-tick.yml`. It starts the orchestrator when a PR's CI finishes.
    - The briefs: `cloud-dispatch.sh briefs install --gates "<gates>"` in a checkout, then a PR. Ask
      the user for the gate commands if `CLAUDE.md` does not name them.
    - The cloud environment: take its ID from an existing routine's
@@ -47,8 +49,8 @@ The full reference is `../orchestrate/routines.md`. Read it first. Also read
      `[--store S] [--waaagh W] [--model M]` only if the user asked.
    - Send the printed JSON with `RemoteTrigger create`. Take `trigger.id` from the response.
    - `"$SCRIPTS/routines.sh" record --role ROLE --repo R --trigger-id ID`.
-   - For a worker role: send `"$SCRIPTS/routines.sh" hook --role ROLE --repo R --trigger-id ID`
-     with `RemoteTrigger create_webhook_trigger`.
+   - Send each line `"$SCRIPTS/routines.sh" hook --role ROLE --repo R --trigger-id ID` prints with
+     `RemoteTrigger create_webhook_trigger`: one for a worker, four for the orchestrator.
 5. **Check.**
    - `RemoteTrigger get` each ID: `enabled` is false, and the prompt names the right repository.
    - Run the dry pass from `routines.md`: `travel-cycle.sh run --dry-run` against a throwaway store

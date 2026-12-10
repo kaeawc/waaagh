@@ -33,7 +33,7 @@ ENV=env_0123abc
   [ "$(jq -r .clear_mcp_connections <<<"$output")" = true ]
   [ "$(jq -r .cron_expression <<<"$output")" = "7 * * * *" ]
   [ "$(jq -r .job_config.ccr.environment_id <<<"$output")" = "$ENV" ]
-  [ "$(jq -r .job_config.ccr.session_context.model <<<"$output")" = claude-sonnet-5-5 ]
+  [ "$(jq -r .job_config.ccr.session_context.model <<<"$output")" = claude-haiku-5-5 ]
   [ "$(jq -r '[.job_config.ccr.session_context.sources[].git_repository.url] | join(" ")' <<<"$output")" = \
     "https://github.com/o/r https://github.com/o/orchestrate-state https://github.com/kaeawc/waaagh" ]
   p=$(jq -r '.job_config.ccr.events[0].data.message.content' <<<"$output")
@@ -62,7 +62,7 @@ ENV=env_0123abc
   [ "$(jq -r '.job_config.ccr.session_context.model' <<<"$output")" = claude-sonnet-5-5 ]
 }
 
-@test "hook: workers get github.com scope_id, a labeled event and a filter clause on their label; none for the orchestrator" {
+@test "hook: workers get github.com scope_id, a labeled event and a filter clause on their label; the orchestrator four events" {
   run rt hook --role implement --repo o/r --trigger-id trig_01A
   [ "$(jq -r '.scope_id' <<<"$output")" = github.com/o/r ]
   [ "$(jq -c '[.routine_trigger_id, .hook_type, .source]' <<<"$output")" = '["trig_01A","app","github"]' ]
@@ -76,7 +76,45 @@ ENV=env_0123abc
   [ "$(jq -r '.scope_id' <<<"$output")" = github.com/o/r ]
   [ "$(jq -c '.events' <<<"$output")" = '["pull_request.labeled"]' ]
   [ "$(jq -c '.filter' <<<"$output")" = '{"clauses":[{"field":"pr.labels","op":"FILTER_OP_IN","values":["cloud-repair"]}]}' ]
+  run rt hook --role triage --repo o/r --trigger-id trig_01F
+  [ "$(jq -c '.events' <<<"$output")" = '["issues.labeled"]' ]
+  [ "$(jq -c '.filter' <<<"$output")" = '{"clauses":[{"field":"issue.labels","op":"FILTER_OP_IN","values":["cloud-triage"]}]}' ]
+  # The orchestrator: one compact body per line, every one scoped and wired to the same routine.
   run rt hook --role orchestrator --repo o/r --trigger-id trig_01D
+  [ "$status" -eq 0 ]
+  [ "$(wc -l <<<"$output" | tr -d ' ')" -eq 4 ]
+  [ "$(jq -sc '[.[] | .routine_trigger_id + " " + .scope_id] | unique' <<<"$output")" = '["trig_01D github.com/o/r"]' ]
+  [ "$(jq -sc '[.[] | .events[0]]' <<<"$output")" = '["pull_request.labeled","pull_request.closed","issues.labeled","pull_request_review.submitted"]' ]
+  [ "$(jq -sc '[.[] | .filter.clauses[0].values[0] // null]' <<<"$output")" = '["cloud-tick","true","cloud-ready",null]' ]
+  [ "$(jq -sc '.[1].filter.clauses[0] | [.field, .op]' <<<"$output")" = '["pr.merged","FILTER_OP_EQ"]' ]
+}
+
+@test "render: triage is a Sonnet worker with no schedule, on the repo alone" {
+  run rt render --role triage --repo o/r --env "$ENV"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r .name <<<"$output")" = "travel: worker-triage (o/r)" ]
+  [ "$(jq -r '.cron_expression // "none"' <<<"$output")" = none ]
+  [ "$(jq -r .job_config.ccr.session_context.model <<<"$output")" = claude-sonnet-5-5 ]
+  [ "$(jq -c '[.job_config.ccr.session_context.sources[].git_repository.url]' <<<"$output")" = '["https://github.com/o/r"]' ]
+  p=$(jq -r '.job_config.ccr.events[0].data.message.content' <<<"$output")
+  [[ "$p" == *"cloud-triage"* && "$p" == *"repos/o/r/actions/runs/"* && "$p" != *"{{"* ]]
+}
+
+@test "ci-tick: names every pull_request workflow, none twice, never itself or the broker; no PR code runs" {
+  d=$BATS_TEST_TMPDIR/co; mkdir -p "$d/.github/workflows"
+  printf 'name: CI\non:\n  pull_request:\n  push:\n' >"$d/.github/workflows/ci.yml"
+  printf "name: 'Lint'\non: [push, pull_request]\n" >"$d/.github/workflows/lint.yaml"
+  printf 'name: Deploy\non:\n  push:\n' >"$d/.github/workflows/deploy.yml"
+  printf 'name: app-broker\non:\n  pull_request:\n' >"$d/.github/workflows/app-broker.yml"
+  printf 'name: ci-tick\non:\n  pull_request:\n' >"$d/.github/workflows/ci-tick.yml"
+  printf 'on:\n  pull_request:\n' >"$d/.github/workflows/unnamed.yml"
+  run rt ci-tick --dir "$d"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'workflows: [".github/workflows/unnamed.yml","CI","Lint"]'* ]]
+  [[ "$output" != *"__WORKFLOWS__"* && "$output" != *"actions/checkout"* ]]
+  [[ "$output" == *"permissions: {}"* ]]
+  rm "$d"/.github/workflows/{ci,lint,unnamed}.y*ml
+  run rt ci-tick --dir "$d"
   [ "$status" -eq 2 ]
 }
 
@@ -124,7 +162,7 @@ ENV=env_0123abc
   [[ "$output" == *"have cloud-ready"*"would create cloud-dispatch"*"have cloud-review"* ]]
   [ -z "$(grep -- "-X POST" "$FX/calls" 2>/dev/null)" ]
   run rt labels --repo o/r --apply
-  [ "$(grep -c -- '-X POST' "$FX/calls")" -eq 3 ]
+  [ "$(grep -c -- '-X POST' "$FX/calls")" -eq 6 ]
   grep -q 'api -X POST repos/o/r/labels -f name=cloud-dispatched' "$FX/calls"
   grep -vq 'label list' "$FX/calls"
   touch "$FX/labels-two-pages"
@@ -139,7 +177,7 @@ ENV=env_0123abc
 
 @test "usage" {
   run rt roles
-  [ "$output" = $'orchestrator\nimplement\nrepair\nreview' ]
+  [ "$output" = $'orchestrator\nimplement\nrepair\nreview\ntriage' ]
   run rt render --role orchestrator --repo o/r
   [ "$status" -eq 2 ]
   run rt render --role nope --repo o/r --env "$ENV"
