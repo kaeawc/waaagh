@@ -26,7 +26,9 @@
 #               when a lane forgot them (default $ORCHESTRATE_GATE_ENV, else
 #               <state dir>/<owner>__<repo>/gate-env.sh for this checkout's origin, if present)
 # A command whose words include gradle, gradlew, xcodebuild or fastlane goes to heavy-build-slot.sh,
-# with the same gate environment passed as --env-file.
+# and so does cargo build, test, nextest, clippy, doc or check (#450; also behind env or a path such
+# as /x/cargo, after any +toolchain or flag); cargo fmt, metadata, tree and the rest are not routed.
+# The same gate environment is passed as --env-file.
 # While a heavy build holds its slot, no new gate starts: a Node gate and a Gradle/Xcode build never
 # run at once. A slot whose holder died (or whose PID was reused) is reclaimed; nothing is killed.
 # Re-entrant (#313): called from inside a command that gate-slot.sh or heavy-build-slot.sh is already
@@ -176,9 +178,29 @@ classes_export() {
 deadline=$(($(date +%s) + wait_s)) slot="" said=no busy=""
 trap 'classes_release; slot_release "$slot" $$' EXIT
 
+# heavy_cargo WORDS...: succeeds when a word is cargo and its subcommand (the first word after it that
+# is not a +toolchain or a flag) is one that compiles (#450).
+heavy_cargo() {
+  local seen=0 w sub
+  for w in "$@"; do
+    if ((seen)); then
+      case "$w" in +* | -*) continue ;; build | b | test | t | nextest | clippy | doc | check | c | bench | run | r) return 0 ;; *) return 1 ;; esac
+    fi
+    # A script word (`sh -c 'cargo test'`) is read by its words, as a gradle word is by its first.
+    if [[ "$w" == *' '* && "$(basename -- "${w%% *}")" == cargo ]]; then
+      read -r -a sub <<<"$w"
+      if heavy_cargo "${sub[@]}"; then return 0; fi
+      continue
+    fi
+    [[ "$(basename -- "${w%% *}")" != cargo ]] || seen=1
+  done
+  return 1
+}
+route=0
+if heavy_cargo "$@"; then route=1; fi
 for word in "$@"; do
-  case "$(basename -- "${word%% *}")" in
-    gradle | gradlew | xcodebuild | fastlane)
+  case "$route:$(basename -- "${word%% *}")" in
+    1:* | 0:gradle | 0:gradlew | 0:xcodebuild | 0:fastlane)
       ((${#take[@]})) || exec "$here/heavy-build-slot.sh" ${pass[@]+"${pass[@]}"} ${env_file:+--env-file "$env_file"} -- "$@"
       # Its classes first, held while heavy-build-slot.sh waits for and runs in the heavy slot.
       classes_wait; classes_export

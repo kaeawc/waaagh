@@ -271,3 +271,74 @@ verdict() { printf '%s\n' "$output" | awk -F'\t' -v p="$BATS_TEST_TMPDIR/$1" '$2
   run ! grep -nE '\b(pkill|killall)\b|kill +-[0-9A-Z]+ +-?\$\(pgrep' "$SCRIPTS"/gate-slot.sh "$SCRIPTS"/heavy-build-slot.sh "$SCRIPTS"/wt-cleanup.sh "$SCRIPTS"/_slots.sh
   ! grep -n '\bkill\b' "$SCRIPTS"/gate-slot.sh "$SCRIPTS"/heavy-build-slot.sh "$SCRIPTS"/wt-cleanup.sh "$SCRIPTS"/_slots.sh | grep -v 'kill -0'
 }
+
+# Cargo (#450): the compiling subcommands go to the heavy slot with CARGO_BUILD_JOBS; the rest do not.
+cargo_stub() {
+  mkdir -p "$BATS_TEST_TMPDIR/bin"
+  printf '#!/bin/sh\necho "$GATE_SLOT_KIND|jobs=${CARGO_BUILD_JOBS:-}|$*"\n' >"$BATS_TEST_TMPDIR/bin/cargo"
+  printf '#!/bin/sh\necho "${NCPU_STUB:-}"\n' >"$BATS_TEST_TMPDIR/bin/nproc"
+  printf '#!/bin/sh\nexit 1\n' >"$BATS_TEST_TMPDIR/bin/sysctl"
+  chmod +x "$BATS_TEST_TMPDIR/bin/cargo" "$BATS_TEST_TMPDIR/bin/nproc" "$BATS_TEST_TMPDIR/bin/sysctl"
+  export PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+  unset CARGO_BUILD_JOBS HEAVY_BUILD_CARGO_JOBS
+}
+
+@test "cargo build, test, nextest, clippy, doc and check are routed to the heavy slot; cargo fmt is not" {
+  cargo_stub
+  local sub
+  for sub in build test nextest clippy doc check; do
+    run gate -- cargo "$sub" --all
+    [ "$status" -eq 0 ]
+    [[ "$output" == "heavy|jobs="*"|$sub --all" ]]
+  done
+  run gate -- env FOO=1 "$BATS_TEST_TMPDIR/bin/cargo" test
+  [[ "$output" == "heavy|"* ]]
+  run gate -- cargo +nightly clippy
+  [[ "$output" == "heavy|"* ]]
+  for sub in fmt metadata tree; do
+    run gate -- cargo "$sub"
+    [ "$status" -eq 0 ]
+    [[ "$output" == "gate|jobs=|$sub" ]]
+  done
+}
+
+@test "cargo aliases and a cargo script word (sh -c 'cargo test') go to the heavy slot; sh -c 'cargo fmt' does not (#450 review)" {
+  cargo_stub
+  local sub
+  for sub in t b c r bench run; do
+    run gate -- cargo "$sub"
+    [[ "$output" == "heavy|"* ]]
+  done
+  run gate -- sh -c 'cargo test --all'
+  [ "$status" -eq 0 ]
+  [[ "$output" == "heavy|jobs="* ]]
+  run gate -- sh -c 'cargo fmt'
+  [[ "$output" == "gate|"* ]]
+}
+
+@test "CARGO_BUILD_JOBS is half the CPUs, at least 2; HEAVY_BUILD_CARGO_JOBS overrides; the caller's value is kept" {
+  cargo_stub
+  NCPU_STUB=16 run gate -- cargo build
+  [[ "$output" == "heavy|jobs=8|build" ]]
+  NCPU_STUB=2 run gate -- cargo build
+  [[ "$output" == "heavy|jobs=2|build" ]]
+  NCPU_STUB=16 HEAVY_BUILD_CARGO_JOBS=3 run gate -- cargo build
+  [[ "$output" == "heavy|jobs=3|build" ]]
+  NCPU_STUB=16 HEAVY_BUILD_CARGO_JOBS=3 CARGO_BUILD_JOBS=12 run gate -- cargo build
+  [[ "$output" == "heavy|jobs=12|build" ]]
+  # ncpu cannot be read: 2.
+  NCPU_STUB= run gate -- cargo build
+  [[ "$output" == "heavy|jobs=2|build" ]]
+}
+
+@test "a gated cargo inside a held heavy slot takes no second slot and does not deadlock" {
+  cargo_stub
+  NCPU_STUB=16 run "$SCRIPTS/heavy-build-slot.sh" -- "$SCRIPTS/gate-slot.sh" --wait 1 -- cargo test
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"heavy|jobs=8|test"* ]]
+  [[ "$output" == *"already inside a heavy slot"* ]]
+  [ "$(holders heavy)" -eq 0 ]
+  NCPU_STUB=16 run "$SCRIPTS/gate-slot.sh" --wait 1 -- "$SCRIPTS/gate-slot.sh" --wait 1 -- cargo test
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"heavy|jobs=8|test"* ]]
+}

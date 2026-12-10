@@ -27,6 +27,7 @@
 #   hint     <what to do about it>
 #   top-cpu|top-rss  <pid>  <cpu%>  <rss MB>  <command>  <worktree name or ->
 #   family   <name>  <kind>  <members>  <cpu%>  <rss MB>   (process families: xcode, simulator, ...)
+# When rustc leads the top-cpu table the hint names it (#450), whatever the cause.
 # "indexing" is fseventsd / Spotlight (mds, mds_stores, mdworker) leading the CPU table: the cure
 # is fewer worktrees (wt-cleanup.sh) and an owner action, not waiting. "lanes" is a worktree under
 # the root leading it (spectra's cause "roots").
@@ -138,6 +139,10 @@ case "$kind" in
   idle) hint="nothing leads the CPU table: the load is falling or brief" ;;
   *) hint="a process outside the lanes leads: tell the owner what it is; do not stop it yourself" ;;
 esac
+# rustc leading the CPU table (#450): cargo gave each build every core; name it, whatever the cause.
+lead_cmd=$(awk -F'\t' '$1 == "top-cpu" { print $5; exit }' <<<"$rows")
+lead_cmd=${lead_cmd%% *}
+[[ "${lead_cmd##*/}" != rustc ]] || hint="rustc leads the CPU table: cargo builds are running outside gate-slot.sh or too many at once; run cargo through gate-slot.sh (it caps CARGO_BUILD_JOBS, HEAVY_BUILD_CARGO_JOBS overrides) and start no lane until it falls"
 printf '%s\n' "$cause_line"
 printf 'hint\t%s\n' "$hint"
 sed -n '3,$p' <<<"$rows" | grep -v '^$' || true

@@ -194,3 +194,16 @@ verdict() { printf '%s\n' "$output" | awk -F'\t' -v p="$BATS_TEST_TMPDIR/$1" '$2
   run "$SCRIPTS/wt-cleanup.sh" -h
   [[ "$output" == *"Exit: 0 | 3 over the worktree budget"* && "$output" != *"set -euo"* ]]
 }
+
+@test "host-load names rustc in the hint when it leads the CPU table (#450)" {
+  stub_spectra; export SPECTRA_STUB_CPUS=16
+  load_json "$(jq -n --argjson a "$(proc 500 780.0 2097152 /usr/bin/rustc "")" \
+    '{cause: {kind: "other", detail: "rustc 780%", cpu_pct: 780}, top_cpu: [$a], top_rss: [$a], families: []}')"
+  SPECTRA_STUB_LOAD1=50 SPECTRA_STUB_FREE_GB=20 run hl
+  [ "$status" -eq 3 ]
+  [[ "$(row hint)" == "rustc leads the CPU table"*"gate-slot.sh"* ]]
+  load_json "$(jq -n --argjson a "$(proc 501 780.0 2097152 node "")" \
+    '{cause: {kind: "other", detail: "node 780%", cpu_pct: 780}, top_cpu: [$a], top_rss: [$a], families: []}')"
+  SPECTRA_STUB_LOAD1=50 SPECTRA_STUB_FREE_GB=20 run hl
+  [[ "$(row hint)" == "a process outside the lanes leads"* ]]
+}

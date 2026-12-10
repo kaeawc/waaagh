@@ -155,3 +155,15 @@ The TLA+ models under `models/` (#478) are a gate, in `.github/workflows/models.
 - **Review rule, not a CI check.** A new script that takes a lock or mutates shared state should
   get a `coverage.tsv` row and a model, or a PR line saying why not. Nothing enforces this:
   `stale-guard.sh` looks only at scripts already listed in `coverage.tsv`.
+
+## 6. Cargo runs through the heavy-build slot
+
+Cargo defaults to one rustc job per CPU, per process, so parallel Rust lanes stacked to load 50+ on
+a 16-CPU host (#450). `scripts/gate-slot.sh` sends `cargo build`, `test`, `nextest`, `clippy`, `doc`
+and `check` (also behind `env` or a path such as `/x/cargo`) to `scripts/heavy-build-slot.sh`, the
+slot Gradle and Xcode use; `cargo fmt`, `metadata`, `tree` and the rest are not routed. The slot
+exports `CARGO_BUILD_JOBS`: `$HEAVY_BUILD_CARGO_JOBS`, else half the CPUs (at least 2, and 2 when
+the count cannot be read), because lanes still compile outside the gate. A `CARGO_BUILD_JOBS` the
+caller set is kept. Lanes run cargo through `gate-slot.sh`. `scripts/build-dirs.tsv` carries an
+opt-in `CARGO_TARGET_DIR` line; `target/` is lane-private already. `host-load.sh` names rustc in
+its hint when it leads the CPU table.
