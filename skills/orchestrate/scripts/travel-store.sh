@@ -74,7 +74,15 @@ sync() {
   if g remote get-url origin >/dev/null 2>&1; then
     orch_git_net -C "$store" fetch -q origin "$branch" || { echo "travel-store.sh: cannot fetch the store" >&2; exit 3; }
     if g rev-parse -q --verify "origin/$branch" >/dev/null; then
-      g merge -q --ff-only "origin/$branch" 2>/dev/null || { echo "travel-store.sh: the store checkout cannot fast-forward to origin/$branch; fix it by hand" >&2; exit 3; }
+      # A shallow checkout (a cloud environment restores a cached clone, then fetches with a depth)
+      # can hide the common ancestor, so it looks diverged when it is only behind: deepen it first.
+      if ! g merge -q --ff-only "origin/$branch" 2>/dev/null; then
+        if [[ "$(g rev-parse --is-shallow-repository 2>/dev/null)" != true ]] \
+          || ! orch_git_net -C "$store" fetch -q --unshallow origin "$branch" 2>/dev/null \
+          || ! g merge -q --ff-only "origin/$branch" 2>/dev/null; then
+          echo "travel-store.sh: the store checkout cannot fast-forward to origin/$branch; fix it by hand" >&2; exit 3
+        fi
+      fi
     fi
   fi
   mkdir -p "$dir"
