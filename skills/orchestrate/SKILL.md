@@ -748,9 +748,9 @@ their wall caps, and lanes re-run them, which makes it worse.
   retry in a loop). It sources `<state dir>/gate-env.sh` first, so worker, timeout and retry caps
   apply even when a lane forgets them. Put them there once per repo.
 - **Pushes are serial.** The orchestrator runs pre-push hooks and pushes through `"$SCRIPTS/gate-slot.sh" --class push -- <command>`, one at a time host-wide; `--retry-on-timeout 1` retries a lone load-induced test timeout once.
-- **Gradle and Xcode run alone.** `gate-slot.sh` routes them to `heavy-build-slot.sh`: one heavy
+- **Gradle, Xcode and cargo run alone.** `gate-slot.sh` routes them to `heavy-build-slot.sh`: one heavy
   build at a time, started only after running gates drain, with no new gate meanwhile, and
-  `org.gradle.workers.max` capped (`HEAVY_BUILD_WORKERS`, default 2). Never run a Node gate and a
+  `org.gradle.workers.max` capped (`HEAVY_BUILD_WORKERS`, default 2) and `CARGO_BUILD_JOBS` capped. Never run a Node gate and a
   native build at once. Both wrappers are re-entrant: one called inside a wrapped command (a gate
   script that wraps its own Gradle step) runs in the slot already held instead of waiting on it.
 - **No shared build output.** Both wrappers give each lane a private build dir

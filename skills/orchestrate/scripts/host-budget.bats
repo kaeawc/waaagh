@@ -201,9 +201,25 @@ verdict() { printf '%s\n' "$output" | awk -F'\t' -v p="$BATS_TEST_TMPDIR/$1" '$2
     '{cause: {kind: "other", detail: "rustc 780%", cpu_pct: 780}, top_cpu: [$a], top_rss: [$a], families: []}')"
   SPECTRA_STUB_LOAD1=50 SPECTRA_STUB_FREE_GB=20 run hl
   [ "$status" -eq 3 ]
-  [[ "$(row hint)" == "rustc leads the CPU table"*"gate-slot.sh"* ]]
+  [[ "$(row hint)" == "a process outside the lanes leads"*"rustc leads the CPU table"*"gate-slot.sh"* ]]
   load_json "$(jq -n --argjson a "$(proc 501 780.0 2097152 node "")" \
     '{cause: {kind: "other", detail: "node 780%", cpu_pct: 780}, top_cpu: [$a], top_rss: [$a], families: []}')"
   SPECTRA_STUB_LOAD1=50 SPECTRA_STUB_FREE_GB=20 run hl
   [[ "$(row hint)" == "a process outside the lanes leads"* ]]
+}
+
+@test "the rustc hint adds to the cause's hint and says nothing on ADMIT (#621)" {
+  stub_spectra; export SPECTRA_STUB_CPUS=16
+  load_json "$(jq -n --argjson a "$(proc 500 780.0 2097152 /usr/bin/rustc "")" \
+    '{cause: {kind: "ci-runner", detail: "runner 780%", cpu_pct: 780}, top_cpu: [$a], top_rss: [$a], families: []}')"
+  SPECTRA_STUB_LOAD1=50 SPECTRA_STUB_FREE_GB=20 run hl
+  [[ "$(row hint)" == "a CI runner on this host leads: lower the lane cap"*"rustc leads the CPU table"*"gate-slot.sh"* ]]
+  R="$BATS_TEST_TMPDIR/wt"; mkdir -p "$R/lane-a"; R=$(cd "$R" && pwd -P)
+  load_json "$(jq -n --arg r "$R" --argjson a "$(proc 500 780.0 2097152 /usr/bin/rustc "$R/lane-a")" \
+    '{cause: {kind: "roots", root: $r, worktree: "lane-a", detail: "worktree lane-a leads the CPU table", cpu_pct: 780}, top_cpu: [$a], top_rss: [$a], families: []}')"
+  SPECTRA_STUB_LOAD1=50 SPECTRA_STUB_FREE_GB=20 run hl --worktree-root "$R"
+  [[ "$(row hint)" == "lane processes lead (worktree lane-a): start no lane"*"rustc leads the CPU table"* ]]
+  SPECTRA_STUB_LOAD1=1 SPECTRA_STUB_FREE_GB=20 run hl --worktree-root "$R"
+  [ "$status" -eq 0 ]
+  [[ "$(row hint)" != *rustc* ]]
 }
