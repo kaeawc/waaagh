@@ -138,7 +138,7 @@ engine's claims before dispatching, so that two engines never take the same issu
   repair or follow-up, without `environmentSnapshotId` so the repository's Snapshot applies
   (`hive-cloud-agent` "Repository Snapshots"). Never hand an idle or finished worker new work.
   Archive a worker once it has finished (merged or closed PR, nothing unpushed, no question).
-- `hive_resume_session` works only on completed or expired runs (HTTP 400 otherwise). A
+- `hive_resume_session` resumes only an archived session (HTTP 400 on a running one). A
   `hive_launch_session` 409 "Idempotency-Key was already used" means the same request was already
   sent: list the workers first and launch again only with a changed request.
 - **Hive workers merge their own PRs on green.** A PR can therefore merge before its review

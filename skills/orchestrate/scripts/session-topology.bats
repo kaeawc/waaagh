@@ -128,7 +128,7 @@ state_of() { awk -F'\t' -v id="$1" '$1 == id { print $3 }' "$STATE/relay.tsv"; }
   run "$SCRIPTS/relay.sh" -h
   [ "$status" -eq 0 ]
   [[ "${lines[0]}" == "# Relay ledger:"* ]]
-  [[ "${lines[${#lines[@]}-1]}" == "#       ACK/DONE line for an open message of that peer" ]]
+  [[ "${lines[${#lines[@]}-1]}" == "#       that peer | 6 hive-ack found a cursor jump" ]]
   run R send --text "no peer"
   [ "$status" -eq 2 ]
   run R send --to "bad peer" --text x

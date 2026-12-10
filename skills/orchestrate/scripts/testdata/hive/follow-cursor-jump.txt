@@ -1,0 +1,6 @@
+CI repair — session-w3
+[RUNNING] o/r · work/455-hive-relay · claude-sonnet-5-5 medium
+Since message 49:
+  worker: Reading the failing job log.
+  tools: Bash ×1
+after=60

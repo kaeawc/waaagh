@@ -63,6 +63,19 @@ expect it to reach.
   peer's events, then resend or mark it `failed` and reroute. An `overdue-done`: ask for status
   once; do not resend the work.
 
+**Hive workers** (`../manage-hive-worker/SKILL.md`) use the same ledger with peer `hive:<session>`.
+`send --hive S --intent steer|queue [--state <worker state>]` records the message and prints the
+`hive_message_session {to, text, intent}` call to make (it refuses `queue` to an idle or completed
+worker). `hive-ack --session S --follow <saved hive_follow text or hive_get_session_messages
+JSON>` moves it only on the worker's own lines: naming the id is `delivered`; a line that starts
+with `ACK <id>` is `acked`, and one that starts with `DONE <id>` plus a URL, `#N` or commit SHA is
+`done` (a promise, a negation or a clipped reply is not). It reports each `unconfirmed-…`
+duplicate once, and exits 6 when the digest says "more activity: call again", when its `after=M`
+passed more messages than it showed, or on a `hasMore: true` page. **Resend once:** `check` ends a queued Hive message past its window with `resend-once`;
+`resend --id` sends it again with an "ignore duplicates" note, and a second time `check` says
+`resent-once: tell the owner it may be stuck` and `resend` refuses. `hive-guard resume --state S`
+and `hive-guard launch --conflict <409 answer>` check a resume or a relaunch before the call.
+
 ## Forwarding the owner
 
 - **Forward owner instructions verbatim**, as a dated quote, then add the concrete plan (`send

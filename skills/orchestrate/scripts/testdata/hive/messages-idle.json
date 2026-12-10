@@ -1,0 +1,9 @@
+{
+  "after": 8,
+  "hasMore": false,
+  "latestSequence": 10,
+  "messages": [
+    {"sequence": 9, "id": "msg-9", "role": "assistant", "content": "Opened PR #12; waiting for CI."},
+    {"sequence": 10, "id": "msg-10", "role": "user", "content": "Rebase on main.\n\nReply \"ACK r1\" when you take this on. [relay r1]"}
+  ]
+}

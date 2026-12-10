@@ -67,7 +67,7 @@ Report to the user per worker: one line of state, the PR, what it needs. No tran
 | Needs a setting only the owner can change (a credential for Hive's CI agent, practices, repository settings) | Owner step, not a decision | Tell the user the exact step; don't ask the worker to work around it. |
 | Waiting on another PR or main CI (jobs queued, "until #N merges") | External blocker | Nothing to do; note the blocking item. Don't steer it to bypass. Don't keep it alive just to wait: ask it to hand back a status table, and start a fresh worker when the dependency lands. |
 | Red `hive/evidence` status | Commit status from the worker's `attach_evidence`; an early failed attempt stays red after later ones pass | Not a merge blocker unless the repository requires it. Ask the worker for the passing evidence command, or re-attach. Evidence runners may not load the toolchain's shell setup: briefs should give tools' absolute paths. |
-| `[FAILED]` or `hive_get_session` shows `error` | Runtime or agent failure (a full disk ends a run as `transport_lost`) | Read the error; if a Bugsink id is given, `hive_get_error`. Offer resume (`hive_resume_session`, completed or expired runs only) or a fresh worker; ask first. |
+| `[FAILED]` or `hive_get_session` shows `error` | Runtime or agent failure (a full disk ends a run as `transport_lost`) | Read the error; if a Bugsink id is given, `hive_get_error`. Offer resume (`hive_resume_session`, archived sessions only) or a fresh worker; ask first. |
 | `[IDLE]`, last turn `done`, but the digest ends in tool calls or a promise ("once CI passes I'll …") with no final reply or PR | Went idle without a handback; Hive does not wake it when CI finishes | Check the branch and PR on GitHub; then `hive_message_session` asking for its state. Don't assume failure or success. |
 | `[IDLE]` with a PR and a final report | Done | Hand the PR to the merge loop (`hive-cloud-agent`). |
 | Scheduled re-checks ("next check at 00:11 UTC") | Hive's scheduler allows about 3 runs per hour per account, shared | Expect delays of hours; don't stack more schedules. |
@@ -109,6 +109,12 @@ when the user asks for that.
   message as delivered only when the worker's reply shows it, and report it to the user as
   "queued" until then. If no reply, resend once with a short "same as before; ignore duplicates"
   note, and tell the user it may be stuck rather than sending more.
+- **Track each send in the relay ledger** (`../orchestrate/scripts/relay.sh`, peer `hive:<session>`;
+  `../orchestrate/session-topology.md`): `send --hive S --intent steer|queue --state <its state>`
+  prints the `hive_message_session` call to make; `hive-ack --session S --follow <saved answer>`
+  after each follow; `check` names messages past their window (`resend-once`, then `resent-once:
+  tell the owner`); `resend --id` is the one resend. Before `hive_resume_session`, `hive-guard
+  resume --state S`; on a launch 409, `hive-guard launch --conflict <answer>`.
 - Write messages self-contained: what you need, what to send back, which branch and commit. Say
   who it comes from; don't claim the user approved anything they didn't. Batch what you have for
   one worker into one message per poll.
