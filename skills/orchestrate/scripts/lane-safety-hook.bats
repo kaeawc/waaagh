@@ -94,14 +94,25 @@ instrument() {
   [[ "$(reason)" == *"failed its self-check"*"exit 1"* ]]
 }
 
-@test "a copy that never finishes gives ask within the canary's 3 seconds (#598)" {
+@test "a copy that never finishes gives ask within the canary's 6 seconds (#598)" {
   printf '#!/usr/bin/env bash\nexec sleep 30\n' >"$D/lane-safety.sh"
   s=$SECONDS
   hook 'ls'
   [ "$rc" -eq 0 ]
   [ "$(decision)" = ask ]
-  [[ "$(reason)" == *"did not finish in 3 seconds"* ]]
-  if [[ ":${SHELLOPTS:-}:" != *:xtrace:* ]]; then ((SECONDS - s <= 6)); fi
+  [[ "$(reason)" == *"did not finish in 6 seconds"* ]]
+  if [[ ":${SHELLOPTS:-}:" != *:xtrace:* ]]; then ((SECONDS - s <= 9)); fi
+}
+
+@test "a judgement slowed by host load past 8 seconds still answers, not ask (simee stalls)" {
+  # After the canary, the copy answers rm -rf ~ at once and takes 9 seconds over anything else, as
+  # lane-safety.sh did on a loaded host for `uptime`. Before: "did not finish in 6 seconds", an ask.
+  printf '#!/usr/bin/env bash\ncase "$(cat)" in *"rm -rf ~"*) printf %%s %s ;; *) sleep 9 ;; esac\n' \
+    "'{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"x\"}}'" >"$D/lane-safety.sh"
+  chmod +x "$D/lane-safety.sh"
+  hook 'uptime'
+  [ "$rc" -eq 0 ]
+  [ -z "$out" ]
 }
 
 @test "exit 2 passes through with its stderr (#598)" {

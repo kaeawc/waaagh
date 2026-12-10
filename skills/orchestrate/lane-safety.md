@@ -221,7 +221,7 @@ honoured, so a broken `lane-safety.sh` would let every command through: a stray 
 an embedded awk program leaves bash parsing the script while awk judges nothing (exit 0, no output),
 and a runtime error exits 1. So `hooks/hooks.json` runs `scripts/lane-safety-hook.sh`, which runs
 `lane-safety.sh` on the payload and passes exit 0 and exit 2 through; any other exit, a crash or no
-answer within 8 seconds becomes an ask naming the failure. Once per version of `lane-safety.sh`
+answer within 26 seconds (inside the hook's 30-second timeout) becomes an ask naming the failure. Once per version of `lane-safety.sh`
 (keyed by its `cksum`, stamped under `<state root>/lane-safety-canary/`) it first runs a canary,
 `rm -rf ~` with a fake HOME in a temp dir; if that is not denied, every call is asked with "the
 hook failed its self-check". After the first call the wrapper costs a `cksum` and a file test on
