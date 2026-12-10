@@ -65,6 +65,22 @@ lease_of() { git -C "$T/$1" show origin/main:kaeawc__waaagh/LEASE 2>/dev/null ||
   [[ "$(lease_of a)" == "holder=none"* ]]
 }
 
+@test "a shallow checkout that only looks diverged is deepened and fast-forwarded" {
+  # A cloud environment restores a cached shallow clone and fetches origin with a depth: the new
+  # history no longer reaches the old HEAD, so a plain fast-forward fails although nothing diverged.
+  git clone -q --depth 1 "file://$T/store.git" "$T/c" 2>/dev/null
+  for i in 1 2 3 4; do git -C "$T/a" commit -q --allow-empty -m "n$i"; done
+  git -C "$T/a" push -q origin HEAD:main
+  git -C "$T/c" fetch -q --depth 1 origin main
+  run git -C "$T/c" merge -q --ff-only origin/main
+  [ "$status" -ne 0 ]
+  run ts c lease take --holder cloud-run:1
+  [ "$status" -eq 0 ]
+  git -C "$T/a" fetch -q origin
+  [[ "$(lease_of a)" == "holder=cloud-run:1 "* ]]
+  [ "$(git -C "$T/c" rev-parse --is-shallow-repository)" = false ]
+}
+
 @test "release frees the lease only for its holder; journal appends rows and pushes on request" {
   run ts a lease take --holder host
   run ts b lease release --holder cloud-run:9
