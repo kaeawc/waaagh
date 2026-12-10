@@ -103,7 +103,8 @@ export ORCHESTRATE_WORKTREE_ROOT="${BATS_TEST_TMPDIR:-${BATS_FILE_TMPDIR:-/nonex
 # $BATS_TEST_TMPDIR/spectra-calls.
 # It also writes $BATS_TEST_TMPDIR/bin/ps, used by suites that put that bin first on PATH: the
 # orphan sweep's process snapshot (`ps -A -o pid=,ppid=,pgid=,sess=`) is $BATS_TEST_TMPDIR/ps-snapshot,
-# else empty, so no test sees this host's processes; `ps -o lstart= -p PID` answers from
+# else empty, so no test sees this host's processes; `ps -A -o pid=,comm=` (its live claude
+# processes) is $BATS_TEST_TMPDIR/ps-comm, else empty; `ps -o lstart= -p PID` answers from
 # $BATS_TEST_TMPDIR/ps-lstart ("PID<TAB>lstart" lines; exit 1 for a PID not there) when that file
 # exists. Every other ps call is the real ps.
 stub_spectra() {
@@ -112,6 +113,7 @@ stub_spectra() {
 #!/usr/bin/env bash
 case "$*" in
   "-A -o pid=,ppid=,pgid=,sess=") cat "$BATS_TEST_TMPDIR/ps-snapshot" 2>/dev/null; exit 0 ;;
+  "-A -o pid=,comm=") cat "$BATS_TEST_TMPDIR/ps-comm" 2>/dev/null; exit 0 ;;
   "-o lstart= -p "*) if [ -f "$BATS_TEST_TMPDIR/ps-lstart" ]; then awk -F'\t' -v p="$4" '$1 == p { print $2; f = 1 } END { exit !f }' "$BATS_TEST_TMPDIR/ps-lstart"; exit; fi ;;
 esac
 for p in /bin/ps /usr/bin/ps; do if [ -x "$p" ]; then exec "$p" "$@"; fi; done

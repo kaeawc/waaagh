@@ -18,6 +18,11 @@ setup() {
     '[ "${XCRUN_STUB_FAIL:-0}" != 1 ] || exit 1' \
     'cat "$BATS_TEST_TMPDIR/simctl-devices.json" 2>/dev/null || echo "{\"devices\": {}}"' >"$BATS_TEST_TMPDIR/bin/xcrun"
   chmod +x "$BATS_TEST_TMPDIR/bin/xcrun"
+  # lsof (the claude processes' open directories): lsof-out, else nothing; LSOF_STUB_HANG=1 hangs.
+  printf '%s\n' '#!/bin/sh' 'echo "$*" >>"$BATS_TEST_TMPDIR/lsof-calls"' \
+    '[ "${LSOF_STUB_HANG:-0}" != 1 ] || exec sleep 30' \
+    'cat "$BATS_TEST_TMPDIR/lsof-out" 2>/dev/null || true' >"$BATS_TEST_TMPDIR/bin/lsof"
+  chmod +x "$BATS_TEST_TMPDIR/bin/lsof"
   mkdir -p "$BATS_TEST_TMPDIR/tmproot/t1" "$BATS_TEST_TMPDIR/wt/lane-a"
   T=$(cd "$BATS_TEST_TMPDIR/tmproot" && pwd -P)
   export ORCHESTRATE_ORPHAN_ROOTS="$T" ORCHESTRATE_WORKTREE_ROOT="$BATS_TEST_TMPDIR/wt"
@@ -257,21 +262,101 @@ noise() { # PPID-1 processes with no evidence: an app, another user's, a by-desi
   [ "$status" -eq 2 ]
 }
 
-@test "simulator device processes count when simctl shows their device not booted" {
+@test "simulator device processes count only when simctl lists their device as Shutdown; launchd_sim never" {
   dev() { echo "/Users/x/Library/Developer/CoreSimulator/Devices/$1/data/Containers/Bundle/Application/B/My.app/My"; }
-  u1=AAAAAAAA-0000-0000-0000-000000000001 u2=AAAAAAAA-0000-0000-0000-000000000002 u3=AAAAAAAA-0000-0000-0000-000000000003
-  host "$(proc 91 / 2048 "$(dev $u1)")" "$(proc 92 / 2048 "$(dev $u2)")" "$(proc 93 / 2048 "$(dev $u3)")" "$(noise)"
-  jq -n --arg a "$u1" --arg b "$u2" '{devices: {"com.apple.CoreSimulator.SimRuntime.iOS-18-0":
-    [{udid: $a, state: "Shutdown"}, {udid: $b, state: "Booted"}]}}' >"$BATS_TEST_TMPDIR/simctl-devices.json"
+  u=AAAAAAAA-0000-0000-0000-00000000000
+  ls1="/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Resources/bin/launchd_sim /Users/x/Library/Developer/CoreSimulator/Devices/${u}1/data/var/run/launchd_bootstrap.plist"
+  # 91 Shutdown, 92 Booted, 93 not listed, 94 Booting, 95 Shutting Down, 96 a custom set not listed,
+  # 97 launchd_sim of the Shutdown device.
+  host "$(proc 91 / 2048 "$(dev "${u}1")")" "$(proc 92 / 2048 "$(dev "${u}2")")" "$(proc 93 / 2048 "$(dev "${u}3")")" \
+    "$(proc 94 / 2048 "$(dev "${u}4")")" "$(proc 95 / 2048 "$(dev "${u}5")")" \
+    "$(proc 96 / 2048 "/Users/x/sets/CoreSimulator/Devices/${u}6/data/My.app/My")" \
+    "$(proc 97 / 2048 "$ls1" '{"command": "launchd_sim"}')" "$(noise)"
+  jq -n --arg u "$u" '{devices: {"com.apple.CoreSimulator.SimRuntime.iOS-18-0":
+    [{udid: ($u + "1"), state: "Shutdown"}, {udid: ($u + "2"), state: "Booted"}, {udid: ($u + "4"), state: "Booting"},
+     {udid: ($u + "5"), state: "Shutting Down"}]}}' >"$BATS_TEST_TMPDIR/simctl-devices.json"
   run sweep --max-count 1
   [ "$status" -eq 3 ]
-  [ "${lines[0]}" = "host-orphans orphans=2 rss_mb=4 top=My(2)" ]
+  [ "${lines[0]}" = "host-orphans orphans=1 rss_mb=2 top=My(1)" ]
   f="$ST/orphans-20260927T120000Z.tsv"
-  [ "$(awk -F'\t' '!/^#/ { print $1, $8 }' "$f")" = "91 sim-device-not-booted=$u1
-93 sim-device-not-booted=$u3" ]
+  [ "$(awk -F'\t' '!/^#/ { print $1, $8 }' "$f")" = "91 sim-device-not-booted=${u}1" ]
   grep -qx "simctl list devices -j" "$BATS_TEST_TMPDIR/xcrun-calls"
   # simctl unreadable: no device process counts.
   XCRUN_STUB_FAIL=1 run sweep --max-count 1
   [ "$status" -eq 0 ]
   [ "$output" = "host-orphans orphans=0 rss_mb=0 top=-" ]
+}
+
+@test "a live session's scratch is never named: a dir a claude process holds, or claude-* temp dirs while one lives" {
+  mkdir -p "$T/held/bg" "$T/open-dir" "$T/claude-501/s/1/scratchpad"
+  host "$(proc 81 "$T/held/bg" 10 /bin/sleep)" "$(proc 82 "$T/open-dir" 10 /bin/sleep)" \
+    "$(proc 83 "$T/claude-501/s/1/scratchpad" 10 /bin/sleep)" "$(proc 84 "$T/t1" 10)" "$(noise)"
+  lstart 81 82 83 84
+  # Claude 600 has its cwd in held and a directory open in open-dir (lsof -F: p, f, t, n lines).
+  printf '%s\n' " 600 /Users/x/Library/Application Support/Claude/claude-code/2.1/claude.app/Contents/MacOS/claude" " 601 /bin/zsh" >"$BATS_TEST_TMPDIR/ps-comm"
+  printf '%s\n' p600 fcwd tDIR "n$T/held" f3 tREG "n$T/t1/file" f4 tDIR "n$T/open-dir" f5 tDIR n/ >"$BATS_TEST_TMPDIR/lsof-out"
+  TMPDIR="$T" run sweep --max-count 1
+  [ "$status" -eq 3 ]
+  [ "${lines[0]}" = "host-orphans orphans=1 rss_mb=0 top=cat(1)" ]
+  f="$ST/orphans-20260927T120000Z.tsv"
+  [ "$(awk -F'\t' '!/^#/ { print $1, $8 }' "$f")" = "81 excluded=session-scratch cwd-under=$T
+82 excluded=session-scratch cwd-under=$T
+83 excluded=session-scratch cwd-under=$T
+84 cwd-under=$T" ]
+  grep -qx -- "-w -a -p 600 -Ftn" "$BATS_TEST_TMPDIR/lsof-calls"
+  run killcmd "$f"
+  [ "$output" = "kill 84" ]
+  # The lsof read hangs or fails while claude lives: a session could hold any of them.
+  SECONDS=0
+  LSOF_STUB_HANG=1 ORCHESTRATE_ORPHAN_TIMEOUT=2 run sweep --max-count 1
+  took=$SECONDS
+  [ "${lines[0]}" = "host-orphans orphans=0 rss_mb=0 top=-" ]
+  if [[ $- != *x* ]]; then [ "$took" -lt 10 ]; fi
+  # No claude process alive: the same processes all count, and lsof is not run.
+  : >"$BATS_TEST_TMPDIR/ps-comm"
+  rm -f "$BATS_TEST_TMPDIR/lsof-calls"
+  TMPDIR="$T" run sweep --max-count 1
+  [ "${lines[0]}" = "host-orphans orphans=4 rss_mb=0 top=sleep(3),cat(1)" ]
+  [ ! -e "$BATS_TEST_TMPDIR/lsof-calls" ]
+}
+
+@test "an empty or tabbed field cannot shift a column: excluded rows never reach the kill line" {
+  host "$(proc 31 "$T/t1" 10 /bin/cat '{"command": "", "command_line": ""}')" "$(proc 32 "$T/t1" 10)" \
+    "$(proc 33 "$T/t1" 10 "$(printf 'a\tb\nc')" '{"command": ""}')"
+  printf '31 1 31 0\n35 31 31 0\n' >"$BATS_TEST_TMPDIR/ps-snapshot"   # 31 has a child: excluded
+  lstart 31 32 33
+  run sweep --max-count 1
+  [ "$status" -eq 3 ]
+  f="$ST/orphans-20260927T120000Z.tsv"
+  [ "$(awk -F'\t' 'NF != 8' "$f")" = "" ]
+  [ "$(awk -F'\t' '$1 == 31 { print $7 "|" $8 }' "$f")" = "-|excluded=live-children cwd-under=$T" ]
+  [ "$(awk -F'\t' '$1 == 33 { print $7 }' "$f")" = "a b c" ]
+  run killcmd "$f"
+  [ "$output" = "kill 32 33" ]
+  # A hand-made file: an empty command field, a row short a field, an unknown evidence form.
+  {
+    printf '31\t1\t2026-09-27T11:00:00Z\tMon Sep 21 10:00:31 2026\t3600\t10\t\texcluded=live-session cwd-under=/x\n'
+    printf '32\t1\t2026-09-27T11:00:00Z\tMon Sep 21 10:00:32 2026\t3600\t10\texcluded=live-children cwd-under=/x\n'
+    printf '33\t1\t2026-09-27T11:00:00Z\tMon Sep 21 10:00:33 2026\t3600\t10\t/bin/cat\tsomething-else\n'
+  } >"$BATS_TEST_TMPDIR/hand.tsv"
+  run killcmd "$BATS_TEST_TMPDIR/hand.tsv"
+  [ "$status" -eq 1 ]
+  [ "$output" = "" ]
+  run "$SCRIPTS/orphan-sweep.sh" kill --evidence "$BATS_TEST_TMPDIR/hand.tsv"
+  [[ "$output" == *"malformed row 2 of $BATS_TEST_TMPDIR/hand.tsv dropped (7 fields)"* ]]
+  [[ "$output" == *"malformed row 3 of $BATS_TEST_TMPDIR/hand.tsv dropped (8 fields)"* ]]
+  [[ "$output" != *"row 1 "* ]]
+}
+
+@test "a hung spectra capabilities check is bounded too" {
+  host "$(proc 11 "$T/t1" 1024)"
+  mkdir -p "$BATS_TEST_TMPDIR/hang"
+  printf '%s\n' '#!/bin/sh' '[ "$1" != capabilities ] || exec sleep 30' "exec \"$BATS_TEST_TMPDIR/bin/spectra\" \"\$@\"" >"$BATS_TEST_TMPDIR/hang/spectra"
+  chmod +x "$BATS_TEST_TMPDIR/hang/spectra"
+  SECONDS=0
+  SPECTRA="$BATS_TEST_TMPDIR/hang/spectra" ORCHESTRATE_ORPHAN_TIMEOUT=2 run sweep --max-count 1
+  took=$SECONDS
+  [ "$status" -eq 1 ]
+  [ "$output" = "host-orphans orphans=unknown" ]
+  if [[ $- != *x* ]]; then [ "$took" -lt 10 ]; fi
 }
