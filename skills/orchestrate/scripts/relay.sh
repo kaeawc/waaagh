@@ -16,14 +16,17 @@
 #             call again with a "same as before; ignore duplicates" note and restarts the window;
 #             a second resend is refused (exit 3): tell the owner the worker may be stuck.
 #   hive-ack --session S --follow FILE [--after N]
-#             read a saved hive_follow or hive_get_session_messages answer (JSON; common key
-#             spellings accepted). Only a worker message (role assistant, agent or worker) moves
-#             a message: naming its id -> delivered, "ACK <id>" -> acked, "DONE <id> <evidence>"
-#             -> done; the message showing in the transcript is not proof. Prints "duplicate ..."
-#             once per unconfirmed-... id, and "cursor-jump ..." (exit 6) when the answer's after
-#             passes messages it did not show (or --after, the cursor sent, when it showed none).
-#   hive-guard resume --state S         exit 0 only when S is completed or expired; else 3
-#             (hive_resume_session answers HTTP 400 on any other run)
+#             read a saved hive_follow answer (its plain-text digest: "Since message N:", one
+#             "  you: / tools: / worker: ..." line per message, "after=M") or a saved
+#             hive_get_session_messages answer (JSON: messages[] with sequence, role, content;
+#             hasMore). Only the worker's own lines move a message: naming its id -> delivered, a
+#             line that starts with "ACK <id>" -> acked, one that starts with "DONE <id> <evidence>"
+#             (a URL, a #N or a 7-40 hex SHA) -> done; the message showing in the transcript is not
+#             proof. Prints "duplicate ..." once per unconfirmed-... id, and "cursor-jump ..."
+#             (exit 6) when the digest says "more activity: call again", when after=M passed more
+#             messages than it showed since N (or --after), or on a page with hasMore: true.
+#   hive-guard resume --state S         exit 0 only when S is archived; else 3
+#             (hive_resume_session resumes an archived session only)
 #   hive-guard launch --conflict FILE   a saved hive_launch_session answer: on a 409
 #             "Idempotency-Key was already used", exit 3 and say to list the workers before a new
 #             attempt number; else 0
@@ -121,8 +124,13 @@ hive_call() { printf 'hive_message_session %s\n' "$(jq -cn --arg to "$1" --arg t
 hive_guard() {
   local raw key="" next=""
   if [[ "$guard" == resume ]]; then
-    case "$new" in completed | expired) echo "resume allowed: the run is $new"; return 0 ;; esac
-    echo "relay.sh: refusing hive_resume_session on a $new session: it works only on completed or expired runs (HTTP 400 otherwise). Steer a running worker; new work goes to a fresh worker." >&2
+    # Hive's lifecycle statuses, from the hive MCP tool descriptions (hive_get_session and
+    # hive_launch_session): starting, running, ready, canceling, archived, failed.
+    # hive_resume_session's own description: "Resume an archived goal session". So archived is the
+    # one resumable status; starting, running, ready and canceling are live, and anything else
+    # (failed, or a state Hive does not document) is refused rather than guessed at.
+    if [[ "$new" == archived ]]; then echo "resume allowed: the session is archived"; return 0; fi
+    echo "relay.sh: refusing hive_resume_session on a $new session: it resumes only an archived session (Hive's statuses: starting, running, ready, canceling, archived, failed). Steer a live worker; new work goes to a fresh worker." >&2
     return 3
   fi
   raw=$(<"$conflict")
@@ -194,66 +202,143 @@ send() {
 # resend: the resend-once rule for a queued Hive message (manage-hive-worker, "Delivery is not
 # reading"). Restarts the ack window from now; a second resend is refused.
 resend() {
-  local r peer st
+  local r peer st count intent
   r=$(row "$id")
   [[ -n "$r" ]] || { echo "relay.sh: unknown id: $id" >&2; return 3; }
   peer=$(field "$r" 2) st=$(field "$r" 3)
   if [[ "$peer" != hive:* || "$st" != queued ]]; then echo "relay.sh: $id is $st to $peer; resend is for a queued Hive message only" >&2; return 3; fi
-  if (($(field "$r" 10) >= 1)); then echo "relay.sh: $id was resent once already; send no more: tell the owner $peer may be stuck" >&2; return 3; fi
-  awk -F'\t' -v OFS='\t' -v id="$id" -v t="$now" '$1 == id { $5 = t; $10 = $10 + 1 } { print }' "$ledger" >"$ledger.tmp.$$" &&
+  # A Hive row from the relay.sh before #455 has no intent or resend count: steer, 0 resends.
+  count=$(field "$r" 10) intent=$(field "$r" 9)
+  if (("${count:-0}" >= 1)); then echo "relay.sh: $id was resent once already; send no more: tell the owner $peer may be stuck" >&2; return 3; fi
+  awk -F'\t' -v OFS='\t' -v id="$id" -v t="$now" '$1 == id { $5 = t; if ($9 == "") $9 = "steer"; $10 = $10 + 1 } { print }' "$ledger" >"$ledger.tmp.$$" &&
     mv "$ledger.tmp.$$" "$ledger"
   log "$id" "resend" "$peer" ""
   echo "$id"
-  hive_call "${peer#hive:}" "Same as before ($id); ignore duplicates of it."$'\n\n'"$(<"$state/relay/$id.txt")" "$(field "$r" 9)"
+  hive_call "${peer#hive:}" "Same as before ($id); ignore duplicates of it."$'\n\n'"$(<"$state/relay/$id.txt")" "${intent:-steer}"
 }
 
-# hive_rows FILE: the answer as "after N" then one "msg seq id role text" line per message, fields
-# split by \x1f (a tab IFS would merge empty fields). Hive's docs give no JSON shapes, so common spellings are accepted: a bare array or
-# messages/digest/items/activity/events/data; seq/sequence/index; id/messageId/message_id;
-# role/author/sender/from/kind; text/content/body/message/summary (a string or text parts).
+# hive_rows FILE: the saved answer as \x1f-separated rows (a tab IFS would merge empty fields):
+# "since N", "after M", "more 1" (cut short or hasMore), "latest L", and per message
+# "msg SEQ ID ROLE WEIGHT TEXT" (ROLE worker for the worker's own turn; WEIGHT the messages the
+# line stands for; TEXT with newlines as \x1e). Two shapes, as Hive documents them:
+# - hive_get_session_messages: JSON {messages: [{sequence, id, role, content}], latestSequence,
+#   hasMore}; role assistant is the worker; content is a string or text parts (a tool message
+#   has content null, so tool output never acks).
+# - hive_follow: plain text. A header, "Since message N:", one "  you: ..." / "  tools: Bash ×3"
+#   / "  worker: ..." line per message (clipped, no sequence), "after=M", and "more activity:
+#   call again" when it was cut short (manage-hive-worker/SKILL.md). "tools: A ×2, B ×1" stands
+#   for 3 messages; a worker line of system notices ("⚙ **Disk** ... ⚙ **Memory** ...") for one
+#   per notice, as saved answers show.
 hive_rows() {
-  jq -r '
-    def txt: if type == "string" then . elif type == "array" then map(txt) | join(" ")
-      elif type == "object" then (.text // .content // "" | txt) elif . == null then "" else tostring end;
-    def msgs: (if type == "array" then . else (.messages // .digest // .items // .activity // .events // .data // []) end)
-      | if type == "array" then map(select(type == "object")) else [] end;
-    "after\u001f" + (if type == "object" then (.after // .cursor // .nextAfter // .next_after // "" | tostring) else "" end),
-    (msgs[] | ["msg", (.seq // .sequence // .index // "" | tostring),
-      (.id // .messageId // .message_id // "" | tostring),
-      (.role // .author // .sender // .from // .kind // "" | tostring | ascii_downcase),
-      (.text // .content // .body // .message // .summary // "" | txt | gsub("[\t\r\n\u001f]"; " "))] | join("\u001f"))' "$1"
+  if jq -e 'type == "object"' "$1" >/dev/null 2>&1; then
+    jq -r '
+      def txt: if type == "string" then . elif type == "array" then map(txt) | join("\n")
+        elif type == "object" then (.text // "" | txt) else "" end;
+      if (.messages | type) != "array" then error("not a hive_get_session_messages answer") else . end
+      | "json",
+        (if .hasMore == true then "more\u001f1" else empty end),
+        (if .latestSequence != null then "latest\u001f" + (.latestSequence | tostring) else empty end),
+        (.messages[] | select(type == "object") | ["msg", (.sequence // "" | tostring),
+          (.id // .messageId // "" | tostring),
+          (.role // "" | tostring | ascii_downcase | if . == "assistant" then "worker" else . end), "1",
+          (.content | txt | gsub("[\t\r\u001f]"; " ") | gsub("\n"; "\u001e"))] | join("\u001f"))' "$1"
+    return
+  fi
+  awk '
+    function w(s, t, n) {
+      n = 0
+      while (match(s, /×[0-9]+/)) { t = substr(s, RSTART, RLENGTH); gsub(/[^0-9]/, "", t); n += t; s = substr(s, RSTART + RLENGTH) }
+      return n > 0 ? n : 1
+    }
+    { sub(/\r$/, "") }
+    /^Since message [0-9]+:/ { n = $3; sub(/:.*/, "", n); print "since\037" n; ok = 1; next }
+    /^after=[0-9]+/ { v = substr($0, 7); sub(/[^0-9].*/, "", v); print "after\037" v; ok = 1 }
+    /^  [a-z]+: / {
+      label = substr($0, 3); sub(/:.*/, "", label); body = substr($0, length(label) + 5)
+      gsub(/\037/, " ", body)
+      weight = 1
+      if (label == "tools") weight = w(body)
+      if (label == "worker" && body ~ /^⚙/) { c = body; weight = gsub(/⚙/, "", c) }
+      print "msg\037\037\037" label "\037" weight "\037" body
+      if (label == "you") next
+      msg = 1
+    }
+    /more activity: call again/ || (!msg && tolower($0) ~ /more activity|call again/) { print "more\0371" }
+    { msg = 0 }
+    END { if (!ok) exit 3 }' "$1"
 }
+
+# evidence_ok WORD: a DONE line names real evidence: a URL, a #N, or a 7-40 hex commit SHA.
+# A clipped word (ending in …) is not evidence.
+evidence_ok() { [[ "$1" != *"…"* ]] && [[ "$1" =~ ^https?://[^[:space:]]+$ || "$1" =~ ^#[0-9]+$ || "$1" =~ ^[0-9a-fA-F]{7,40}$ ]]; }
 
 hive_ack() {
-  local rows peer=hive:$session kind seq mid role body rid st want ev hi=0 shown="" cur="" rc=0 jump=0 dups=$state/relay-hive-dups.tsv
-  local -a worker=()
-  rows=$(hive_rows "$follow" 2>/dev/null) || { echo "relay.sh: $follow is not a JSON answer" >&2; return 2; }
+  local rows peer=hive:$session kind seq mid role weight body rid st want ev line hi="" since="" cur="" latest="" more=0 json=0 count=0 shown="" rc=0 jump=0 dups=$state/relay-hive-dups.tsv
+  local -a worker=() lines=()
+  rows=$(hive_rows "$follow" 2>/dev/null) || { echo "relay.sh: $follow is not a hive_follow or hive_get_session_messages answer" >&2; return 2; }
   touch "$dups"
-  while IFS=$'\x1f' read -r kind seq mid role body; do
-    if [[ "$kind" == after ]]; then cur=$seq; continue; fi
-    if [[ "$seq" =~ ^[0-9]+$ ]] && ((seq > hi)); then hi=$seq shown=$seq; fi
+  while IFS=$'\x1f' read -r kind seq mid role weight body; do
+    case "$kind" in
+      since) since=$seq; continue ;;
+      after) cur=$seq; continue ;;
+      latest) latest=$seq; continue ;;
+      more) more=1; continue ;;
+      json) json=1; continue ;;
+      msg) ;;
+      *) continue ;;
+    esac
+    count=$((count + weight))
+    if [[ "$seq" =~ ^[0-9]+$ ]] && ((seq > ${hi:-0})); then hi=$seq; fi
     if [[ "$mid" == unconfirmed-* ]] && ! grep -qxF "$session"$'\t'"$mid" "$dups"; then
       printf '%s\t%s\n' "$session" "$mid" >>"$dups"
       rid=-; if [[ "$body" =~ \[relay\ (r[0-9]+)\] ]]; then rid=${BASH_REMATCH[1]}; fi
       printf 'duplicate\t%s\t%s\t%s\tHive delivered it again; the worker may act on it twice, do not resend\n' "$mid" "$rid" "$peer"
     fi
     # The worker's own turn only: not our message echoed back, not a peer's <hive-session-message>.
-    if [[ "$role" =~ ^(assistant|agent|worker)$ && "$body" != *"[relay r"* && "$body" != "<hive-session-message"* ]]; then worker+=(" $body "); fi
+    if [[ "$role" == worker && "$body" != *"[relay r"* && "$body" != "<hive-session-message"* ]]; then worker+=("$body"); fi
   done <<<"$rows"
   while IFS=$'\t' read -r rid st; do
-    want="" ev=""
+    want=""
+    ev=""
     for body in "${worker[@]+"${worker[@]}"}"; do
-      if [[ "$body" =~ DONE[[:space:]]+${rid}[[:space:]:]+([^[:space:]]+) ]]; then want="done" ev=${BASH_REMATCH[1]}; break; fi
-      if [[ "$body" =~ ACK[[:space:]]+$rid([^0-9]|$) ]]; then want=acked; continue; fi
-      if [[ -z "$want" && "$body" =~ [^A-Za-z0-9_]${rid}[^A-Za-z0-9_] ]]; then want=delivered; fi
+      # Naming the id anywhere shows the worker read it; ACK and DONE count only at a line's start,
+      # so a promise ("I will reply DONE r1 ..."), a negation ("cannot ACK r1") or a clipped reply
+      # ("DONE r1 …") is at most delivered.
+      if [[ -z "$want" && " $body " =~ [^A-Za-z0-9_]${rid}[^A-Za-z0-9_] ]]; then want=delivered; fi
+      IFS=$'\x1e' read -r -a lines <<<"$body"
+      for line in "${lines[@]+"${lines[@]}"}"; do
+        line=${line#"${line%%[![:space:]]*}"}
+        if [[ "$line" =~ ^DONE[[:space:]]+${rid}[[:space:]:]+([^[:space:]]+) ]]; then
+          ev=${BASH_REMATCH[1]}
+          while [[ "$ev" == *[.,\;:\)] ]]; do ev=${ev%?}; done
+          if evidence_ok "$ev"; then want="done"; break 2; fi
+          ev=""
+        fi
+        if [[ "$line" =~ ^ACK[[:space:]]+${rid}([^0-9]|$) ]]; then want=acked; fi
+      done
     done
     if [[ -n "$want" ]] && (($(rank "$want") > $(rank "$st"))); then transition "$rid" "$want" "$ev" "hive-ack" || rc=3; else echo "$rid $st (no worker reply shows it)"; fi
   done < <(awk -F'\t' -v p="$peer" -v OFS='\t' '$2 == p && ($3 == "queued" || $3 == "delivered" || $3 == "acked") { print $1, $3 }' "$ledger")
-  if [[ -z "$shown" && -n "$after" ]]; then shown=$after; fi
-  if [[ "$cur" =~ ^[0-9]+$ && -n "$shown" ]] && ((cur > shown)); then
-    jump=$((cur - shown))
+  if ((json)); then
+    # hive_get_session_messages: hasMore true means this page stopped short of the transcript.
+    ((more)) || return "$rc"
+    shown=${hi:-${after:-0}}
+    printf 'cursor-jump\t%s\tlatest=%s\tshown-through=%s\ta partial page (hasMore: true): read the rest with hive_get_session_messages {sessionId: "%s", after: %s} before acting on it\n' \
+      "$peer" "${latest:-?}" "$shown" "$session" "$shown"
+    return 6
+  fi
+  # hive_follow: the digest's own cursor first, else the one sent. No sequence, no count check.
+  since=${since:-$after}
+  if [[ -n "$since" ]]; then shown=$((since + count)); fi
+  if [[ "$cur" =~ ^[0-9]+$ && -n "$shown" ]] && ((cur > shown)); then jump=$((cur - shown)); fi
+  if ((jump > 0)); then
     printf 'cursor-jump\t%s\tafter=%s\tshown-through=%s\tthe digest skipped %s message(s): read them with hive_get_session_messages {sessionId: "%s", after: %s, limit: %s} before passing after=%s on\n' \
       "$peer" "$cur" "$shown" "$jump" "$session" "$shown" "$((jump > 20 ? 20 : jump))" "$cur"
+    return 6
+  fi
+  if ((more)); then
+    printf 'cursor-jump\t%s\tafter=%s\tshown-through=%s\tthe digest was cut short (more activity: call again): read the rest with hive_get_session_messages {sessionId: "%s", after: %s} before passing after=%s on\n' \
+      "$peer" "${cur:-?}" "${shown:-?}" "$session" "${shown:-<the last sequence you read>}" "${cur:-?}"
     return 6
   fi
   return "$rc"

@@ -1,0 +1,8 @@
+Relay steer test — session-w1
+[RUNNING] o/r · work/455-hive-relay · claude-sonnet-5-5 medium
+Since message 41:
+  you: Use the REST path. Reply "ACK r1" when you take this on and "DONE r1 <evidence: PR, comment or commit URL>" when it is finish…
+  worker: ACK r1, switching to the REST path.
+  tools: Bash ×2, Read ×1
+  worker: Running the tests.
+after=47

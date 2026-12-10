@@ -1,0 +1,9 @@
+{
+  "after": 3,
+  "hasMore": true,
+  "latestSequence": 120,
+  "messages": [
+    {"sequence": 4, "id": "msg-4", "role": "assistant", "content": "Starting.\nACK r1"},
+    {"sequence": 5, "id": "msg-5", "role": "assistant", "content": "Reading the log."}
+  ]
+}

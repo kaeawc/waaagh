@@ -1,8 +1,11 @@
 {
+  "after": 11,
+  "hasMore": false,
+  "latestSequence": 33,
   "messages": [
     {"sequence": 12, "id": "msg-12", "role": "user", "content": [{"type": "text", "text": "Rebase on main. Reply \"ACK r1\". [relay r1]"}]},
     {"sequence": 31, "id": "unconfirmed-msg-12", "role": "user", "content": [{"type": "text", "text": "Rebase on main. Reply \"ACK r1\". [relay r1]"}]},
-    {"sequence": 32, "id": "msg-32", "role": "assistant", "content": [{"type": "text", "text": "Saw r1; rebasing now."}]}
-  ],
-  "after": 32
+    {"sequence": 32, "id": "msg-32", "role": "assistant", "content": [{"type": "text", "text": "Saw r1; rebasing now."}]},
+    {"sequence": 33, "id": "msg-33", "role": "assistant", "content": null, "toolResult": "ACK r1 DONE r1 https://github.com/o/r/pull/9"}
+  ]
 }
