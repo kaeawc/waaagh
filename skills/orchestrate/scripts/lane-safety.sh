@@ -4271,7 +4271,7 @@ jq -cn --arg d "$decision" --arg r "$um" \
 # printed, and only by this process: the normal path ignores the signal before it prints the
 # worker's decision. Without a temp dir or a FIFO there is no watchdog, and the checks run inline.
 # WAAAGH_LANE_SAFETY_DEADLINE (1-6) shortens the deadline for tests.
-deadline=${WAAAGH_LANE_SAFETY_DEADLINE:-6}
+deadline=${WAAAGH_LANE_SAFETY_DEADLINE:-24}
 [[ "$deadline" =~ ^[1-6]$ ]] || deadline=6
 wd=""
 # An unwritable TMPDIR falls back to /tmp, so the deadline still holds.
