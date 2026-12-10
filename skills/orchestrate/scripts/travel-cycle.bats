@@ -18,7 +18,7 @@ setup() {
   stub() { printf '#!/usr/bin/env bash\necho "%s $*" >>"$FX/calls"\n%s\n' "$1" "$2" >"$S/$1"; chmod +x "$S/$1"; }
   stub main-health.sh 'exit "$(cat "$FX/main-rc" 2>/dev/null || echo 0)"'
   stub pr-ready.sh 'cat "$FX/rows" 2>/dev/null || true'
-  stub hold.sh 'cat "$FX/held" 2>/dev/null || true'
+  stub hold.sh 'case "$1" in list) cat "$FX/holds" 2>/dev/null || true ;; *) cat "$FX/held" 2>/dev/null || true ;; esac'
   stub open-blockers.sh 'n=${@: -1}; [ ! -f "$FX/blocked-$n" ] || { echo "$n BLOCKED by #1"; exit 3; }; echo "$n clear"'
   stub app-broker.sh 'echo dispatched'
   # review-ledger: latest from $FX/ledger-<pr> (a ledger row), inflight from $FX/inflight-<pr>.
@@ -145,4 +145,24 @@ calls() { [ -f "$FX/calls" ] || { echo 0; return; }; grep -cF -- "$1" "$FX/calls
   run cyc
   [ "$status" -eq 0 ]
   grep -q -- '^pr-ready.sh --repo o/r --ignore-check orchestrate/review$' "$FX/calls"
+}
+
+@test "a repaired PR held until review-ship is labelled for review; other holds are not" {
+  # pr-ready.sh shows a held PR as SKIP. A repair holds its PR until a review says ship, so the
+  # review must still be asked for, or the hold never lifts.
+  printf '40\tSKIP\t%s\tMERGEABLE\t8\thold ready-but-skipped\n41\tSKIP\t%s\tMERGEABLE\t8\thold ready-but-skipped\n42\tSKIP\t%s\tMERGEABLE\t2\thold\n' "$H40" "$B40" "$C40" >"$FX/rows"
+  pr 40; pr 41; pr 42
+  printf '40\n41\n42\n' >"$FX/held"
+  printf '40\treview-ship\t2026-11-21T00:00:00Z\t0\treview repairing\n41\towner\t2026-11-21T00:00:00Z\t0\tby hand\n42\treview-ship\t2026-11-21T00:00:00Z\t0\treview repairing\n' >"$FX/holds"
+  run cyc
+  [ "$status" -eq 0 ]
+  grep -qxF 'gh api -X POST repos/o/r/issues/40/labels -f labels[]=cloud-review' "$FX/calls"
+  [ "$(calls 'issues/41/labels')" -eq 0 ]          # held by hand: not ours to review past
+  [ "$(calls 'issues/42/labels')" -eq 0 ]          # held and not otherwise ready (checks failing)
+  [[ "$output" == *"pass merged=0 reviews=1 "* ]]
+  # Held PRs still never merge, even with App success at the head.
+  app_status "$H40" success
+  echo "x	40	ship	$H40	-" >"$FX/ledger-40"
+  run cyc
+  [ "$(calls 'app-broker.sh merge')" -eq 0 ]
 }
