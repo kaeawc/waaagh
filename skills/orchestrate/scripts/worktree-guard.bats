@@ -128,5 +128,5 @@ allowed() { [ "$status" -eq 0 ] && [ -z "$output" ]; }
   ROOT="$(cd "$SCRIPTS/../../.." && pwd)"
   jq -e '.hooks.PreToolUse[] | select(.matcher == "Bash") | .hooks[]
     | select(.type == "command" and .command == "${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/scripts/worktree-guard.sh" and .timeout <= 5)' "$ROOT/hooks/hooks.json" >/dev/null
-  jq -e '.hooks.PreToolUse[].hooks[] | select(.command | endswith("/lane-safety.sh"))' "$ROOT/hooks/hooks.json" >/dev/null
+  jq -e '.hooks.PreToolUse[].hooks[] | select(.command | endswith("/lane-safety-hook.sh"))' "$ROOT/hooks/hooks.json" >/dev/null
 }

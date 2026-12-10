@@ -7,7 +7,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/scripts/lane-safety.sh",
+            "command": "${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/scripts/lane-safety-hook.sh",
             "timeout": 10,
             "onFailure": "block"
           }

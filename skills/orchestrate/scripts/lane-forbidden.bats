@@ -360,7 +360,7 @@ done_() { [ -z "$FAILS" ] || { echo "$FAILS"; return 1; }; }
   grep -qF 'rev-parse --abbrev-ref' "$ROOT/skills/orchestrate/SKILL.md"
   grep -qF 'lane-forbidden' "$ROOT/skills/orchestrate/lane-safety.md"
   grep -qF 'status --short' "$ROOT/skills/orchestrate/lane-safety.md"
-  run jq -r '.hooks.PreToolUse[] | select(.hooks[].command | endswith("/lane-safety.sh")) | .matcher' "$ROOT/hooks/hooks.json"
+  run jq -r '.hooks.PreToolUse[] | select(.hooks[].command | endswith("/lane-safety-hook.sh")) | .matcher' "$ROOT/hooks/hooks.json"
   [ "$status" -eq 0 ]
   for t in Bash Edit Write MultiEdit NotebookEdit; do [[ "|$output|" == *"|$t|"* ]] || { echo "matcher lacks $t: $output"; return 1; }; done
 }
