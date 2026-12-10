@@ -179,8 +179,13 @@ done
 if [[ "$main" == green ]]; then
   while IFS=$'\t' read -r n verdict head _; do
     ((merged < merge_cap)) || break
-    [[ "$verdict" == READY && "$head" =~ ^[0-9a-f]{40}$ ]] || continue
+    # pr-ready.sh prints the head abbreviated (9 characters). The merge takes the full SHA, so read
+    # it from the PR and require it to extend the row's head: a head that moved since is no merge.
+    [[ "$verdict" == READY && "$head" =~ ^[0-9a-f]{7,40}$ ]] || continue
     grep -qx "$n" <<<"$held" && continue
+    full=$(read_json "repos/$repo/pulls/$n" | jq -r '.head.sha // empty' 2>/dev/null || true)
+    [[ "$full" =~ ^[0-9a-f]{40}$ && "$full" == "$head"* ]] || continue
+    head=$full
     [[ "$(app_state "$head")" == success ]] || continue
     [[ "$(orch_run review-ledger.sh latest --repo "$repo" --pr "$n" 2>/dev/null | cut -f3)" == ship ]] || continue
     [[ -z "$(orch_run review-ledger.sh inflight --repo "$repo" --pr "$n" 2>/dev/null)" ]] || continue
