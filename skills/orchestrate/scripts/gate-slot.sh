@@ -181,10 +181,16 @@ trap 'classes_release; slot_release "$slot" $$' EXIT
 # heavy_cargo WORDS...: succeeds when a word is cargo and its subcommand (the first word after it that
 # is not a +toolchain or a flag) is one that compiles (#450).
 heavy_cargo() {
-  local seen=0 w
+  local seen=0 w sub
   for w in "$@"; do
     if ((seen)); then
-      case "$w" in +* | -*) continue ;; build | test | nextest | clippy | doc | check) return 0 ;; *) return 1 ;; esac
+      case "$w" in +* | -*) continue ;; build | b | test | t | nextest | clippy | doc | check | c | bench | run | r) return 0 ;; *) return 1 ;; esac
+    fi
+    # A script word (`sh -c 'cargo test'`) is read by its words, as a gradle word is by its first.
+    if [[ "$w" == *' '* && "$(basename -- "${w%% *}")" == cargo ]]; then
+      read -r -a sub <<<"$w"
+      if heavy_cargo "${sub[@]}"; then return 0; fi
+      continue
     fi
     [[ "$(basename -- "${w%% *}")" != cargo ]] || seen=1
   done

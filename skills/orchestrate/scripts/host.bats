@@ -302,6 +302,20 @@ cargo_stub() {
   done
 }
 
+@test "cargo aliases and a cargo script word (sh -c 'cargo test') go to the heavy slot; sh -c 'cargo fmt' does not (#450 review)" {
+  cargo_stub
+  local sub
+  for sub in t b c r bench run; do
+    run gate -- cargo "$sub"
+    [[ "$output" == "heavy|"* ]]
+  done
+  run gate -- sh -c 'cargo test --all'
+  [ "$status" -eq 0 ]
+  [[ "$output" == "heavy|jobs="* ]]
+  run gate -- sh -c 'cargo fmt'
+  [[ "$output" == "gate|"* ]]
+}
+
 @test "CARGO_BUILD_JOBS is half the CPUs, at least 2; HEAVY_BUILD_CARGO_JOBS overrides; the caller's value is kept" {
   cargo_stub
   NCPU_STUB=16 run gate -- cargo build
