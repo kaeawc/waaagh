@@ -73,7 +73,8 @@ beat_age() {
   done
   [[ -z "$best" ]] || echo $(( $(date +%s) - best ))
 }
-lock_state() { orch_run device-lock.sh status --name travel --state-dir "$1" 2>/dev/null | head -1 || echo unknown; }
+# lock_state DIR: every holder status lists (host and per-device locks, #563), joined by "; ".
+lock_state() { orch_run device-lock.sh status --name travel --state-dir "$1" 2>/dev/null | paste -sd ';' - | sed 's/;/; /g' || echo unknown; }
 var_value() { gh variable get "$runner_var" --repo "$r" 2>/dev/null || echo "(unset)"; }
 
 for r in "${repos[@]}"; do

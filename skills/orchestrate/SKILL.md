@@ -172,7 +172,11 @@ engine's claims before dispatching, so that two engines never take the same issu
   push. (The PR doctor and supersede-evidence roles commit on their own branches, per their briefs.)
 - **A device belongs to one agent at a time.** Anything that drives an emulator, simulator or
   attached hardware first claims `"$SCRIPTS/device-lock.sh"` (memory may name a lock path shared
-  with scheduled routines). `claim` prints a token; release with `--token` (or `--name` once the
+  with scheduled routines). Locks are per device (#563): claim the devices you create with
+  `--device <id>` when you create them, and shared ones (goldens, a long-lived AVD) by name;
+  lanes on disjoint devices never block each other. `--host` (or no `--device`) locks the whole
+  host for a quiet-host measurement and is refused while any device claim is live; `status` lists
+  every holder. `claim` prints a token; release with `--token` (or `--name` once the
   holder PID is dead). From a short-lived subshell use `--no-pid`. Dead or reused-PID holders are
   reclaimable; `--state-dir`/`ORCHESTRATE_DEVICE_LOCK_DIR` work outside a repo. Never run
   concurrent whole-suite sweeps on one host.

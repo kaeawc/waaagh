@@ -77,6 +77,14 @@ store_file() { git -C "$T/store" show "origin/main:o__r/$1" 2>/dev/null; }
   [ ! -f "$SD/TRAVELING" ]
 }
 
+@test "enter refuses a live device lock listed after a stale one (per-device locks, #563)" {
+  printf 'held name=old pid=1 age=5 live=no\nheld name=lane pid=1 age=5 live=yes devices=emulator-5554\n' >"$FX/lock"
+  run tr_ enter --app-id 1 --apply
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"a live device lock is held (held name=old pid=1 age=5 live=no; held name=lane"* ]]
+  [ ! -f "$SD/TRAVELING" ]
+}
+
 @test "exit refuses a cloud run's live lease, then takes the campaign back and restores the host" {
   echo true >"$FX/var-POOLS"
   tr_ enter --app-id 1 --runner-var POOLS --apply >/dev/null

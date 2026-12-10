@@ -349,6 +349,10 @@ build overlapped. The lane count is the wrong unit; booted devices and boots per
 - **One booted device per lane.** A matrix over runtimes or devices runs them one at a time,
   shutting each down before booting the next. `boot-slot.sh` says so when the lane's own worktree
   already has a device booted.
+- **Device locks are per device** (`device-lock.sh claim --device <id>`, #563): a lane claims each
+  device it creates at creation and a shared device by name, so lanes on their own devices never
+  wait on one another. Only a whole-host measurement claims `--host`; it is refused until no
+  device claim is live, so run it on a drained host.
 - **The gate is in the lane's brief**, not left to the orchestrator noticing a spike
   (`roles/verification.md`, `roles/verify-batch.md`).
 - **On a spike, pause lanes; do not abort them.** Message the running device lanes to stop

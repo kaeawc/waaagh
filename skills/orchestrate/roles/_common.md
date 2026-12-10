@@ -28,8 +28,9 @@
    Work only in the checkout or worktree your prompt names. `{{FORBIDDEN}}` is the orchestrator's
    own checkout: you may start there, but never edit, check out, pull, commit, stash or build in it;
    your first write is in your own worktree (the lane-safety hook refuses the rest, #218). Never touch another lane's worktree,
-   never share a device, and never run two whole-suite test sweeps at once. Claim a device with
-   its serial or UDID (`device-lock.sh claim ... --device <id>`), and before any `adb` or `simctl`
+   never share a device, and never run two whole-suite test sweeps at once. Claim each device you
+   create per device when you create it, by its serial or UDID (`device-lock.sh claim ... --device
+   <id>`), and a shared device (a golden, a long-lived AVD) by its name; before any `adb` or `simctl`
    command run `{{SCRIPTS}}/device-lock.sh check --name <you> --device <id>` (plus `--avd <suffix>`
    or `--simulator`); exit 4 means it is not yours: stop and report.
 7. Merging and pushing need authority your brief quotes from the user. Without it, hand back
