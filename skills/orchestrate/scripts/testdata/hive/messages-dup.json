@@ -1,0 +1,8 @@
+{
+  "messages": [
+    {"sequence": 12, "id": "msg-12", "role": "user", "content": [{"type": "text", "text": "Rebase on main. Reply \"ACK r1\". [relay r1]"}]},
+    {"sequence": 31, "id": "unconfirmed-msg-12", "role": "user", "content": [{"type": "text", "text": "Rebase on main. Reply \"ACK r1\". [relay r1]"}]},
+    {"sequence": 32, "id": "msg-32", "role": "assistant", "content": [{"type": "text", "text": "Saw r1; rebasing now."}]}
+  ],
+  "after": 32
+}

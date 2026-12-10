@@ -109,6 +109,12 @@ when the user asks for that.
   message as delivered only when the worker's reply shows it, and report it to the user as
   "queued" until then. If no reply, resend once with a short "same as before; ignore duplicates"
   note, and tell the user it may be stuck rather than sending more.
+- **Track each send in the relay ledger** (`../orchestrate/scripts/relay.sh`, peer `hive:<session>`;
+  `../orchestrate/session-topology.md`): `send --hive S --intent steer|queue --state <its state>`
+  prints the `hive_message_session` call to make; `hive-ack --session S --follow <saved answer>`
+  after each follow; `check` names messages past their window (`resend-once`, then `resent-once:
+  tell the owner`); `resend --id` is the one resend. Before `hive_resume_session`, `hive-guard
+  resume --state S`; on a launch 409, `hive-guard launch --conflict <answer>`.
 - Write messages self-contained: what you need, what to send back, which branch and commit. Say
   who it comes from; don't claim the user approved anything they didn't. Batch what you have for
   one worker into one message per poll.

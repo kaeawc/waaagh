@@ -1,0 +1,11 @@
+{
+  "session": "session-w1",
+  "state": "running",
+  "branch": "work/455-hive-relay",
+  "after": 44,
+  "digest": [
+    {"seq": 42, "role": "user", "id": "msg-42", "text": "Use the REST path.\n\nReply \"ACK r1\" when you take this on and \"DONE r1 <evidence: PR, comment or commit URL>\" when it is finished. [relay r1]"},
+    {"seq": 43, "role": "assistant", "text": "Got the steer.\nACK r1, switching to the REST path."},
+    {"seq": 44, "role": "assistant", "text": "Running the tests."}
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "session": "session-w3",
+  "state": "running",
+  "after": 60,
+  "digest": [
+    {"seq": 50, "role": "assistant", "text": "Reading the failing job log."},
+    {"seq": 51, "role": "assistant", "text": "more activity: call again"}
+  ]
+}
