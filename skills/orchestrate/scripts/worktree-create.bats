@@ -419,18 +419,135 @@ remove() { printf '{"hook_event_name":"WorktreeRemove","cwd":"%s","worktree_path
 
 @test "a create that loses the branch race waits for the winner's tree and reuses it (#611)" {
   # Widen the window git leaves between making worktree-<name> and registering the tree: a `git`
-  # first in GIT_EXEC_PATH slows the `git branch` that `worktree add -b` runs, after it succeeds.
+  # first on PATH slows the `git branch` the hook runs to make worktree-<name>, after it succeeds.
   # Unlocked, each loser's add fails on the existing branch, finds no tree to reuse and prints nothing.
   local real
   real=$(git --exec-path)
   mkdir -p "$T/xp"
-  printf '#!/bin/bash\nexport GIT_EXEC_PATH=%q\nif [[ "$1" == branch ]]; then sleep 0.5; "$GIT_EXEC_PATH/git" "$@" || exit; sleep 2; exit 0; fi\nexec "$GIT_EXEC_PATH/git" "$@"\n' "$real" >"$T/xp/git"
+  printf '#!/bin/bash\nexport GIT_EXEC_PATH=%q\nif [[ "$1" == branch || "$3" == branch ]]; then sleep 0.5; "$GIT_EXEC_PATH/git" "$@" || exit; sleep 2; exit 0; fi\nexec "$GIT_EXEC_PATH/git" "$@"\n' "$real" >"$T/xp/git"
   chmod +x "$T/xp/git"
-  for k in 1 2 3; do GIT_EXEC_PATH=$T/xp create slow >"$T/out$k" 2>/dev/null & done
+  for k in 1 2 3; do PATH=$T/xp:$PATH create slow >"$T/out$k" 2>/dev/null & done
   wait
   for k in 1 2 3; do [ "$(cat "$T/out$k")" = "$R/slow" ]; done
   [ "$(git -C "$R/slow" symbolic-ref --short HEAD)" = worktree-slow ]
   [ ! -L "$(git -C "$M" rev-parse --path-format=absolute --git-common-dir)/waaagh-worktree-create.slow.lock" ]
+}
+
+# slow_branch: $T/xp/git, a `git` first on PATH whose `git branch` (the hook's own, via PATH)
+# waits $1 s first, to hold two creates in the same window.
+slow_branch() {
+  local real
+  real=$(git --exec-path)
+  mkdir -p "$T/xp"
+  printf '#!/bin/bash\nexport GIT_EXEC_PATH=%q\nif [[ "$1" == branch || "$3" == branch ]]; then sleep %s; fi\nexec "$GIT_EXEC_PATH/git" "$@"\n' "$real" "$1" >"$T/xp/git"
+  chmod +x "$T/xp/git"
+}
+
+@test "a -N fallback and a create of that literal -N name at once both succeed, apart (#614)" {
+  # Path `a` is taken, so create a falls back to a-2, the path a create of the name a-2 wants.
+  # Unlocked, one add fails on the other's index.lock, and the failed add removes the other's tree.
+  mkdir -p "$R/a"; echo stray >"$R/a/file"
+  slow_branch 2
+  PATH=$T/xp:$PATH create a >"$T/outa" 2>"$T/erra" & local pa=$!
+  PATH=$T/xp:$PATH create a-2 >"$T/outb" 2>"$T/errb" & local pb=$!
+  local ra=0 rb=0
+  wait "$pa" || ra=$?
+  wait "$pb" || rb=$?
+  [ "$ra" -eq 0 ]
+  [ "$rb" -eq 0 ]
+  [ -n "$(cat "$T/outa")" ]
+  [ "$(cat "$T/outa")" != "$(cat "$T/outb")" ]
+  [ "$(git -C "$(cat "$T/outa")" symbolic-ref --short HEAD)" = worktree-a ]
+  [ "$(git -C "$(cat "$T/outb")" symbolic-ref --short HEAD)" = worktree-a-2 ]
+  [ "$(git -C "$M" branch --list 'worktree-*' --format='%(refname:short)' | sort | tr '\n' ' ')" = "worktree-a worktree-a-2 " ]
+  [ "$(cat "$R/a/file")" = stray ]
+  [ -z "$(find "$(git -C "$M" rev-parse --path-format=absolute --git-common-dir)" -maxdepth 1 -name 'waaagh-worktree-create.*')" ]
+}
+
+@test "a -N fallback never deadlocks against a create of its own -N name, and leaves no lock (#614)" {
+  mkdir -p "$R/a"; echo stray >"$R/a/file"
+  slow_branch 2
+  PATH=$T/xp:$PATH create a-2 >"$T/outb" 2>/dev/null & local pb=$!
+  sleep 0.5
+  SECONDS=0
+  PATH=$T/xp:$PATH create a >"$T/outa" 2>/dev/null & local pa=$!
+  local ra=0 rb=0
+  wait "$pa" || ra=$?
+  wait "$pb" || rb=$?
+  [ "$ra" -eq 0 ]
+  [ "$rb" -eq 0 ]
+  [ "$SECONDS" -lt 30 ]
+  [ "$(cat "$T/outb")" = "$R/a-2" ]
+  [ "$(cat "$T/outa")" = "$R/a-3" ]
+  [ -z "$(find "$(git -C "$M" rev-parse --path-format=absolute --git-common-dir)" -maxdepth 1 -name 'waaagh-worktree-create.*')" ]
+}
+
+# take_a2 MODE: $T/xp/git, a `git` first on PATH that, once, lets another actor take
+# $R/a-2 (a stray file in it, so the add there fails). MODE worktree: just before the hook's
+# `worktree add` of a-2. MODE branch: just before its `git branch`, and that actor also makes
+# worktree-a at the base with a description config.
+take_a2() {
+  local real
+  real=$(git --exec-path)
+  mkdir -p "$T/xp"
+  cat >"$T/xp/git" <<EOF
+#!/bin/bash
+export GIT_EXEC_PATH=$real
+take() { : >"$T/xp/done"; mkdir -p "$R/a-2"; echo other >"$R/a-2/file"; }
+if [[ ! -e "$T/xp/done" && "$1" == worktree && "\$3" == worktree && "\$4" == add && "\$5" == "$R/a-2" ]]; then take; fi
+if [[ ! -e "$T/xp/done" && "$1" == branch && "\$3" == branch ]]; then
+  take
+  "\$GIT_EXEC_PATH/git" -C "$M" branch worktree-a "$(git -C "$M" rev-parse origin/HEAD)"
+  "\$GIT_EXEC_PATH/git" -C "$M" config branch.worktree-a.description kept
+fi
+exec "\$GIT_EXEC_PATH/git" "\$@"
+EOF
+  chmod +x "$T/xp/git"
+}
+
+@test "a -N fallback whose add loses the path to another actor retries at the next -N (#614)" {
+  mkdir -p "$R/a"; echo stray >"$R/a/file"
+  take_a2 worktree
+  PATH=$T/xp:$PATH run --separate-stderr create a
+  [ "$status" -eq 0 ]
+  [ "$output" = "$R/a-3" ]
+  [ "$(git -C "$R/a-3" symbolic-ref --short HEAD)" = worktree-a ]
+  [ "$(cat "$R/a-2/file")" = other ]
+  [ -z "$(find "$(git -C "$M" rev-parse --path-format=absolute --git-common-dir)" -maxdepth 1 -name 'waaagh-worktree-create.*')" ]
+}
+
+@test "a worktree-<name> branch another actor made is kept when the -N retry runs (#614)" {
+  mkdir -p "$R/a"; echo stray >"$R/a/file"
+  take_a2 branch
+  PATH=$T/xp:$PATH run --separate-stderr create a
+  [ "$status" -eq 0 ]
+  [ "$output" = "$R/a-3" ]
+  [ "$(git -C "$R/a-3" symbolic-ref --short HEAD)" = worktree-a ]
+  [ "$(git -C "$M" config branch.worktree-a.description)" = kept ]
+  [ -z "$(find "$(git -C "$M" rev-parse --path-format=absolute --git-common-dir)" -maxdepth 1 -name 'waaagh-worktree-create.*')" ]
+}
+
+@test "a 160-character name and its -N take two different locks (#614)" {
+  local name ra=0
+  name=$(printf 'x%.0s' $(seq 1 160))
+  mkdir -p "$R/$name"; echo stray >"$R/$name/file"
+  slow_branch 3
+  PATH=$T/xp:$PATH create "$name" >"$T/outa" 2>/dev/null & local pa=$!
+  sleep 1.5
+  [ "$(find "$(git -C "$M" rev-parse --path-format=absolute --git-common-dir)" -maxdepth 1 -name 'waaagh-worktree-create.*' | wc -l | tr -d ' ')" = 2 ]
+  wait "$pa" || ra=$?
+  [ "$ra" -eq 0 ]
+  [ "$(cat "$T/outa")" = "$R/$name-2" ]
+  [ -z "$(find "$(git -C "$M" rev-parse --path-format=absolute --git-common-dir)" -maxdepth 1 -name 'waaagh-worktree-create.*')" ]
+}
+
+@test "a single create whose path is taken still gets -2 (#614)" {
+  mkdir -p "$R/a"; echo stray >"$R/a/file"
+  run --separate-stderr create a
+  [ "$status" -eq 0 ]
+  [ "$output" = "$R/a-2" ]
+  [ "$(git -C "$R/a-2" symbolic-ref --short HEAD)" = worktree-a ]
+  [ "$(git -C "$M" branch --list 'worktree-*' --format='%(refname:short)')" = worktree-a ]
 }
 
 @test "a lock left by a create that is gone is taken over" {
@@ -490,14 +607,14 @@ remove() { printf '{"hook_event_name":"WorktreeRemove","cwd":"%s","worktree_path
 }
 
 @test "creates of different names do not wait on each other" {
-  # Each create's `git branch` (run by `worktree add -b`) is slowed to 3 s; three in turn take 9 s.
+  # Each create's `git branch` (the hook's own, via PATH) is slowed to 3 s; three in turn take 9 s.
   local real k
   real=$(git --exec-path)
   mkdir -p "$T/xp"
-  printf '#!/bin/bash\nexport GIT_EXEC_PATH=%q\nif [[ "$1" == branch ]]; then sleep 3; fi\nexec "$GIT_EXEC_PATH/git" "$@"\n' "$real" >"$T/xp/git"
+  printf '#!/bin/bash\nexport GIT_EXEC_PATH=%q\nif [[ "$1" == branch || "$3" == branch ]]; then sleep 3; fi\nexec "$GIT_EXEC_PATH/git" "$@"\n' "$real" >"$T/xp/git"
   chmod +x "$T/xp/git"
   SECONDS=0
-  for k in 1 2 3; do GIT_EXEC_PATH=$T/xp create "par$k" >"$T/out$k" 2>/dev/null & done
+  for k in 1 2 3; do PATH=$T/xp:$PATH create "par$k" >"$T/out$k" 2>/dev/null & done
   wait
   local took=$SECONDS
   for k in 1 2 3; do [ "$(cat "$T/out$k")" = "$R/par$k" ]; done

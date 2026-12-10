@@ -316,11 +316,23 @@ reuse_own() {
 # Nothing about the lock fails a create (this hook never fails where Claude Code's default would
 # succeed): after about a minute of waiting on a live owner, or when no lock can be made at all, the
 # create goes ahead without it, with a note on stderr.
-lock_key=${folder//[^A-Za-z0-9._+-]/_}
-lock=$common/waaagh-worktree-create.${lock_key:0:150}.lock
+# lock_path FOLDER: the lock of a create whose directory name is FOLDER.
+lock_path() {
+  local k=${1//[^A-Za-z0-9._+-]/_} h
+  # A long name is cut and tagged with a checksum of the whole of it, so a name and its -N never share a key.
+  if ((${#k} > 120)); then h=$(printf '%s' "$1" | cksum) && k=${k:0:100}.${h// /-}; fi
+  printf '%s\n' "$common/waaagh-worktree-create.$k.lock"
+}
+lock=$(lock_path "$folder")
+held_locks=()   # every lock this create holds; all are released on exit
 lock_note() { echo "worktree-create.sh create: $*: going ahead without the lock" >&2; }
 lock_owner() { readlink "$lock" 2>/dev/null || true; }
-unlock() { if [[ "$(lock_owner)" == "$$" ]]; then rm -f "$lock" 2>/dev/null || true; fi; }
+unlock() {
+  local l
+  for l in ${held_locks[@]+"${held_locks[@]}"}; do
+    if [[ "$(readlink "$l" 2>/dev/null || true)" == "$$" ]]; then rm -f "$l" 2>/dev/null || true; fi
+  done
+}
 # lock_age: seconds since the lock (the link itself, not its target) was made; nothing when unknown.
 lock_age() {
   local m now
@@ -346,12 +358,12 @@ take_lock() {
     # Held only when the lock now names this create: onto a directory `ln` makes the link inside it
     # (and so is not tried on one, which would also make it look new).
     if ! [[ -d "$lock" && ! -L "$lock" ]] && ln -sn "$$" "$lock" 2>/dev/null; then
-      if [[ "$(lock_owner)" == "$$" ]]; then trap unlock EXIT; return 0; fi
+      if [[ "$(lock_owner)" == "$$" ]]; then held_locks+=("$lock"); trap unlock EXIT; return 0; fi
       rm -f "$lock/$$" 2>/dev/null || true
     fi
     owner=$(lock_owner)
     # Put back by another create's takeover after this one's check: it is this create's lock.
-    if [[ "$owner" == "$$" ]]; then trap unlock EXIT; return 0; fi
+    if [[ "$owner" == "$$" ]]; then held_locks+=("$lock"); trap unlock EXIT; return 0; fi
     if [[ "$owner" =~ ^[0-9]+$ ]]; then
       fails=0 orphan=0
       if ! kill -0 "$owner" 2>/dev/null; then take_over "$owner"; continue; fi
@@ -396,14 +408,42 @@ fi
 free() { [[ ! -e "$1" && ! -L "$1" ]] && ! path_state "$top" "$1" >/dev/null; }
 # Taken by something else (a lane in the shared root, a stray directory, any registration):
 # never touch it, use the first free <path>-N instead.
-if ! free "$dest"; then
-  n=2
-  until free "$dest-$n"; do
+# pick_free FROM: set n and dest to the first free $dest0-N from N=FROM.
+pick_free() {
+  n=$1
+  until free "$dest0-$n"; do
     n=$((n + 1))
-    ((n <= 100)) || die "$dest and $dest-2 .. $dest-100 are all taken: pick another name"
+    ((n <= 100)) || die "$dest0 and $dest0-2 .. $dest0-100 are all taken: pick another name"
   done
-  echo "worktree-create.sh create: $dest is taken by something else: using $dest-$n" >&2
-  dest=$dest-$n
+  dest=$dest0-$n
+}
+# lock_dest: take the lock of the -N destination's folder name, the one a create of that literal
+# name holds (#614). Names only get longer down a chain (a, then a-2, then a-2-2), so two creates
+# never wait on each other in a circle; a lock that cannot be had is a note, as for the own lock.
+# The own lock stays held; the destination's is let go (drop_dest) before the next -N.
+dest_lock=""
+lock_dest() {
+  local own=$lock
+  lock=$(lock_path "$folder-$n"); dest_lock=$lock
+  take_lock || lock_note "the lock failed"
+  lock=$own
+}
+drop_dest() {
+  if [[ -n "$dest_lock" && "$(readlink "$dest_lock" 2>/dev/null || true)" == "$$" ]]; then rm -f "$dest_lock" 2>/dev/null || true; fi
+  dest_lock=""
+}
+dest0=$dest fallback=no n=2
+if ! free "$dest0"; then
+  fallback=yes
+  # Under the destination's lock a create of that name is done or not begun: look again.
+  for ((try = 0; try < 100; try++)); do
+    pick_free "$n"
+    lock_dest
+    if free "$dest"; then break; fi
+    drop_dest
+    n=$((n + 1))
+  done
+  echo "worktree-create.sh create: $dest0 is taken by something else: using $dest" >&2
 fi
 
 # worktree.baseRef: the first settings file that sets it, most specific first.
@@ -418,13 +458,30 @@ if [[ "$base_ref" != head ]] && base=$(git -C "$top" rev-parse --verify --quiet 
 fi
 
 mkdir -p "${dest%/*}"
-ok=yes
-if git -C "$top" show-ref --verify --quiet "refs/heads/$branch"; then
-  # The branch outlived its worktree (a kept branch): check it out again at its old tip.
+# add_tree: add the worktree at the destination; made=yes only when this call's own `git branch`
+# made worktree-<name> (it fails on a branch that exists, so a branch someone else made is never ours).
+add_tree() {
+  ok=yes made=no
+  if ! git -C "$top" show-ref --verify --quiet "refs/heads/$branch" && git -C "$top" branch "$branch" "$base" >&2; then made=yes; fi
+  # A kept branch is checked out again at its old tip.
   git -C "$top" worktree add "$dest" "$branch" >&2 || ok=no
-else
-  git -C "$top" worktree add -b "$branch" "$dest" "$base" >&2 || ok=no
-fi
+}
+add_tree
+# A -N fallback whose add failed because another create now has that destination (#614): take the
+# next free -N, up to 3 times. The branch this create made is dropped first when nothing has it
+# checked out and it is still at the commit it was made at; one anyone else made or moved stays.
+retries=0
+while [[ "$ok" == no && "$fallback" == yes && "$retries" -lt 3 ]] && ! free "$dest"; do
+  if [[ "$made" == yes && "$(git -C "$top" rev-parse --verify --quiet "refs/heads/$branch" || true)" == "$(git -C "$top" rev-parse "$base")" ]] && ! grep -q "	refs/heads/$branch	" < <(worktrees "$top"); then
+    git -C "$top" branch -D "$branch" >/dev/null 2>&1 || true
+  fi
+  retries=$((retries + 1))
+  drop_dest
+  n=$((n + 1))
+  pick_free "$n"
+  lock_dest
+  add_tree
+done
 if [[ "$ok" == no ]]; then
   # A concurrent create of the same name may have won: reuse its tree.
   reuse_own
