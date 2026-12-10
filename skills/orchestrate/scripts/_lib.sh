@@ -44,7 +44,7 @@ orch_run() {
 # descended from the one started here are signalled. CMD must be a program, not a shell function.
 # Output goes where the caller sends it.
 orch_timeout() {
-  local secs=$1 pid wd rc=0
+  local secs=$1 pid wd rc=0 wdrc
   shift
   "$@" &
   pid=$!
@@ -62,14 +62,21 @@ orch_timeout() {
     sleep "$secs" &
     s=$!
     wait "$s"
-    trap 'exit 0' TERM
+    # Fired: ignore the parent's stop request so the kill below finishes, and exit 124 to say so.
+    trap '' TERM
+    # CMD already ended on its own just before the limit: its own status stands (#585 review).
+    kill -0 "$pid" 2>/dev/null || exit 0
     _orch_kill_tree "$pid"
+    exit 124
   } >/dev/null 2>&1 &
   wd=$!
   wait "$pid" 2>/dev/null || rc=$?
   _orch_kill_tree "$wd"
-  wait "$wd" 2>/dev/null || true
-  if ((rc == 143)); then return 124; fi
+  # The watchdog's status is the record of the timeout: CMD's own status is not, because a child
+  # of CMD that dies first (ssh under git) can make CMD exit 128 before its own SIGTERM lands (#585).
+  wdrc=0
+  wait "$wd" 2>/dev/null || wdrc=$?
+  if ((rc == 143 || (wdrc == 124 && rc != 0))); then return 124; fi
   return "$rc"
 }
 # _orch_kill_tree PID: SIGTERM PID and all its descendants (root last, so none is reparented first).
