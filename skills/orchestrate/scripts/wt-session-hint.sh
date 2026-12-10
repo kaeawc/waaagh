@@ -14,7 +14,9 @@
 #   pushed ones when the report was made with --pr-closed (every PR for the branch merged or
 #   closed); M counts `likely merged` rows. A repository with no linked worktrees is skipped.
 # Report: <state root>/wt-reports/<repo dir name>-<cksum of the common dir>.tsv, first line
-#   "# wt-cleanup report at=<epoch> pr-closed=yes|no repo-dir=<dir>", then wt-cleanup.sh's rows.
+#   "# wt-cleanup report at=<epoch> pr-closed=yes|no fetch=ok|failed|skipped repo-dir=<dir>", then
+#   wt-cleanup.sh's rows. fetch=failed (a failed or timed-out fetch, #539): the rows come from local
+#   refs and the hint says the merged counts may be stale; a report with no fetch= field is as before.
 #   <state root> is ORCHESTRATE_STATE_DIR, else ~/.claude/orchestrate. One refresh at a time per
 #   report (a mkdir lock, taken over after an hour).
 # Env: ORCHESTRATE_WT_REPORT_TTL (seconds, default 43200 = 12h), ORCHESTRATE_WT_REPORT_FETCH=0
@@ -53,10 +55,12 @@ if [[ "${1:-}" == --refresh ]]; then
   trap 'rm -f "$tmp" "$tmp.rows"; rm -rf "$lock"' EXIT
   # Out of every worktree first: a refresh working inside one would keep that tree "busy".
   cd "$common" || exit 0
+  # A failed or timed-out fetch (#539) still gets a report, from the local refs, marked fetch=failed.
+  fetch=skipped
   if [[ "${ORCHESTRATE_WT_REPORT_FETCH:-1}" != 0 ]]; then
     # shellcheck source=_lib.sh
     source "$here/_lib.sh" || exit 0
-    orch_git_net -C "$dir" fetch -q origin </dev/null >/dev/null 2>&1 || true
+    orch_git_net -C "$dir" fetch -q origin </dev/null >/dev/null 2>&1 && fetch=ok || fetch=failed
   fi
   # --pr-closed when the repository can be told (one gh read per otherwise-removable tree), else
   # the local proofs only. Through orch_run, so a test can stub wt-cleanup.sh (#233).
@@ -71,7 +75,7 @@ if [[ "${1:-}" == --refresh ]]; then
     orch_run wt-cleanup.sh --repo-dir "$dir" >"$tmp.rows" 2>/dev/null && rc=0 || rc=$?
   fi
   if ((rc == 0 || rc == 3)); then
-    { printf '# wt-cleanup report at=%s pr-closed=%s repo-dir=%s\n' "$now" "$pr" "$dir"; cat "$tmp.rows"; } >"$tmp" && mv -f "$tmp" "$report"
+    { printf '# wt-cleanup report at=%s pr-closed=%s fetch=%s repo-dir=%s\n' "$now" "$pr" "$fetch" "$dir"; cat "$tmp.rows"; } >"$tmp" && mv -f "$tmp" "$report"
   fi
   rm -f "$tmp.rows"
   exit 0
@@ -83,13 +87,15 @@ common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || e
 report=$(report_path "$common")
 
 # Fresh: print the summary. Missing or stale: refresh in the background, say nothing now.
-fresh=no at="" pr=no merged=0 likely=0 main_dir=""
+fresh=no at="" pr=no fetch="" merged=0 likely=0 main_dir=""
 if [[ -f "$report" ]]; then
   while IFS=$'\t' read -r verdict _ reason; do
     case "$verdict" in
       "# wt-cleanup report "*)
         at=${verdict#* at=}; at=${at%% *}
         pr=${verdict#* pr-closed=}; pr=${pr%% *}
+        fetch=""
+        case "${verdict%% repo-dir=*}" in *" fetch=failed"*) fetch=failed ;; esac
         main_dir=${verdict#* repo-dir=} ;;   # last: it may hold spaces
       remove)
         case "$reason" in
@@ -105,8 +111,10 @@ fi
 if [[ "$fresh" == yes ]]; then
   if ((merged + likely > 0)); then
     repo_name=${common%/.git}; repo_name=${repo_name##*/}
-    printf 'waaagh: %s merged, %s likely merged worktrees in %s - review with %s/wt-cleanup.sh --repo-dir %s (dry run; removing needs --apply after the owner agrees)\n' \
-      "$merged" "$likely" "$repo_name" "$here" "${main_dir:-.}"
+    stale=""
+    [[ "$fetch" != failed ]] || stale="; the last fetch failed, so the merged counts may be stale"
+    printf 'waaagh: %s merged, %s likely merged worktrees in %s - review with %s/wt-cleanup.sh --repo-dir %s (dry run; removing needs --apply after the owner agrees%s)\n' \
+      "$merged" "$likely" "$repo_name" "$here" "${main_dir:-.}" "$stale"
   fi
   exit 0
 fi
