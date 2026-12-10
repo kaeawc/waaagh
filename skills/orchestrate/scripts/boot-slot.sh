@@ -27,8 +27,8 @@
 #                  claim with no --device; #616) is held by someone else, as `device-lock.sh status
 #                  --host` reads it (the same lock path: ORCHESTRATE_DEVICE_LOCK_DIR, else this
 #                  checkout's repo). The claim is the caller's own, and the boot goes on, when its
-#                  name is WHO, its token is $ORCHESTRATE_DEVICE_LOCK_TOKEN, or its holder PID is
-#                  this script or one of its ancestors. A boot waiting on another's claim does not
+#                  name is WHO or its token is $ORCHESTRATE_DEVICE_LOCK_TOKEN (never by holder PID:
+#                  sibling lanes share one claude ancestor). A boot waiting on another's claim does not
 #                  hold the boot slot, so the claim holder's own boot gets it. When that status
 #                  cannot be read, it says so and gates on the load alone.
 # CMD is the boot itself (`xcrun simctl boot <udid>`, an emulator start script), not the test run
@@ -98,24 +98,12 @@ over_limit() {
   if [[ -n "${recent:-}" ]] && ((recent >= max_boots)); then echo "recent boots to settle ($recent in ${window}s, max $max_boots)"; return 0; fi
   return 1
 }
-lock_token=${ORCHESTRATE_DEVICE_LOCK_TOKEN:-} ancestor_of="" ancestor=no
-# is_ancestor PID: 0 when PID is this script or one of its ancestors (the PPID chain, at most 64
-# steps); the answer is kept for the last PID asked.
-is_ancestor() {
-  local p=$$ i
-  if [[ "$1" == "$ancestor_of" ]]; then [[ "$ancestor" == yes ]]; return; fi
-  ancestor_of=$1 ancestor=no
-  for ((i = 0; i < 64; i++)); do
-    if [[ "$p" == "$1" ]]; then ancestor=yes; return 0; fi
-    p=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ' || true)
-    [[ "$p" =~ ^[0-9]+$ ]] && ((p > 1)) || return 1
-  done
-  return 1
-}
+lock_token=${ORCHESTRATE_DEVICE_LOCK_TOKEN:-}
 # host_claimed: prints why and returns 0 while someone else holds a live whole-host device lock.
-# The caller's own claim (by name, token or holder PID) does not hold its boots.
+# The caller's own claim (by name or token) does not hold its boots. Not by holder PID: lanes are
+# subagents of one claude process, so a shared ancestor would make every lane's claim its own.
 host_claimed() {
-  local st who hpid
+  local st who
   if ! st=$(orch_run device-lock.sh status --host ${lock_token:+--token "$lock_token"} 2>/dev/null); then
     echo "boot-slot: device-lock.sh status --host failed; not gating on a whole-host claim" >&2; return 1
   fi
@@ -123,8 +111,6 @@ host_claimed() {
   [[ "$st" != *" own=yes" ]] || return 1
   who=${st#held name=}; who=${who%% pid=*}
   [[ "$who" != "$lock_name" ]] || return 1
-  hpid=${st#* pid=}; hpid=${hpid%% *}
-  if [[ "$hpid" =~ ^[0-9]+$ ]] && ((hpid > 1)) && is_ancestor "$hpid"; then return 1; fi
   echo "the whole-host device claim of $who to end (device-lock.sh claim --host)"
 }
 # wait_for WHY [TIMEOUT-TEXT]: says WHY once, sleeps a poll; exit 75 once --wait has passed.

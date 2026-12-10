@@ -169,8 +169,8 @@ teardown() { release a; release b; }
 
 @test "a boot waits while another name holds the whole host (device-lock.sh --host), not for its own claim (#616)" {
   DL="$SCRIPTS/device-lock.sh"
-  # --no-pid: a holder PID that is this test's shell would make the claim the boot's own (an ancestor).
-  "$DL" claim --name measure --no-pid --host >/dev/null
+  # Held by this test's shell, an ancestor of the boot: a sibling lane under one claude process.
+  "$DL" claim --name measure --pid $$ --host >/dev/null
   run boot --wait 0 -- bash -c 'echo booted'
   [ "$status" -eq 75 ]
   [[ "$output" == *"still waiting for the whole-host device claim of measure to end (device-lock.sh claim --host) after 0s"* ]]
@@ -206,14 +206,17 @@ teardown() { release a; release b; }
   [[ "$output" == *"device-lock.sh status --host failed; not gating on a whole-host claim"* ]]
 }
 
-@test "a caller's own host claim never holds its boot: by holder PID (an ancestor) or by token (#616)" {
+@test "a caller's own host claim never holds its boot: by name or by token, never by holder PID (#616)" {
   DL="$SCRIPTS/device-lock.sh"
-  # The briefs' flow: a bare claim (a host claim) held by this shell, no --lock-name, then a boot
-  # from a child of it.
+  # The briefs' flow: a bare claim (a host claim) held by this shell, then a boot that names it.
+  # Without the name the boot waits: a shared ancestor (one claude process) is not ownership.
   "$DL" claim --name verify-x --pid $$ >/dev/null
-  run boot --wait 0 -- bash -c 'echo booted'
+  run boot --wait 0 --lock-name verify-x -- bash -c 'echo booted'
   [ "$status" -eq 0 ]
   [ "$output" = booted ]
+  run boot --wait 0 --lock-name lane-b -- bash -c 'echo booted'
+  [ "$status" -eq 75 ]
+  [[ "$output" == *"the whole-host device claim of verify-x to end"* ]]
   "$DL" release --name verify-x >/dev/null
   # A claim with no holder PID is the caller's own by its token, not by any other token.
   t=$("$DL" claim --name verify-y --no-pid | sed -n 's/^token //p')
