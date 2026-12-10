@@ -137,3 +137,31 @@ rm -rf \$L" "path built from a variable"
   expect ask "L=$LANE/x; env sh -c 'L=/'; rm -rf \$L" "path built from a variable"
   done_
 }
+
+@test "pins: a builtin that reads a variable name back from data keeps NAME unknowable (review P1)" {
+  local n="$LANE/n"
+  expect ask "L=$LANE/x; echo 'L' >$n; export \"\$(<$n)=/\"; rm -rf \$L" "path built from a variable"
+  expect ask "L=$LANE/x; echo 'L' >$n; typeset \$(cat $n)=/; rm -rf \$L" "path built from a variable"
+  expect ask "L=$LANE/x; echo 'L' >$n; declare \$(cat $n)=/; rm -rf \$L" "path built from a variable"
+  expect ask "L=$LANE/x; echo 'L' >$n; readonly \$(cat $n)=/; rm -rf \$L" "path built from a variable"
+  expect ask "L=$LANE/x; echo 'L' >$n; unset \$(cat $n); rm -rf \$L/y" "path built from a variable"
+  expect ask "L=$LANE/x; printf '%s=/' 'L' >$n; export \$(cat $n); rm -rf \$L" "path built from a variable"
+  expect ask "L=$LANE/x; echo 'L' >$n; N=\$(cat $n); export \$N=/; rm -rf \$L" "path built from a variable"
+  expect ask "L=$LANE/x; echo 'L' >$n; N=\$(cat $n); : \$((\$N = 5)); rm -rf \$L" "path built from a variable"
+  done_
+}
+
+@test "pins: a heredoc the hook may misread gives no data spans (#644)" {
+  # A delimiter escaped mid-word: the shell's delimiter is `E F`, so `read L` runs.
+  expect ask "L=$LANE/x; cat <<E\\ F
+E F
+read L <<< /
+E
+rm -rf \$L" "path built from a variable"
+  # A heredoc inside \$(...) whose body holds a ).
+  expect ask "L=$LANE/x; echo \$(cat <<'EOF'
+) '
+EOF
+); read L <<< /; echo \\'; rm -rf \$L" "path built from a variable"
+  done_
+}

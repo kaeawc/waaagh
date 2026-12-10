@@ -1712,6 +1712,9 @@ tokenize() {
     for (k in w) KW[w[k]] = 1
     split("command builtin exec noglob nocorrect - time coproc", w, " ")
     for (k in w) PM[w[k]] = 1
+    # Builtins that take a variable name, perhaps from an expansion (`export "$(<f)=/"`, review P1).
+    split("export typeset declare local readonly unset integer float private let getopts zparseopts print", w, " ")
+    for (k in w) NW[w[k]] = 1
     G = 0; nd = 0; psn = 0; top = 0
   }
   # mk(c): c quoted or escaped, marked when the shell would expand it unquoted (MK above).
@@ -1728,13 +1731,18 @@ tokenize() {
   }
   function put(r) { out[++nout] = r }
   function isasg(t) { return t ~ /^[A-Za-z_][A-Za-z0-9_]*(\[.*\])?\+?=/ }
-  # gcheck(a, n): sets G when a command (tokens a[1..n]) may turn data into code or a name.
-  function gcheck(a, n,   k, at, all, t, v) {
-    at = 1; all = 0
+  # gcheck(a, n): sets G when a command (tokens a[1..n]) may turn data into code or a name: a GW
+  # word or a name-taking builtin (NW; printf -v) where a command starts or as the value of an
+  # assignment, or a word whose part before its first = holds an expansion (`$N=/`, `"$(<f)=/"`).
+  function gcheck(a, n,   k, at, all, t, v, c) {
+    at = 1; all = 0; c = ""
     for (k = 1; k <= n; k++) {
       t = a[k]
-      if (isasg(t)) { v = t; sub(/^[^=]*=/, "", v); if (v in GW) G = 1; if (at) continue }
-      if ((at || all) && (t in GW)) G = 1
+      if (index(t, "=") && substr(t, 1, index(t, "=") - 1) ~ /[$`]/) G = 1
+      if (isasg(t)) { v = t; sub(/^[^=]*=/, "", v); if ((v in GW) || (v in NW)) G = 1; if (at) continue }
+      if ((at || all) && ((t in GW) || (t in NW))) G = 1
+      if (at || all) c = t
+      if (c == "printf" && t ~ /^-[A-Za-z]*v/) G = 1
       if (t in PM) all = 1
       if (at && (t in KW)) continue
       at = 0
@@ -1837,6 +1845,8 @@ tokenize() {
       if (c == closer) { depth--; if (depth == 0) break }
       body = body c
     }
+    # A heredoc in a substitution: grab does not follow its body (#644), so no data spans (CT).
+    if (index(body, "<<")) G = 1
     subs[++nsubs] = body; cmdsubs = cmdsubs (cmdsubs == "" ? "" : ",") nsubs
     return i
   }
@@ -1923,12 +1933,15 @@ tokenize() {
         if (o == "<<" || o == "<<-") {
           # the next word is a heredoc delimiter
           while (substr(s, i + 1, 1) == " " || substr(s, i + 1, 1) == "\t") i++
-          delim = ""; hq = 0
+          delim = ""; hq = 0; j = i + 1
           for (i++; i <= length(s); i++) {
             c = substr(s, i, 1)
             if (c == " " || c == "\t" || c == "\n" || c == ";" || c == "&" || c == "|" || c == ")" || c == "<" || c == ">") { i--; break }
             if (c != "\047" && c != "\"" && c != "\\") delim = delim c; else hq = 1
           }
+          # A delimiter quoted or escaped other than as a whole word (`<<E\ F`) may end elsewhere
+          # than the hook reads it (#644): no data spans (CT).
+          if (hq && substr(s, j, i - j + 1) !~ /^(\047[^\047\\"]*\047|"[^\047\\"]*"|\\[^\047\\"]*)$/) G = 1
           hdd[++nhd] = delim; hds[nhd] = (o == "<<-"); hdq[nhd] = hq; hdi[nhd] = ++nhid; hpend[nhd] = 1; hsafe[nhd] = 0
           hbody[nhid] = ""; hlit[nhid] = 1
           word = "\001P" nhid "\001"; have = 1; flush()
@@ -1958,6 +1971,8 @@ tokenize() {
     for (q = 1; q <= nsubs; q++) { if (!CT) print "subid\036" q "\036\036"; scan(subs[q]) }
     if (!CT) exit
     if (buf ~ /\$_([^A-Za-z0-9_]|$)/ || buf ~ /\$\{[#!]?_[^A-Za-z0-9_]/) G = 1
+    # An arithmetic body ((( )) or $(( ))) holding an expansion may assign a name it reads from data.
+    for (r = buf; (p = index(r, "((")); r = substr(r, p + 2)) { e = index(substr(r, p + 2), "))"); if (!e || substr(r, p + 2, e - 1) ~ /[$`]/) G = 1 }
     print G
     for (k = 1; k <= nd; k++) print dlo[k] " " dhi[k]
   }'
