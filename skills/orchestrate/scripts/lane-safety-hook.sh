@@ -10,7 +10,7 @@
 #   exit 0 from lane-safety.sh: its output (and stderr) passed through;
 #   exit 2: the exit and stderr passed through (Claude Code blocks the call);
 #   any other exit, a crash or no exit within 8 seconds of the hook's start (lane-safety.sh's own
-#   deadline is 6, Claude Code's timeout 10): a PreToolUse ask naming the failure, exit 0.
+#   deadline is 6, Claude Code's timeout 30, #570): a PreToolUse ask naming the failure, exit 0.
 # Self-check: once per version of lane-safety.sh (cksum of its contents; it sources nothing) it runs
 #   a canary, `rm -rf ~` with a fake HOME and state dir in a temp dir, which must be denied. A pass is
 #   stamped as <state root>/lane-safety-canary/<cksum>-<size> (state root: $ORCHESTRATE_STATE_DIR,
