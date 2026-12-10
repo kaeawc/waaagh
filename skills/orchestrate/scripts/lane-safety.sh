@@ -937,8 +937,8 @@ local_props() {
 # as $NAME / ${NAME} (no read, for, second assignment, ${NAME:=}...), and nothing is sourced. Text
 # the shell never runs as code is data, where NAME is no use: a comment, and a single-quoted string,
 # a quoted heredoc body or a -X option word given to a plain command (SAFE in tokenize: not a shell,
-# wrapper, builtin that takes names, or function), unless the text holds eval, source, ., trap,
-# alias, read, a function, $_ or the like anywhere (bare_count). A setter of NAME anywhere else, in
+# wrapper, builtin that takes names, or function), and only while every command word in the text is
+# a plain command of a fixed allowlist or a path, with no arithmetic on an expansion (bare_count). A setter of NAME anywhere else, in
 # code this shell runs or in a child shell's script, keeps NAME unknowable.
 var_names=() var_vals=() var_raw=() vars_text="" vars_mask=""
 # bare_count NAME: occurrences of NAME in vars_text other than $NAME and ${NAME}. In a data span of
@@ -1695,7 +1695,8 @@ git_env_note() {
 # `tokenize ct` prints instead where the text holds data, for bare_count: a first line 1 when the
 # text may turn data into code or a variable name in this shell (G: a word eval, source, ., trap,
 # alias, read, mapfile, select, function... where a command starts, or as an assignment's value; a
-# function definition `()`; $_), else 0; then one "FIRST LAST" line (byte offsets in the text, from
+# function definition `()`; $_; a command word outside the allowlist AL, quoted, escaped or wrapped,
+# or a setter option (cmdok); arithmetic on an expansion; a heredoc the hook may misread), else 0; then one "FIRST LAST" line (byte offsets in the text, from
 # 1) per data span: a comment, and, in a command whose command word is in SAFE (printf only with a
 # format of %s, %b and %q alone), a single-quoted string, a quoted heredoc's body or a -X option word
 # that is not part of the command word or an assignment. SAFE commands never use an argument as a
@@ -1712,6 +1713,14 @@ tokenize() {
     for (k in w) KW[w[k]] = 1
     split("command builtin exec noglob nocorrect - time coproc", w, " ")
     for (k in w) PM[w[k]] = 1
+    # The data rule runs only when every command word is one of these (cmdok): plain external
+    # commands, and builtins that set no variable in the cases cmdok lets through.
+    split("printf echo print cat grep egrep fgrep sed awk jq python3 gh git ls mkdir cp mv rm ln cd test [ [[ true false head tail sort uniq wc tr cut date sleep bats shellcheck tee mktemp find xargs touch chmod diff comm basename dirname realpath readlink stat du df ps pgrep uptime open curl base64 cksum shasum kill for fi done", w, " ")
+    for (k in w) AL[w[k]] = 1
+    split("if then else elif do while until ! { } nohup", w, " ")
+    for (k in w) TK[w[k]] = 1
+    split("-eq -ne -lt -le -gt -ge", w, " ")
+    for (k in w) AR[w[k]] = 1
     # Builtins that take a variable name, perhaps from an expansion (`export "$(<f)=/"`, review P1).
     split("export typeset declare local readonly unset integer float private let getopts zparseopts print", w, " ")
     for (k in w) NW[w[k]] = 1
@@ -1725,21 +1734,26 @@ tokenize() {
   function flush() {
     if (have) {
       if (CT && top && word ~ /^-[A-Za-z]+$/ && substr(cts, cpos - length(word), length(word)) == word) { ps_a[++psn] = cpos - length(word); ps_b[psn] = cpos - 1; ps_t[psn] = ntok + 1 }
-      toks = toks (ntok ? US : "") word; xf = xf (wx ? "1" : "0"); ntok++; last = word; word = ""; have = 0
+      toks = toks (ntok ? US : "") word; xf = xf (wx ? "1" : "0"); qf = qf (wq ? "1" : "0"); ntok++; last = word; word = ""; have = 0
     }
-    wx = 0
+    wx = 0; wq = 0
   }
   function put(r) { out[++nout] = r }
   function isasg(t) { return t ~ /^[A-Za-z_][A-Za-z0-9_]*(\[.*\])?\+?=/ }
   # gcheck(a, n): sets G when a command (tokens a[1..n]) may turn data into code or a name: a GW
   # word or a name-taking builtin (NW; printf -v) where a command starts or as the value of an
   # assignment, or a word whose part before its first = holds an expansion (`$N=/`, `"$(<f)=/"`).
-  function gcheck(a, n,   k, at, all, t, v, c) {
+  function gcheck(a, n,   k, at, all, t, v, c, nm) {
     at = 1; all = 0; c = ""
     for (k = 1; k <= n; k++) {
       t = a[k]
       if (index(t, "=") && substr(t, 1, index(t, "=") - 1) ~ /[$`]/) G = 1
-      if (isasg(t)) { v = t; sub(/^[^=]*=/, "", v); if ((v in GW) || (v in NW)) G = 1; if (at) continue }
+      if (isasg(t)) {
+        v = t; sub(/^[^=]*=/, "", v); if ((v in GW) || (v in NW)) G = 1
+        nm = t; sub(/[[+=].*$/, "", nm); nasg[nm]++
+        if (substr(xf, k, 1) == "0" && substr(qf, k, 1) == "0" && v ~ /^(\/|~\/)[^[:space:]]*$/) lpath[nm] = 1
+        if (at) continue
+      }
       if ((at || all) && ((t in GW) || (t in NW))) G = 1
       if (at || all) c = t
       if (c == "printf" && t ~ /^-[A-Za-z]*v/) G = 1
@@ -1748,6 +1762,45 @@ tokenize() {
       at = 0
     }
   }
+  # cmdok(a, n): the command (tokens a[1..n]) runs nothing that may set a variable of this shell: its
+  # command word (past assignments, redirections, if/then/do/!/{ and nohup) is in AL and spelled out
+  # (no quote or escape), with no option that makes it a setter or a shell (printf/print -v, print -A,
+  # stat -A/-H, sed w/W/e, find -exec/-ok/-delete, xargs sh), no arithmetic test on an expansion
+  # (test/[/[[ -eq...); or it is a path (a word with a slash runs that file in a child), quoted or not,
+  # or $NAME[/...] where NAME is assigned once, a literal path (checked at the end: cmdv).
+  function cmdok(a, n,   k, j, t, nm, ex) {
+    for (k = 1; k <= n; k++) {
+      t = a[k]
+      if (isasg(t)) continue
+      if (substr(t, 1, 1) == OP) { k++; continue }
+      if (t in TK) continue
+      break
+    }
+    if (k > n) return 1
+    t = a[k]
+    if (substr(xf, k, 1) == "1") {
+      if (!match(t, /^\$(\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)(\/[^$`]*)?$/)) return 0
+      nm = t; sub(/^\$\{?/, "", nm); sub(/[}\/].*$/, "", nm); cmdv[nm] = 1; return 1
+    }
+    # Quoting cannot make a word with a slash a builtin; it can make a name one (`\export`, `e""val`).
+    if (index(t, "/")) return 1
+    if (substr(qf, k, 1) == "1") return 0
+    if (!(t in AL)) return 0
+    ex = 0
+    for (j = k + 1; j <= n; j++) {
+      if ((t == "printf" || t == "print") && a[j] ~ /^-[A-Za-z]*v/) return 0
+      if (t == "print" && a[j] ~ /^-[A-Za-z]*A/) return 0
+      if (t == "stat" && a[j] ~ /^-[A-Za-z]*[AH]/) return 0
+      if (t == "sed" && a[j] !~ /^-/ && a[j] ~ /(^|[;{}[:space:]\/!0-9$])[weW]([[:space:]]|;|$)/) return 0
+      if (t == "find" && a[j] ~ /^-(exec|execdir|ok|okdir|delete)$/) return 0
+      if (t == "xargs" && a[j] ~ /^(.*\/)?(sh|bash|zsh|dash|ksh|fish)$/) return 0
+      if (t == "for" && j == k + 1 && (a[j] !~ /^[A-Za-z_][A-Za-z0-9_]*$/ || substr(qf, j, 1) == "1")) return 0
+      if (a[j] in AR) ex = or1(ex, 1)
+      if (substr(xf, j, 1) == "1") ex = or1(ex, 2)
+    }
+    return !((t == "test" || t == "[" || t == "[[") && ex == 3)
+  }
+  function or1(x, b) { return (int(x / b) % 2) ? x : x + b }
   # cmdsafe(a, n): the command word (a[CWI]) is in SAFE, spelled out; printf with a literal format
   # of %s, %b and %q conversions only.
   function cmdsafe(a, n,   k, t, f) {
@@ -1768,6 +1821,7 @@ tokenize() {
     flush()
     if (CT) {
       n = split(toks, a, US); gcheck(a, n)
+      if (n && !cmdok(a, n)) G = 1
       if (top) {
         sf = cmdsafe(a, n)
         for (k = 1; k <= psn; k++) { t = ps_t[k]; if (sf && t > CWI && t <= n && !isasg(a[t])) { dlo[++nd] = ps_a[k]; dhi[nd] = ps_b[k] } }
@@ -1777,9 +1831,9 @@ tokenize() {
     }
     if (ntok) put(term "\036" toks "\036" cmdsubs "\036" xf)
     else if (term ~ /^(&&|\|\||\||&|;|nl)$/) put("op\036" term "\036\036")
-    toks = ""; ntok = 0; cmdsubs = ""; last = ""; xf = ""
+    toks = ""; ntok = 0; cmdsubs = ""; last = ""; xf = ""; qf = ""
   }
-  function optok(o) { flush(); toks = toks (ntok ? US : "") OP o; xf = xf "0"; ntok++; last = OP o }
+  function optok(o) { flush(); toks = toks (ntok ? US : "") OP o; xf = xf "0"; qf = qf "0"; ntok++; last = OP o }
   # xvar(s, i): the $ at i begins an expansion the hook cannot spell out (#594).
   function xvar(s, i,   r, nm) {
     r = substr(s, i + 1)
@@ -1851,7 +1905,7 @@ tokenize() {
     return i
   }
   function scan(s,   i, c, n, n2, sq, dq, hd, line, k, j, delim, strip, hq, hb, r, p, e) {
-    sq = 0; dq = 0; word = ""; have = 0; toks = ""; ntok = 0; nhd = 0; wantdelim = 0; cmdsubs = ""; xf = ""; wx = 0; nout = 0
+    sq = 0; dq = 0; word = ""; have = 0; toks = ""; ntok = 0; nhd = 0; wantdelim = 0; cmdsubs = ""; xf = ""; wx = 0; qf = ""; wq = 0; nout = 0
     for (i = 1; i <= length(s); i++) {
       c = substr(s, i, 1); n = substr(s, i + 1, 1); n2 = substr(s, i + 2, 1); cpos = i
       if (sq) {
@@ -1868,14 +1922,14 @@ tokenize() {
         if (c == "$" && xvar(s, i)) wx = 1
         word = word (c == "\n" ? NL : mk(c)); continue
       }
-      if (c == "$" && n == "\047") { i = ansi(s, i); have = 1; continue }
+      if (c == "$" && n == "\047") { i = ansi(s, i); have = 1; wq = 1; continue }
       # $"...": zsh (the shell of the Bash tool) reads a literal $ then "...", bash reads "...". The
       # word keeps the zsh reading, the one that sees an expansion, and is refused for bash (#594).
       if (c == "$" && n == "\"") put("baddq\036bash reads $\"...\" as \"...\" and zsh as $ then \"...\"\036\036")
       if (c == "$" && n == "$") { word = word "$$"; have = 1; i++; continue }
-      if (c == "\047") { sq = 1; have = 1; sqa = i; continue }
-      if (c == "\"") { dq = 1; have = 1; continue }
-      if (c == "\\") { if (n == "\n") { i++; continue } word = word mk(n); have = 1; i++; continue }
+      if (c == "\047") { sq = 1; have = 1; sqa = i; wq = 1; continue }
+      if (c == "\"") { dq = 1; have = 1; wq = 1; continue }
+      if (c == "\\") { if (n == "\n") { i++; continue } word = word mk(n); have = 1; wq = 1; i++; continue }
       if (c == " " || c == "\t") { flush(); if (wantdelim) { } continue }
       if (c == "#" && !have) {
         j = i; while (i <= length(s) && substr(s, i, 1) != "\n") i++; i--
@@ -1896,6 +1950,8 @@ tokenize() {
             hb = hb (hb == "" ? "" : NL) line
           }
           hbody[hdi[k]] = hb; hlit[hdi[k]] = hdq[k] || !hasx(hb)
+          # An unquoted body the shell expands: its substitutions are not scanned here (CT).
+          if (!hdq[k] && hasx(hb)) G = 1
         }
         nhd = 0; continue
       }
@@ -1971,6 +2027,11 @@ tokenize() {
     for (q = 1; q <= nsubs; q++) { if (!CT) print "subid\036" q "\036\036"; scan(subs[q]) }
     if (!CT) exit
     if (buf ~ /\$_([^A-Za-z0-9_]|$)/ || buf ~ /\$\{[#!]?_[^A-Za-z0-9_]/) G = 1
+    # A command word $NAME[/...]: NAME assigned once, a literal path.
+    for (nm in cmdv) if (nasg[nm] != 1 || !lpath[nm]) G = 1
+    # Arithmetic on an expansion may assign a name it reads from data: $[...], a ${X[...]} or $X[...]
+    # subscript, a ${X:...} offset.
+    if (buf ~ /\$\[[^]]*[$`]/ || buf ~ /\$\{[^}]*\[[^]]*[$`]/ || buf ~ /\$[A-Za-z_][A-Za-z0-9_]*\[[^]]*[$`]/ || buf ~ /\$\{[A-Za-z_][A-Za-z0-9_]*:([$`]|[^-=+?}$`][^}]*[$`])/) G = 1
     # An arithmetic body ((( )) or $(( ))) holding an expansion may assign a name it reads from data.
     for (r = buf; (p = index(r, "((")); r = substr(r, p + 2)) { e = index(substr(r, p + 2), "))"); if (!e || substr(r, p + 2, e - 1) ~ /[$`]/) G = 1 }
     print G

@@ -165,3 +165,21 @@ EOF
 ); read L <<< /; echo \\'; rm -rf \$L" "path built from a variable"
   done_
 }
+
+@test "pins: a command word outside the allowlist, or arithmetic on an expansion, keeps NAME unknowable (re-review)" {
+  local n="$LANE/n" p
+  # zsh builtins that set the variable named by their argument.
+  expect ask "L=$LANE/x; echo 'L' >$n; set -A \$(<$n) /; rm -rf \$L" "path built from a variable"
+  expect ask "L=$LANE/x; echo 'L' >$n; zstyle :x y /; zstyle -s :x y \$(<$n); rm -rf \$L" "path built from a variable"
+  expect ask "L=$LANE/x; echo 'L' >$n; zformat -f \$(<$n) /; rm -rf \$L" "path built from a variable"
+  # N holds L=0, built from two data pieces: arithmetic on it assigns L.
+  p="printf '%s' 'L' >$n; printf '%s' '=0' >>$n; N=\$(<$n)"
+  expect ask "L=$LANE/x; $p; [[ 1 -eq \$N ]]; rm -rf \$L" "path built from a variable"
+  expect ask "L=$LANE/x; $p; echo \${X[\$N]}; rm -rf \$L" "path built from a variable"
+  expect ask "L=$LANE/x; $p; echo \${X:\$N}; rm -rf \$L" "path built from a variable"
+  expect ask "L=$LANE/x; $p; echo \$[\$N]; rm -rf \$L" "path built from a variable"
+  # An unknown, quoted or wrapped command word.
+  expect ask "L=$LANE/x; nice echo 'L'; rm -rf \$L" "path built from a variable"
+  expect ask "L=$LANE/x; e''cho 'L'; rm -rf \$L" "path built from a variable"
+  done_
+}
