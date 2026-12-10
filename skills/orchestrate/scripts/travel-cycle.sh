@@ -18,7 +18,8 @@
 #              `would <action> ...` instead
 # Steps, each journaled to the store (journal.tsv) unless --dry-run:
 #   1 lease     MODE must be traveling and the lease must be free, expired or this holder's
-#   2 main      main-health.sh; only green allows merges
+#   2 main      main-health.sh; only green allows merges. Red: file the main-red issue (or comment
+#               on the open one) with cloud-triage, once per set of red runs
 #   3 settle    review-ledger.sh settle; mirror the App's orchestrate/review statuses into the
 #               ledger; confirm earlier merge requests that GitHub shows merged; remove worker
 #               labels older than --stale-hours with no activity since
@@ -95,9 +96,33 @@ if [[ "$dry" == no ]]; then
 fi
 
 # --- 2 main health -------------------------------------------------------------------------------
-rc=0; orch_run main-health.sh --repo "$repo" >/dev/null 2>&1 || rc=$?
+rc=0; health=$(orch_run main-health.sh --repo "$repo" 2>/dev/null) || rc=$?
 case "$rc" in 0) main=green ;; 1) main=red ;; *) main=unknown ;; esac
 say "main $main"
+# Red: one open main-red issue names the red runs and carries cloud-triage, which fires the
+# worker-triage routine (Sonnet). A new set of red runs comments on that issue and re-adds the
+# label; the same runs seen again do nothing, so frequent passes file nothing twice.
+if [[ "$main" == red ]]; then
+  red_runs=$(grep -oE '\([0-9]+\)' <<<"$health" | tr -d '()' | sort -u | paste -sd, - || true)
+  seen=$(awk -F'\t' '$3 == "main-red" { d = $4 } END { print d }' "$sdir/journal.tsv" 2>/dev/null || true)
+  if [[ -n "$red_runs" && "$seen" != *"runs=$red_runs" ]]; then
+    links=$(tr ',' '\n' <<<"$red_runs" | sed "s|^|- https://github.com/$repo/actions/runs/|")
+    text=$(printf 'The default branch is red (main-health.sh, traveling mode):\n\n`%s`\n\nRed runs:\n%s\n\nworker-triage reads these runs and comments with a diagnosis.' "$health" "$links")
+    issue=$(orch_run gh-issues.sh issues --repo "$repo" --label main-red --fields number,labels --limit 20 2>/dev/null |
+      jq -r '[.[] | select(any(.labels[]?; .name == "main-red"))] | first | .number // empty' 2>/dev/null || true)
+    if [[ "$dry" == yes ]]; then
+      say "would ${issue:+comment on #$issue and }file or label the main-red issue for runs $red_runs"
+    elif [[ -n "$issue" ]]; then
+      gh api -X POST "repos/$repo/issues/$issue/comments" -f body="$text" >/dev/null 2>&1 || true
+      remove_label "$issue" cloud-triage 2>/dev/null || true
+      add_label "$issue" cloud-triage || true
+    else
+      issue=$(gh api -X POST "repos/$repo/issues" -f title="main is red: $(grep -oE '[^ ]+=(failure|timed_out|startup_failure|cancelled|action_required)' <<<"$health" | cut -d= -f1 | paste -sd, -)" \
+        -f body="$text" -f "labels[]=main-red" -f "labels[]=cloud-triage" --jq .number 2>/dev/null || true)
+    fi
+    [[ "$dry" == yes ]] || { journal main-red "issue=${issue:-?} runs=$red_runs"; say "main-red issue #${issue:-?} runs=$red_runs"; }
+  fi
+fi
 
 # --- reads shared by every step ------------------------------------------------------------------
 prs=$(orch_run gh-issues.sh prs-open --repo "$repo" --limit 300 \

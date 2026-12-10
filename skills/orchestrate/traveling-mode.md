@@ -1,7 +1,7 @@
 # Traveling mode — the campaign runs in the cloud while the owner's host is off
 
 The owner travels with the host closed or offline. The triage tick, review, dispatch and merge
-loop keep running, driven by one hourly cloud orchestrator routine. Device lanes and everything
+loop keep running, driven by one cloud orchestrator routine that runs on GitHub events and hourly. Device lanes and everything
 else that needs the host pause until it returns. This file is the contract. The routine prompts
 are in `templates/routines/`, and `routines.md` covers how to create, refine and tear down the
 routines.
@@ -32,10 +32,29 @@ Caps to plan around:
 
 | Routine | Trigger | Model | Does |
 |---|---|---|---|
-| orchestrator | hourly cron | Sonnet | the cycle below; never writes code |
+| orchestrator | GitHub events (below), and hourly cron | Haiku | the cycle below; never writes code and makes no judgment calls: it runs `travel-cycle.sh` and stops |
 | worker-implement | issue labelled `cloud-dispatch` | Opus | swaps the label for `cloud-dispatched`, then follows the repository's `.claude/briefs/implement.md` |
 | worker-repair | PR labelled `cloud-repair` | Opus | `.claude/briefs/repair.md`; removes the label when it ends |
 | worker-review | PR labelled `cloud-review` | Sonnet, and never the model that wrote the PR | reviews the labelled head; records the verdict (below); removes the label |
+| worker-triage | issue labelled `cloud-triage` | Sonnet | reads the red default-branch runs the `main-red` issue names; re-runs a flake once, marks a clear small fix `cloud-ready`, or leaves it for the owner; comments the diagnosis; removes the label |
+
+### Events, not a short schedule
+
+A routine's schedule cannot be shorter than an hour (the API answers `cron interval too short`),
+so the orchestrator also has four GitHub event triggers (`routines.sh hook --role orchestrator`):
+
+- `pull_request.labeled` with `cloud-tick`. A routine has no trigger for CI finishing, so each
+  repository carries `.github/workflows/ci-tick.yml` (`routines.sh ci-tick`): when a run of one of
+  its pull-request workflows completes, it removes and re-adds `cloud-tick` on that PR. A pass
+  starts minutes after CI turns a PR READY or red.
+- `pull_request.closed` when merged: main moved.
+- `issues.labeled` on an issue carrying `cloud-ready`: new work to dispatch.
+- `pull_request_review.submitted`: new threads.
+
+Any pass may start at any time: one that finds the lease held ends `skipped=lease-held`, and the
+hourly run catches what an event missed. A label filter matches the issue's or PR's labels, not
+only the one just added, so a later label on a ticked PR also starts a pass; with Haiku a pass
+that finds nothing to do costs little. The 30-fires-an-hour cap per routine bounds a burst.
 
 Every routine:
 
@@ -207,11 +226,12 @@ when three dispatches for the same PR arrive while the first is still running, t
 cancelled before it starts (spectra run 45164836449). The caller already confirms every request
 on its next pass (`check`, or a read of the PR): on `absent`, send it again.
 
-## Hourly cycle
+## The cycle (each pass)
 
 1. **Lease.** Exit unless `MODE=traveling` and the lease can be taken.
-2. **Main health.** Run `main-health.sh`. On red, classify the failure (`failure-triage.md`), file
-   an issue or append to the open one, and merge nothing.
+2. **Main health.** Run `main-health.sh`. On red, merge nothing; file one `main-red` issue naming
+   the red runs, labelled `cloud-triage` (worker-triage diagnoses it), or comment on the open one
+   and re-add the label, once per set of red runs (journal `main-red`).
 3. **Settle.** Run `review-ledger.sh settle` and mirror new statuses into the ledger. A worker
    label older than 3 hours with no PR activity is a stalled run: remove the label, journal it,
    and route the issue again next hour, once.

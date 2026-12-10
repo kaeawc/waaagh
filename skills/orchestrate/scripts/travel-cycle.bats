@@ -16,7 +16,7 @@ setup() {
   export FX ORCHESTRATE_SCRIPTS_DIR="$S" PATH="$T/bin:$PATH" ORCHESTRATE_NOW=1795200000
   H40=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa B40=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb C40=cccccccccccccccccccccccccccccccccccccccc
   stub() { printf '#!/usr/bin/env bash\necho "%s $*" >>"$FX/calls"\n%s\n' "$1" "$2" >"$S/$1"; chmod +x "$S/$1"; }
-  stub main-health.sh 'exit "$(cat "$FX/main-rc" 2>/dev/null || echo 0)"'
+  stub main-health.sh 'cat "$FX/health" 2>/dev/null || true; exit "$(cat "$FX/main-rc" 2>/dev/null || echo 0)"'
   stub pr-ready.sh 'cat "$FX/rows" 2>/dev/null || true'
   stub hold.sh 'case "$1" in list) cat "$FX/holds" 2>/dev/null || true ;; *) cat "$FX/held" 2>/dev/null || true ;; esac'
   stub open-blockers.sh 'n=${@: -1}; [ ! -f "$FX/blocked-$n" ] || { echo "$n BLOCKED by #1"; exit 3; }; echo "$n clear"'
@@ -28,7 +28,8 @@ case "$op" in latest) cat "$FX/ledger-$pr" 2>/dev/null || exit 3 ;; inflight) ca
   # gh-read: statuses at a head from $FX/statuses-<sha>.json, a PR from $FX/pull-<n>.json.
   stub gh-read.sh 'r=${@: -1}; case "$r" in *"/statuses"*) s=${r#*commits/}; s=${s%%/*}; cat "$FX/statuses-$s.json" 2>/dev/null || echo "[]" ;;
   *"/pulls/"*) cat "$FX/pull-${r##*/}.json" 2>/dev/null || echo "{}" ;; *) echo "[]" ;; esac'
-  printf '#!/usr/bin/env bash\necho "gh $*" >>"$FX/calls"\n' >"$T/bin/gh"; chmod +x "$T/bin/gh"
+  # gh: logs every call; creating an issue answers its number (--jq .number).
+  printf '#!/usr/bin/env bash\necho "gh $*" >>"$FX/calls"\ncase "$*" in *"repos/o/r/issues -f title="*) echo 77 ;; esac\n' >"$T/bin/gh"; chmod +x "$T/bin/gh"
   echo '[]' >"$FX/prs.json"
 }
 cyc() { "$SCRIPTS/travel-cycle.sh" run --repo o/r --store "$T/store" --holder cloud-run:1 "$@"; }
@@ -165,4 +166,32 @@ calls() { [ -f "$FX/calls" ] || { echo 0; return; }; grep -cF -- "$1" "$FX/calls
   echo "x	40	ship	$H40	-" >"$FX/ledger-40"
   run cyc
   [ "$(calls 'app-broker.sh merge')" -eq 0 ]
+}
+
+@test "main red: one main-red issue with cloud-triage per set of red runs; a new set comments and re-labels" {
+  echo 1 >"$FX/main-rc"
+  echo 'red abc1234 CI=failure(111) Lint=failure(222)' >"$FX/health"
+  run cyc
+  [ "$status" -eq 0 ]
+  grep -q '^gh api -X POST repos/o/r/issues -f title=main is red: CI,Lint -f body=' "$FX/calls"
+  grep -q ' -f labels\[\]=main-red -f labels\[\]=cloud-triage --jq .number$' "$FX/calls"
+  grep -q 'actions/runs/111' "$FX/calls"
+  [[ "$output" == *"main-red issue #77 runs=111,222"* ]]
+  [[ "$(cat "$T/store/o__r/journal.tsv")" == *$'\tmain-red\tissue=77 runs=111,222'* ]]
+  # The same red runs on the next pass: nothing filed, nothing labelled.
+  : >"$FX/calls"
+  run cyc
+  [ "$(calls 'repos/o/r/issues')" -eq 0 ]
+  # New red runs while the issue is open: a comment and cloud-triage again on that issue.
+  : >"$FX/calls"
+  echo 'red def5678 CI=failure(333)' >"$FX/health"
+  jq -n '[{number: 77, labels: [{name: "main-red"}]}]' >"$FX/issues.json"
+  run cyc
+  grep -q '^gh api -X POST repos/o/r/issues/77/comments -f body=' "$FX/calls"
+  grep -qxF 'gh api -X POST repos/o/r/issues/77/labels -f labels[]=cloud-triage' "$FX/calls"
+  [ "$(calls 'issues -f title=')" -eq 0 ]
+  # Green files nothing.
+  : >"$FX/calls"; echo 0 >"$FX/main-rc"; echo 'green abc' >"$FX/health"
+  run cyc
+  [ "$(calls 'repos/o/r/issues/77')" -eq 0 ]
 }

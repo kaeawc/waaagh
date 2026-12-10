@@ -1,14 +1,20 @@
 # Traveling-mode routines: create, refine, tear down
 
 Traveling mode (`traveling-mode.md`) runs a repository's delivery loop from Claude Code cloud
-routines while the owner's host is off. Each repository has four routines:
+routines while the owner's host is off. Each repository has five routines, and a `ci-tick.yml` workflow that starts the orchestrator when CI finishes:
 
 | Role | Trigger | Model | Sources | What it does |
 |---|---|---|---|---|
-| orchestrator | hourly, `M * * * *` | Sonnet | the repo, the state store, waaagh | one `travel-cycle.sh run` pass: lease, main health, settle, merge through the App broker, label work for the workers, journal |
+| orchestrator | hourly, `M * * * *`, and GitHub events: `cloud-tick` on a PR (ci-tick.yml), a merge, an issue with `cloud-ready`, a review | Haiku | the repo, the state store, waaagh | one `travel-cycle.sh run` pass: lease, main health (files the `main-red` issue), settle, merge through the App broker, label work for the workers, journal |
 | worker-implement | GitHub `issues` events | Opus | the repo | an issue labelled `cloud-dispatch`: implement it per `.claude/briefs/implement.md` |
 | worker-repair | `pull_request` events, label `cloud-repair` | Opus | the repo | repair the PR per `.claude/briefs/repair.md` |
 | worker-review | `pull_request` events, label `cloud-review` | Sonnet | the repo, waaagh | review the head SHA, then have the App broker post `orchestrate/review` |
+| worker-triage | `issues` events, label `cloud-triage` | Sonnet | the repo | diagnose the red runs the `main-red` issue names: re-run a flake once, mark a clear fix `cloud-ready`, or leave it for the owner |
+
+The orchestrator's event triggers come from `routines.sh hook --role orchestrator`, which prints
+four bodies, one per line: send each with `RemoteTrigger create_webhook_trigger`. The ci-tick
+workflow comes from `routines.sh ci-tick --dir <checkout>` and goes in by PR, like the broker
+workflow; regenerate it when a pull-request workflow is added or renamed.
 
 Each prompt lives in `templates/routines/<role>.txt`, which is the only copy. `{{REPO}}`, `{{STORE}}`
 and `{{WAAAGH}}` are filled in by `scripts/routines.sh render`. `roles/cloud-orchestrator.md`
