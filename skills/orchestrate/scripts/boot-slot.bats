@@ -9,8 +9,9 @@ setup() {
   ROOT="$(cd "$SCRIPTS/../../.." && pwd)"
   T=$BATS_TEST_TMPDIR
   mkdir -p "$T/stubs"
-  export ORCHESTRATE_SLOT_DIR="$T/slots" SLOT_POLL=0.05 ORCHESTRATE_SCRIPTS_DIR="$T/stubs" LOADF="$T/load"
-  unset ORCHESTRATE_BOOT_LOAD_FACTOR ORCHESTRATE_BOOT_SETTLE ORCHESTRATE_BOOT_WAIT ORCHESTRATE_BOOT_SLOT_HELD ORCHESTRATE_BOOT_SLOT_HOLDER
+  # The device lock (#616) lives under the test's own dir, never the real state dir.
+  export ORCHESTRATE_SLOT_DIR="$T/slots" SLOT_POLL=0.05 ORCHESTRATE_SCRIPTS_DIR="$T/stubs" LOADF="$T/load" ORCHESTRATE_DEVICE_LOCK_DIR="$T/locks"
+  unset ORCHESTRATE_BOOT_LOAD_FACTOR ORCHESTRATE_BOOT_SETTLE ORCHESTRATE_BOOT_WAIT ORCHESTRATE_BOOT_SLOT_HELD ORCHESTRATE_BOOT_SLOT_HOLDER ORCHESTRATE_DEVICE_LOCK_NAME
   # host-load.sh's rows, with the load read from a file at each call; exit 3 (HOLD) when it is high.
   cat >"$T/stubs/host-load.sh" <<'STUB'
 #!/usr/bin/env bash
@@ -164,6 +165,44 @@ teardown() { release a; release b; }
   [[ "$output" != *"no device counts"* ]]
   run boot --max-booted 0 -- true
   [ "$status" -eq 2 ]
+}
+
+@test "a boot waits while another name holds the whole host (device-lock.sh --host), not for its own claim (#616)" {
+  DL="$SCRIPTS/device-lock.sh"
+  "$DL" claim --name measure --pid $$ --host >/dev/null
+  run boot --wait 0 -- bash -c 'echo booted'
+  [ "$status" -eq 75 ]
+  [[ "$output" == *"still waiting for the whole-host device claim of measure to end (device-lock.sh claim --host) after 0s"* ]]
+  [[ "$output" != *booted* ]]
+  [ "$(holders)" -eq 0 ]
+  # The claim's own name boots under it, by flag or by environment.
+  run boot --wait 0 --lock-name measure -- bash -c 'echo booted'
+  [ "$status" -eq 0 ]
+  [ "$output" = booted ]
+  ORCHESTRATE_DEVICE_LOCK_NAME=measure run boot --wait 0 -- bash -c 'echo booted'
+  [ "$output" = booted ]
+  # A waiting boot goes once the claim is released.
+  boot -- bash -c "echo booted >'$T/out'" 2>"$T/err" &
+  pid=$!
+  await 'grep -c "waiting for the whole-host device claim of measure" "$T/err" >/dev/null'
+  [ ! -e "$T/out" ]
+  "$DL" release --name measure >/dev/null
+  rc=0; wait "$pid" || rc=$?
+  [ "$rc" -eq 0 ]
+  [ "$(cat "$T/out")" = booted ]
+  # A device claim, or a host claim whose holder died, does not hold boots.
+  "$DL" claim --name lane-a --pid $$ --device emulator-5554 >/dev/null
+  run boot --wait 0 -- bash -c 'echo booted'
+  [ "$output" = booted ]
+  "$DL" release --name lane-a >/dev/null
+  ( "$DL" claim --name gone --pid "$BASHPID" --host >/dev/null )
+  run boot --wait 0 -- bash -c 'echo booted'
+  [ "$output" = booted ]
+  # A device-lock.sh that cannot answer is named, and the gate is the load alone.
+  printf '#!/bin/sh\nexit 1\n' >"$T/stubs/device-lock.sh"; chmod +x "$T/stubs/device-lock.sh"
+  run boot --wait 0 -- bash -c 'echo booted'
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"device-lock.sh status --host failed; not gating on a whole-host claim"* ]]
 }
 
 @test "usage, and the briefs and docs send device boots through the gate" {

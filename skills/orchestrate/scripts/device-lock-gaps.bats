@@ -253,7 +253,7 @@ EOF
   [ "$status" -eq 0 ]
   dl claim --name measure --pid $$ --host --path "$L"
   [ "$status" -eq 3 ]
-  [ "$output" = "held by lane-a (pid $$, 0s) on device emulator-5554" ]
+  [ "$output" = "held by lane-a (pid $$, 0s) on device emulator-5554: release the device claims first (device-lock.sh release --name lane-a)" ]
   # A claim with neither --device nor --host is a host claim.
   dl claim --name measure --pid $$ --path "$L"
   [ "$status" -eq 3 ]
@@ -437,5 +437,115 @@ old() { run "$BATS_TEST_TMPDIR/old/device-lock.sh" "$@"; }
   [ "$output" = "lost the race for emulator-5560" ]
   [ ! -e "$L.d/emulator-5556.lock" ]
   dl check --token "$t" --device emulator-5554 --path "$L"
+  [ "$status" -eq 0 ]
+}
+
+# --- follow-ups (#616) --------------------------------------------------------------------------
+
+@test "status --host lists only the whole-host claim; --host is for claim and status" {
+  dl claim --name lane-a --pid $$ --device emulator-5554 --path "$L"
+  dl status --host --path "$L"
+  [ "$output" = free ]
+  dl release --name lane-a --path "$L"
+  dl claim --name lane-a --pid $$ --host --device emulator-5554 --path "$L"
+  [ "$status" -eq 0 ]
+  dl status --host --path "$L"
+  [ "$output" = "held name=lane-a pid=$$ age=0 live=yes devices=emulator-5554" ]
+  dl release --host --name lane-a --path "$L"
+  [ "$status" -eq 2 ]
+  [ "$output" = "device-lock.sh: --host is for claim and status" ]
+}
+
+@test "status and check remove a marker no live device lock stands for; a busy guard leaves a line saying how" {
+  old_copy
+  ( "$SCRIPTS/device-lock.sh" claim --name lane-a --pid "$BASHPID" --device emulator-5554 --path "$L" >/dev/null )
+  [ "$(sed -n 1p "$L")" = "0 9999999999 per-device-locks" ]
+  old claim --name old --pid $$ --path "$L"
+  [ "$status" -eq 3 ]
+  # The guard is busy: status cannot remove the marker, so it names it and how to clear it.
+  mkdir "$L.guard"; echo $$ >"$L.guard/pid"
+  dl status --path "$L"
+  [[ "${lines[1]}" == "held name=lane-a pid="*" live=no devices=emulator-5554" ]]
+  [ "${lines[0]}" = "marker per-device-locks at $L with no live device lock: older copies are refused until it goes; clear it with device-lock.sh release --name <any name>" ]
+  [ "$(sed -n 1p "$L")" = "0 9999999999 per-device-locks" ]
+  rm -f "$L.guard/pid"; rmdir "$L.guard"
+  dl status --path "$L"
+  [ "$status" -eq 0 ]
+  [[ "$output" == "held name=lane-a pid="*" live=no devices=emulator-5554" ]]
+  [ ! -e "$L" ]
+  [ ! -e "$L.guard" ]
+  old claim --name old --pid $$ --path "$L"
+  [ "$status" -eq 0 ]
+  old release --name old --path "$L"
+  # check removes it too.
+  ( "$SCRIPTS/device-lock.sh" claim --name lane-b --pid "$BASHPID" --device emulator-5556 --path "$L" >/dev/null )
+  [ -e "$L" ]
+  dl check --name lane-b --device emulator-5556 --path "$L"
+  [ "$status" -eq 4 ]
+  [ ! -e "$L" ]
+  # A live device lock keeps the marker, and status does not list it.
+  dl claim --name lane-c --pid $$ --device emulator-5558 --path "$L"
+  dl status --path "$L"
+  [[ "$output" != *marker* ]]
+  [ "$(sed -n 1p "$L")" = "0 9999999999 per-device-locks" ]
+}
+
+@test "a guarded run removes a .lock.old.<pid> whose pid is dead, not one whose pid is alive" {
+  mkdir -p "$L.d"
+  echo old >"$L.d/emulator-5554.lock.old.2147483646"
+  echo old >"$L.d/emulator-5556.lock.old.$$"
+  dl status --path "$L"
+  [ -e "$L.d/emulator-5554.lock.old.2147483646" ]
+  dl release --name nobody --path "$L"
+  [ "$output" = "not held by nobody" ]
+  [ ! -e "$L.d/emulator-5554.lock.old.2147483646" ]
+  [ -e "$L.d/emulator-5556.lock.old.$$" ]
+}
+
+@test "record of an id that differs only in case from the claim's device is a usage error" {
+  dl claim --name a --pid $$ --device Pixel --path "$L"
+  t=$(sed -n 's/^token //p' <<<"$output")
+  dl record --token "$t" --device pixel --path "$L"
+  [ "$status" -eq 2 ]
+  [ "$output" = "device-lock.sh: --device pixel differs only in case from a device of this claim (recorded: Pixel; one lock file on a case-insensitive disk)" ]
+  run ls "$L.d"
+  [ "$output" = Pixel.lock ]
+  dl record --token "$t" --device Pixel --device sim-1 --path "$L"
+  [ "$output" = "recorded Pixel,sim-1" ]
+  dl check --token "$t" --device Pixel --path "$L"
+  [ "$status" -eq 0 ]
+}
+
+@test "a host claim is refused beside any live device lock, the caller's own too, and a device claim beside its own host claim" {
+  dl claim --name lane-a --pid $$ --device emulator-5554 --path "$L"
+  dl claim --name lane-a --pid $$ --host --path "$L"
+  [ "$status" -eq 3 ]
+  [ "$output" = "held by lane-a (pid $$, 0s) on device emulator-5554: release the device claims first (device-lock.sh release --name lane-a)" ]
+  [ "$(sed -n 1p "$L")" = "0 9999999999 per-device-locks" ]
+  dl release --name lane-a --path "$L"
+  dl claim --name lane-a --pid $$ --host --path "$L"
+  [ "$status" -eq 0 ]
+  t=$(sed -n 's/^token //p' <<<"$output")
+  dl claim --name lane-a --pid $$ --device emulator-5554 --path "$L"
+  [ "$status" -eq 3 ]
+  [ "$output" = "held by lane-a (pid $$, 0s) for the whole host: add devices to it with device-lock.sh record --token <its token> --device <id>" ]
+  [ ! -e "$L.d/emulator-5554.lock" ]
+  dl record --token "$t" --device emulator-5554 --path "$L"
+  [ "$output" = "recorded emulator-5554" ]
+}
+
+@test "an older copy cannot take the host once a host claimer's PID dies while a device lock is live" {
+  old_copy
+  dl claim --name lane-a --pid $$ --device emulator-5554 --path "$L"
+  [ "$status" -eq 0 ]
+  # The same name's host claim, from a shell that then dies, is refused: the marker stays.
+  ( "$SCRIPTS/device-lock.sh" claim --name lane-a --pid "$BASHPID" --host --path "$L" >/dev/null || true )
+  [ "$(sed -n 1p "$L")" = "0 9999999999 per-device-locks" ]
+  old claim --name old --pid $$ --path "$L"
+  [ "$status" -eq 3 ]
+  [[ "$output" == "held by per-device-locks (pid 0, "*"s)" ]]
+  old claim --name old --pid $$ --device emulator-5556 --path "$L"
+  [ "$status" -eq 3 ]
+  dl check --name lane-a --device emulator-5554 --path "$L"
   [ "$status" -eq 0 ]
 }

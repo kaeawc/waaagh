@@ -7,7 +7,7 @@
 # and the load at each boot do.
 #
 # Usage: boot-slot.sh [--load-factor F] [--max-booted N] [--max-boots N] [--settle SECONDS]
-#                     [--wait SECONDS] [--label TEXT] -- CMD...
+#                     [--wait SECONDS] [--label TEXT] [--lock-name WHO] -- CMD...
 #   --load-factor  start CMD only while the 1-min load is below F x CPUs (default
 #                  $ORCHESTRATE_BOOT_LOAD_FACTOR or 3: 48 on 16 CPUs), as host-load.sh reads them
 #   --max-booted   also wait while the host has N or more devices booted (simulators and emulators;
@@ -22,6 +22,12 @@
 #                  start on top of this one's runtime processes (default $ORCHESTRATE_BOOT_SETTLE or 30)
 #   --wait         longest wait for the slot and for the load to fall (default $ORCHESTRATE_BOOT_WAIT
 #                  or 900); then exit 75 and the slot is released
+#   --lock-name    the caller's device-lock.sh --name (default $ORCHESTRATE_DEVICE_LOCK_NAME): a boot
+#                  also waits while a live whole-host claim (`device-lock.sh claim --host`, #616) is
+#                  held by another name, as `device-lock.sh status --host` reads it (the same lock
+#                  path: ORCHESTRATE_DEVICE_LOCK_DIR, else this checkout's repo); a boot by the
+#                  claim's own name goes on. When that status cannot be read, it says so and
+#                  gates on the load alone.
 # CMD is the boot itself (`xcrun simctl boot <udid>`, an emulator start script), not the test run
 # that follows. Called from inside a command boot-slot.sh is already running (a matrix script
 # wrapped whole, wrapping each boot again), it runs CMD in the slot already held, with no wait.
@@ -35,6 +41,7 @@ source "$here/_lib.sh"
 # shellcheck source=_slots.sh
 source "$here/_slots.sh"
 
+lock_name=${ORCHESTRATE_DEVICE_LOCK_NAME:-}
 factor=${ORCHESTRATE_BOOT_LOAD_FACTOR:-3} max_booted=${ORCHESTRATE_BOOT_MAX_BOOTED:-4} max_boots=${ORCHESTRATE_BOOT_MAX_RECENT:-3} settle=${ORCHESTRATE_BOOT_SETTLE:-30} wait_s=${ORCHESTRATE_BOOT_WAIT:-900} label=boot
 while (($#)); do
   case "$1" in
@@ -44,6 +51,7 @@ while (($#)); do
     --settle) settle=${2:-}; shift 2 ;;
     --wait) wait_s=${2:-}; shift 2 ;;
     --label) label=${2:-}; shift 2 ;;
+    --lock-name) lock_name=${2:-}; shift 2 ;;
     --) shift; break ;;
     -h | --help) orch_usage; exit 0 ;;
     *) echo "boot-slot.sh: unknown argument: $1 (put the command after --)" >&2; exit 2 ;;
@@ -85,7 +93,19 @@ over_limit() {
   fi
   if [[ -n "${booted:-}" ]] && ((booted >= max_booted)); then echo "a device to shut down ($booted booted, max $max_booted)"; return 0; fi
   if [[ -n "${recent:-}" ]] && ((recent >= max_boots)); then echo "recent boots to settle ($recent in ${window}s, max $max_boots)"; return 0; fi
+  host_claimed && return 0
   return 1
+}
+# host_claimed: prints why and returns 0 while another name holds a live whole-host device lock.
+host_claimed() {
+  local st who=""
+  if ! st=$(orch_run device-lock.sh status --host 2>/dev/null); then
+    echo "boot-slot: device-lock.sh status --host failed; not gating on a whole-host claim" >&2; return 1
+  fi
+  [[ "$st" == "held name="*" live=yes"* ]] || return 1
+  who=${st#held name=}; who=${who%% pid=*}
+  [[ "$who" != "$lock_name" ]] || return 1
+  echo "the whole-host device claim of $who to end (device-lock.sh claim --host)"
 }
 
 deadline=$(($(date +%s) + wait_s)) slot="" said=no
