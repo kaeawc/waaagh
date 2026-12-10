@@ -111,7 +111,7 @@ ENV=env_0123abc
   run rt ci-tick --dir "$d"
   [ "$status" -eq 0 ]
   [[ "$output" == *'workflows: [".github/workflows/unnamed.yml","CI","Lint"]'* ]]
-  [[ "$output" != *"{{WORKFLOWS}}"* && "$output" != *"actions/checkout"* ]]
+  [[ "$output" != *"__WORKFLOWS__"* && "$output" != *"actions/checkout"* ]]
   [[ "$output" == *"permissions: {}"* ]]
   rm "$d"/.github/workflows/{ci,lint,unnamed}.y*ml
   run rt ci-tick --dir "$d"

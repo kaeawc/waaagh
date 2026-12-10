@@ -88,7 +88,8 @@ if [[ "$op" == ci-tick ]]; then
   done
   ((${#wf[@]})) || bad "no pull_request workflow under $dir/.github/workflows"
   list=$(printf '%s\n' "${wf[@]}" | sort -u | jq -R . | jq -sc .)
-  sed "s|{{WORKFLOWS}}|$list|" "$here/../templates/ci-tick.yml"
+  # The template holds a valid YAML placeholder, ["__WORKFLOWS__"], so actionlint can lint it.
+  sed 's|\["__WORKFLOWS__"\]|'"$list"'|' "$here/../templates/ci-tick.yml"
   exit 0
 fi
 [[ "$repo" =~ $slug ]] || bad "--repo OWNER/REPO"
