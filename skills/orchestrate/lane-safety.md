@@ -31,6 +31,10 @@ ownership (`scripts/device-lock.sh`, SKILL.md "Isolation and ownership").
    a file, with nothing before it in the command but `cd` and read-only commands (`grep`, `tail`,
    `ls`, ...); a kill of literal recorded PIDs (`kill 4242 2>/dev/null`); `adb -s <your serial>
    emu kill`; and `xcrun simctl shutdown <your udid>`. A liveness probe (`kill -0 PID`) is no kill.
+   `rm [-rf] PATH... 2>/dev/null` may be quiet too (#569): stderr its only redirect, the `rm` at the
+   top level (no `&`, xargs, pipe or wrapper), every PATH literal and absolute or `~/` (no variable,
+   brace, or glob except in its last part), and strictly below a temp dir, the state root or a
+   `$WAAAGH_QUIET_RM_OK` entry, or at least one level below a lane worktree root.
 7. **Never change the orchestrator's checkout (`{{FORBIDDEN}}`).** A lane subagent starts in the
    orchestrator's working directory. You may read there; never edit, check out, pull, commit,
    stash or build there. Your first write is in your own worktree.
@@ -99,6 +103,7 @@ answers:
 | `git -c alias.NAME=VALUE ... NAME ARG...` (#594): `!SCRIPT` is judged as `sh -c 'SCRIPT ARG...'` run where git runs it: the top of the work tree that holds the directory after the command's `-C` options, else that directory (`git -C ~ -c alias.x='!rm -rf .ssh' x` runs in `~`), and also from each work tree given (`--work-tree`, `GIT_WORK_TREE` for the command or earlier on the line), which git uses when that directory lies below it (#594 review); with a git dir (`--git-dir`, `GIT_DIR`, `GIT_COMMON_DIR`), or a `-C` or work tree the hook cannot spell out, the `!` alias is refused; any other VALUE as `git VALUE ARG...` with the other global options (the last `-c` for NAME wins; names in any case); a VALUE holding an expansion the hook cannot spell out, an alias from `--config-env` or from `GIT_CONFIG_KEY_N`/`GIT_CONFIG_PARAMETERS` for the command are refused | as that command; ask | as that command; deny |
 | a destructive command that is backgrounded (`&`) or silenced (`>/dev/null`) | ask | ask |
 | a silenced stop of one named device: `adb -s SERIAL emu kill`, `simctl shutdown UDID` (not `all`, not `booted`); it loses nothing, and silence hides only "already stopped" or "no such device" | allow | allow |
+| `rm PATH... 2>/dev/null` under the conditions in rule 6 (#569) | allow | allow (the deletion checks still apply) |
 | `kill -0 PID` (also `-s 0`, `-n 0`) and `kill -l`: a liveness probe or a signal list, it signals nothing, silenced or not, whatever feeds it | allow | allow |
 | `kill $(cat PIDFILE) 2>/dev/null` (also `$(<PIDFILE)`, backticks; every PID from such a substitution) where the hook has read PIDFILE and it holds only PIDs above 1 | allow | allow |
 | `kill [-SIG] PID...` where every PID is a literal number above 1, silenced or not; a `ps -p`/`-q PID` check beside it is no process search | allow | allow |
@@ -107,6 +112,20 @@ answers:
 | the same with a missing, empty or malformed PIDFILE (a mistyped path): the reason names the path it resolved to | ask | ask |
 | the same where the hook cannot be sure it read the file the shell will read: anything before it in the command but resolved `cd DIR`s, other quiet kills and read-only commands (`grep`, `egrep`, `fgrep`, `head`, `tail`, `cut`, `cat`, `echo`, `printf`, `ls`, `wc`, `tr`, `sleep`, `date`, `pwd`, with no file redirection, wrapper or substitution); a `cd` the shell may skip or undo (after `\|\|`, in a pipeline, after `&&` unless a `cd` precedes it, or anywhere near a parenthesis); a wrapper (`sudo`, `env`, `timeout`, `bash -c`, `eval`); a pipe out of the kill; or any other redirection | ask | ask |
 | shell writes, `rm -r`, mutating `git` (`checkout`, `switch`, `reset`, `pull`, `merge`, `rebase`, `commit`, `stash`, `restore`, `apply`, `am`, `cherry-pick`, `revert`, `clean`, `add`, `rm`, `mv`, `branch -d/-m/-c/-f`, `worktree remove/move`) or an `Edit`/`Write`/`MultiEdit`/`NotebookEdit` call under a forbidden root, outside the caller's own nested worktree | allow (subagents: deny) | deny |
+
+**A subagent has no one to ask (#568).** For a call that carries an `agent_id`, every ask above is a
+deny, with a reason starting `lane safety (lane-safety.md; a subagent has no one to ask, so this is
+denied):`. `WAAAGH_SUBAGENT_ASK=ask` keeps the ask. The main session still asks.
+
+**Also judged (#609).** git clean, reset --hard and checkout follow `-c core.worktree=X` as well as
+the cwd, and the `.git` git finds from the cwd, a `cd` target or `-C` (a gitfile is followed to its
+git dir's core.worktree). `direnv exec DIR CMD` and `mise|rtx [global options] exec|x … -- CMD` are
+judged as CMD; direnv's first word is judged both as a directory and as the command, and mise
+`-C`/`--cd`, an unknown option or a missing `--` is refused; `eval "$(direnv|mise exec …)"` is not an
+environment setup. A command named by an expansion the hook cannot spell out (`$X`, `"$X"`,
+`${X}`, `$(...)`, zsh `$~X`/`$=X`/`$^X`) is refused, `$EDITOR file` and `"$@"` included; `X=ls; $X` is
+judged as `ls` unless IFS is set on the line, and `command -v` stays a lookup. Under xargs in a
+lane, `chmod/chown -R`, `tar -C {}` and `git -C {} reset --hard` are refused.
 
 A session is "in a lane" when its working directory is inside a linked git worktree, or when
 `WAAAGH_LANE_ROOT` names the lane root. The "In a lane" denials bind a **known lane**: a subagent's
