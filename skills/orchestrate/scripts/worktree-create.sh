@@ -317,7 +317,12 @@ reuse_own() {
 # succeed): after about a minute of waiting on a live owner, or when no lock can be made at all, the
 # create goes ahead without it, with a note on stderr.
 # lock_path FOLDER: the lock of a create whose directory name is FOLDER.
-lock_path() { local k=${1//[^A-Za-z0-9._+-]/_}; printf '%s\n' "$common/waaagh-worktree-create.${k:0:150}.lock"; }
+lock_path() {
+  local k=${1//[^A-Za-z0-9._+-]/_} h
+  # A long name is cut and tagged with a checksum of the whole of it, so a name and its -N never share a key.
+  if ((${#k} > 120)); then h=$(printf '%s' "$1" | cksum) && k=${k:0:100}.${h// /-}; fi
+  printf '%s\n' "$common/waaagh-worktree-create.$k.lock"
+}
 lock=$(lock_path "$folder")
 held_locks=()   # every lock this create holds; all are released on exit
 lock_note() { echo "worktree-create.sh create: $*: going ahead without the lock" >&2; }
@@ -453,16 +458,13 @@ if [[ "$base_ref" != head ]] && base=$(git -C "$top" rev-parse --verify --quiet 
 fi
 
 mkdir -p "${dest%/*}"
-# add_tree: add the worktree at the destination; made=yes when it is this call that made the branch.
+# add_tree: add the worktree at the destination; made=yes only when this call's own `git branch`
+# made worktree-<name> (it fails on a branch that exists, so a branch someone else made is never ours).
 add_tree() {
   ok=yes made=no
-  if git -C "$top" show-ref --verify --quiet "refs/heads/$branch"; then
-    # The branch outlived its worktree (a kept branch): check it out again at its old tip.
-    git -C "$top" worktree add "$dest" "$branch" >&2 || ok=no
-  else
-    made=yes
-    git -C "$top" worktree add -b "$branch" "$dest" "$base" >&2 || ok=no
-  fi
+  if ! git -C "$top" show-ref --verify --quiet "refs/heads/$branch" && git -C "$top" branch "$branch" "$base" >&2; then made=yes; fi
+  # A kept branch is checked out again at its old tip.
+  git -C "$top" worktree add "$dest" "$branch" >&2 || ok=no
 }
 add_tree
 # A -N fallback whose add failed because another create now has that destination (#614): take the
