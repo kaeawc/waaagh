@@ -113,6 +113,8 @@ ENV=env_0123abc
   [[ "$output" == *'workflows: [".github/workflows/unnamed.yml","CI","Lint"]'* ]]
   [[ "$output" != *"__WORKFLOWS__"* && "$output" != *"actions/checkout"* ]]
   [[ "$output" == *"permissions: {}"* ]]
+  # Labelling a pull request needs pull-requests: write; issues: write alone is a 403 (every run in waaagh, spectra, krit).
+  [[ "$output" == *"      pull-requests: write"* ]]
   rm "$d"/.github/workflows/{ci,lint,unnamed}.y*ml
   run rt ci-tick --dir "$d"
   [ "$status" -eq 2 ]
