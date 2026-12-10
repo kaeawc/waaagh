@@ -24,7 +24,8 @@
 #               labels older than --stale-hours with no activity since
 #   4 merge     READY (pr-ready.sh), App status success at the head, latest ledger verdict ship,
 #               no repair in flight, not held: app-broker.sh merge
-#   5 review    READY PRs with no App status at the head and no cloud-review label: add it
+#   5 review    READY PRs, and PRs otherwise READY but held until review-ship (a repair's hold),
+#               with no App status at the head and no cloud-review label: add it
 #   6 repair    BLOCK PRs with a failing check or a conflict, no cloud-repair label and none
 #               added in the last hour: add it and record the repair (review-ledger.sh repair)
 #   7 dispatch  open --ready-label issues with no worker label, no open PR closing them and no
@@ -167,9 +168,15 @@ if [[ "$main" == green ]]; then
 fi
 
 # --- 5 review --------------------------------------------------------------------------------------
-while IFS=$'\t' read -r n verdict head _; do
+# A repair holds its PR until a review says ship (review-ledger.sh repair: hold until review-ship),
+# and pr-ready.sh shows a held PR as SKIP. Such a PR, otherwise READY, is exactly what this step
+# must review: skipping it would leave the hold waiting on a review that is never asked for.
+review_held=$(orch_run hold.sh list --repo "$repo" 2>/dev/null | awk -F'\t' '$2 == "review-ship" { print $1 }' || true)
+while IFS=$'\t' read -r n verdict head _ _ detail; do
   ((reviews < review_cap)) || break
-  [[ "$verdict" == READY && "$head" =~ ^[0-9a-f]{7,40}$ ]] || continue
+  [[ "$head" =~ ^[0-9a-f]{7,40}$ ]] || continue
+  if [[ "$verdict" == SKIP && "$detail" == "hold ready-but-skipped"* ]] && grep -qx "$n" <<<"$review_held"; then :
+  elif [[ "$verdict" != READY ]]; then continue; fi
   has_label "$n" cloud-review && continue
   [[ "$(app_state "$head")" == none ]] || continue
   add_label "$n" cloud-review
