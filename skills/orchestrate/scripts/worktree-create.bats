@@ -417,6 +417,93 @@ remove() { printf '{"hook_event_name":"WorktreeRemove","cwd":"%s","worktree_path
   [ "$(git -C "$R/race" symbolic-ref --short HEAD)" = worktree-race ]
 }
 
+@test "a create that loses the branch race waits for the winner's tree and reuses it (#611)" {
+  # Widen the window git leaves between making worktree-<name> and registering the tree: a `git`
+  # first in GIT_EXEC_PATH slows the `git branch` that `worktree add -b` runs, after it succeeds.
+  # Unlocked, each loser's add fails on the existing branch, finds no tree to reuse and prints nothing.
+  local real
+  real=$(git --exec-path)
+  mkdir -p "$T/xp"
+  printf '#!/bin/bash\nexport GIT_EXEC_PATH=%q\nif [[ "$1" == branch ]]; then sleep 0.5; "$GIT_EXEC_PATH/git" "$@" || exit; sleep 2; exit 0; fi\nexec "$GIT_EXEC_PATH/git" "$@"\n' "$real" >"$T/xp/git"
+  chmod +x "$T/xp/git"
+  for k in 1 2 3; do GIT_EXEC_PATH=$T/xp create slow >"$T/out$k" 2>/dev/null & done
+  wait
+  for k in 1 2 3; do [ "$(cat "$T/out$k")" = "$R/slow" ]; done
+  [ "$(git -C "$R/slow" symbolic-ref --short HEAD)" = worktree-slow ]
+  [ ! -L "$(git -C "$M" rev-parse --path-format=absolute --git-common-dir)/waaagh-worktree-create.slow.lock" ]
+}
+
+@test "a lock left by a create that is gone is taken over" {
+  local lock
+  lock=$(git -C "$M" rev-parse --path-format=absolute --git-common-dir)/waaagh-worktree-create.stale.lock
+  # A PID no process has: a child that has exited.
+  sh -c 'exit 0' & local dead=$!
+  wait "$dead"
+  ln -s "$dead" "$lock"
+  run --separate-stderr create stale
+  [ "$status" -eq 0 ]
+  [ "$output" = "$R/stale" ]
+  [ ! -L "$lock" ]
+}
+
+@test "a live create's lock renamed mid-takeover is put back, and the create still succeeds" {
+  # The window the review found: this create reads a dead owner, and before its rename another
+  # create takes the stale lock over and makes its own. An mv shim makes that interleaving: on the
+  # takeover rename it first swaps in a lock of a live process, as that other create would.
+  local lock common realmv apid kpid
+  common=$(git -C "$M" rev-parse --path-format=absolute --git-common-dir)
+  lock=$common/waaagh-worktree-create.mid.lock
+  sh -c 'exit 0' & local dead=$!
+  wait "$dead"
+  ln -s "$dead" "$lock"
+  sleep 30 & apid=$!
+  realmv=$(command -v mv)
+  mkdir -p "$T/mvbin"
+  printf '#!/bin/bash\nif [[ "$2" == *.lock.stale.* ]] && mkdir %q 2>/dev/null; then rm -f "$1"; ln -s %q "$1"; fi\nexec %q "$@"\n' \
+    "$T/swapped" "$apid" "$realmv" >"$T/mvbin/mv"
+  chmod +x "$T/mvbin/mv"
+  # The other create finishes a second after the swap: what holds the lock then is recorded, and
+  # it ends (at most 30 s on, sleep 30 ends by itself).
+  (for _ in $(seq 300); do if [ -d "$T/swapped" ]; then break; fi; sleep 0.1; done
+    sleep 1; readlink "$lock" >"$T/seen" || true; kill "$apid") & kpid=$!
+  PATH="$T/mvbin:$PATH" run --separate-stderr create mid
+  wait "$kpid" || true
+  [ "$status" -eq 0 ]
+  [ "$output" = "$R/mid" ]
+  [ -d "$T/swapped" ]
+  [ "$(cat "$T/seen")" = "$apid" ]
+  [ ! -L "$lock" ]
+  [ -z "$(find "$common" -maxdepth 1 -name 'waaagh-worktree-create.*')" ]
+}
+
+@test "a lock that names no owner is taken over once it is a few seconds old" {
+  local lock
+  lock=$(git -C "$M" rev-parse --path-format=absolute --git-common-dir)/waaagh-worktree-create.orphan.lock
+  mkdir "$lock"
+  touch -t 202001010000 "$lock"
+  SECONDS=0
+  run --separate-stderr create orphan
+  [ "$status" -eq 0 ]
+  [ "$output" = "$R/orphan" ]
+  [ ! -e "$lock" ]
+  [ "$SECONDS" -lt 30 ]
+}
+
+@test "creates of different names do not wait on each other" {
+  # Each create's `git branch` (run by `worktree add -b`) is slowed to 3 s; three in turn take 9 s.
+  local real k
+  real=$(git --exec-path)
+  mkdir -p "$T/xp"
+  printf '#!/bin/bash\nexport GIT_EXEC_PATH=%q\nif [[ "$1" == branch ]]; then sleep 3; fi\nexec "$GIT_EXEC_PATH/git" "$@"\n' "$real" >"$T/xp/git"
+  chmod +x "$T/xp/git"
+  SECONDS=0
+  for k in 1 2 3; do GIT_EXEC_PATH=$T/xp create "par$k" >"$T/out$k" 2>/dev/null & done
+  wait
+  local took=$SECONDS
+  for k in 1 2 3; do [ "$(cat "$T/out$k")" = "$R/par$k" ]; done
+  if [[ ":${SHELLOPTS:-}:" != *:xtrace:* ]]; then [ "$took" -lt 8 ]; fi
+}
+
 @test "remove takes the trees create put in .claude/worktrees for bare, submodule and separate-git-dir layouts" {
   export WAAAGH_WORKTREE_HOOK=off
   # Bare plus a linked worktree.

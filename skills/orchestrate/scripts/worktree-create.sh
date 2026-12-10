@@ -18,7 +18,7 @@
 #   in this run: a linked worktree of this repository (never the main checkout) that has
 #   worktree-<name> checked out, is on disk, is not marked prunable and whose .git leads here,
 #   wherever it is, is reused (its path printed), also when a concurrent create of the name won the
-#   race; a kept worktree-<name> branch is checked out again; a path taken by anything (a lane on
+#   race (creates of one name take turns, a lock in the git dir); a kept worktree-<name> branch is checked out again; a path taken by anything (a lane on
 #   its own branch in the shared root, a stray directory, any registration, even one whose directory
 #   is gone) is left untouched and <path>-2, -3 ... is used. worktree-<name> held by a tree that is
 #   not there fails with git's message, as the default does. A tree mid-rebase, -am or -bisect of
@@ -302,6 +302,75 @@ reuse_own() {
   done < <(worktrees "$top")
   return 0
 }
+
+# One create of a name at a time (#611). Without it a create that loses to a concurrent create of
+# the same name sees the winner's new branch before the winner's tree is registered and checked
+# out: its own `worktree add -b` fails, reuse_own finds no tree yet, and it fails. Holding the lock,
+# a waiter starts after the winner is done and reuses its tree. Creates of different names never
+# wait on each other. The lock is a symlink in the git common dir,
+# waaagh-worktree-create.<name>.lock (<name> as its directory, each character outside
+# [A-Za-z0-9._+-] a _), whose target is its owner's PID: `ln -s` makes it and records its owner in
+# one step, so no lock of this hook is ever without one. It is removed on exit. One whose owner is
+# gone, or that names no owner and is 5 s old, is taken over: renamed to a name of this create's own,
+# then checked to be the one judged stale (a live create's lock renamed in between is put back).
+# Nothing about the lock fails a create (this hook never fails where Claude Code's default would
+# succeed): after about a minute of waiting on a live owner, or when no lock can be made at all, the
+# create goes ahead without it, with a note on stderr.
+lock_key=${folder//[^A-Za-z0-9._+-]/_}
+lock=$common/waaagh-worktree-create.${lock_key:0:150}.lock
+lock_note() { echo "worktree-create.sh create: $*: going ahead without the lock" >&2; }
+lock_owner() { readlink "$lock" 2>/dev/null || true; }
+unlock() { if [[ "$(lock_owner)" == "$$" ]]; then rm -f "$lock" 2>/dev/null || true; fi; }
+# lock_age: seconds since the lock (the link itself, not its target) was made; nothing when unknown.
+lock_age() {
+  local m now
+  m=$(stat -c %Y "$lock" 2>/dev/null || stat -f %m "$lock" 2>/dev/null) || return 0
+  now=$(date +%s 2>/dev/null) || return 0
+  if [[ "$m" =~ ^[0-9]+$ && "$now" =~ ^[0-9]+$ ]]; then echo $((now - m)); fi
+}
+# take_over SEEN: remove the lock when it is still the one read as SEEN (its target; empty for a
+# lock that names no owner). It is renamed first, so no other create's lock is ever removed: one
+# made between the read and the rename is seen after it, and put back as it was.
+take_over() {
+  local held=$lock.stale.$$.$RANDOM back
+  [[ "$(lock_owner)" == "$1" ]] || return 0
+  mv "$lock" "$held" 2>/dev/null || return 0
+  back=$(readlink "$held" 2>/dev/null || true)
+  if [[ "$back" == "$1" ]]; then rm -rf "$held" 2>/dev/null || true; return 0; fi
+  ln -sn "$back" "$lock" 2>/dev/null || echo "worktree-create.sh create: could not put back the lock of create $back (another create took it)" >&2
+  rm -f "$held" 2>/dev/null || true
+}
+take_lock() {
+  local i owner="" age="" orphan=0 fails=0
+  for ((i = 0; i < 600; i++)); do
+    # Held only when the lock now names this create: onto a directory `ln` makes the link inside it
+    # (and so is not tried on one, which would also make it look new).
+    if ! [[ -d "$lock" && ! -L "$lock" ]] && ln -sn "$$" "$lock" 2>/dev/null; then
+      if [[ "$(lock_owner)" == "$$" ]]; then trap unlock EXIT; return 0; fi
+      rm -f "$lock/$$" 2>/dev/null || true
+    fi
+    owner=$(lock_owner)
+    # Put back by another create's takeover after this one's check: it is this create's lock.
+    if [[ "$owner" == "$$" ]]; then trap unlock EXIT; return 0; fi
+    if [[ "$owner" =~ ^[0-9]+$ ]]; then
+      fails=0 orphan=0
+      if ! kill -0 "$owner" 2>/dev/null; then take_over "$owner"; continue; fi
+    elif [[ -L "$lock" || -e "$lock" ]]; then
+      # Names no owner (not made by this hook, or unreadable): stale once 5 s old, or once seen so
+      # for 5 s when its age cannot be read.
+      fails=0 orphan=$((orphan + 1)) age=$(lock_age)
+      if [[ -n "$age" && "$age" -ge 5 ]] || [[ -z "$age" && "$orphan" -ge 50 ]]; then take_over "$owner"; continue; fi
+    else
+      # ln failed with nothing there: an unwritable git dir, or a lock released just now.
+      fails=$((fails + 1))
+      if ((fails >= 3)); then lock_note "cannot make the lock $lock"; return 0; fi
+    fi
+    sleep 0.1 2>/dev/null || true
+  done
+  lock_note "$lock held by ${owner:-an unknown process} for over a minute"
+}
+# In a `||` list errexit is off inside take_lock: no failure there ends the hook.
+take_lock || lock_note "the lock failed"
 reuse_own
 
 dest=""
