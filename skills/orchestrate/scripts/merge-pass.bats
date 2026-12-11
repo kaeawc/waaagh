@@ -178,27 +178,25 @@ mp() { run "$SCRIPTS/merge-pass.sh" --repo o/r "$@"; }
   [ "${lines[1]}" = "merged 7" ]
 }
 
-@test "--max-untested caps merges by commits past the last green run, and holds at the limit" {
+@test "--max-untested reports commits past the last green run and never caps or holds (#660)" {
   jq -n '{workflow_runs: [{name: "Lint", head_sha: "lint000000", created_at: "2026-11-02"},
     {name: "On Merge", head_sha: "older00000", created_at: "2026-11-01"},
     {name: "On Merge", head_sha: "deadbeef00", created_at: "2026-11-03"}]}' >"$FX/green"
   echo 1 >"$FX/ahead"
   mp --max-untested 3 --workflow "On Merge"
   [ "$status" -eq 0 ]
-  [ "${lines[2]}" = "pass merged=2 held=0 ready=3 cap=2 untested=1" ]
+  [ "${lines[3]}" = "pass merged=3 held=0 ready=3 cap=8 untested=1" ]
   grep -qx 'main-health --repo o/r --workflow On Merge' "$FX/calls"
   echo 3 >"$FX/ahead"
   mp --max-untested 3 --workflow "On Merge"
-  [ "$status" -eq 4 ]
-  [ "${lines[0]}" = "hold untested=3 since=deadbeef0" ]
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "untested=3 since=deadbeef0 (at or past --max-untested 3; merging continues)" ]
+  [ "${lines[4]}" = "pass merged=3 held=0 ready=3 cap=8 untested=3" ]
   grep -q '^gh api repos/o/r/compare/deadbeef00...main' "$FX/calls"   # the newest green run
   echo '{"workflow_runs": []}' >"$FX/green"
   mp --max-untested 3 --workflow 'On "Merge"'
-  [ "$status" -eq 4 ]
-  [[ "${lines[0]}" == 'hold untested=unknown since=- (no green On "Merge" run on main)' ]]
-  mp --max-untested 3 --workflow "On Merge"
-  [ "$status" -eq 4 ]
-  [[ "${lines[0]}" == "hold untested=unknown since=- (no green On Merge run on main)" ]]
+  [ "$status" -eq 0 ]
+  [[ "${lines[0]}" == 'untested=unknown since=- (no green On "Merge" run on main)' ]]
 }
 
 @test "review #424: a device-recheck crash holds; met holds are released; a short page is reported" {

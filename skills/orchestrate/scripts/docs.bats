@@ -79,8 +79,8 @@ has() { grep -qF -- "$2" "$1" || { echo "missing in ${1#"$ROOT"/}: $2"; return 1
     has "$f" "forward-fix.md"
   done
   # The old rule is gone everywhere.
-  ! grep -rn "holds merges\|red main holds\|MAIN_RED.*hold\|merge nothing; file one\|only that fix merges" \
-    "$ROOT/skills" --include=*.md --include=*.txt
+  ! grep -rn "holds merges\|red main holds\|MAIN_RED.*hold\|merge nothing; file one\|only that fix merges\|stay held until the default branch\|), and while the default branch is red\|holds at the limit" \
+    "$ROOT/skills" "$ROOT/README.md" --include=*.md --include=*.txt --include=*.sh
 }
 
 @test "the desktop PR monitor call sequence is documented exactly (#27)" {

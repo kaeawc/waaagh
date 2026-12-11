@@ -290,7 +290,7 @@ case "$cmd" in
       echo "rerun requested: run $run_id; MAIN_RED kept until main is green (merges continue)"
     fi
     if [[ -n "$issue" ]]; then
-      body="Triage tick: re-ran $what (https://github.com/$repo/actions/runs/$run_id). Merges stay held until the default branch is green; a second failure of this run is treated as a real red."
+      body="Triage tick: re-ran $what (https://github.com/$repo/actions/runs/$run_id). Merges continue (forward-fix.md); a second failure of this run is treated as a real red."
       if ! out=$(gh issue comment "$issue" --repo "$repo" --body "$body" 2>&1); then
         rec "note-failed issue=$issue"
         echo "note failed on issue $issue: ${out:0:200}"

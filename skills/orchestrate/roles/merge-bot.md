@@ -13,7 +13,7 @@ merge. Every READY PR (its own checks green, review ship) merges; one other lane
 
 **Holds** live in one file, `{{STATE}}/holds`, kept only by `{{SCRIPTS}}/hold.sh` (#196). Each line is
 `<pr> until:<event> since:<iso> <reason>`, where the event is machine-checkable: `device-recheck`,
-`main-green`, `review-ship`, `merged:N`, `closed:N`, `at:<iso>` or `owner`. `pr-ready.sh` skips every held PR by
+`main-green` (only when this PR itself depends on main's fix; a red main is never a reason to hold other PRs: `forward-fix.md`), `review-ship`, `merged:N`, `closed:N`, `at:<iso>` or `owner`. `pr-ready.sh` skips every held PR by
 itself; pass `--hold N` only for a PR your prompt names that is not in the file yet, and add it:
 `hold.sh add --repo {{REPO}} --pr N --until <event> --reason "<why>"`. Release a hold only with
 `hold.sh release --repo {{REPO}} --pr N --note "<evidence>"`: it removes the line and writes the
@@ -74,7 +74,7 @@ it and run the `gh pr edit N --base <branch>` it prints (the finished base PR's 
    report it as held with the line (`{{SCRIPTS}}/../regression-gates.md`).
    A standing merge loop can run steps 2-3 as one script instead: `{{SCRIPTS}}/merge-pass.sh
    --repo {{REPO}} {{AUTHORS}} {{IGNORE_CHECKS}} {{EXCLUDE_LABELS}} [--cap N] [--max-untested N
-   --workflow NAME]` each pass, then sleep. It runs `hold.sh check --release`, pr-ready (the
+   --workflow NAME]` each pass (`--max-untested` only reports commits past the last green run; it never holds), then sleep. It runs `hold.sh check --release`, pr-ready (the
    priority file's PRs in PR_READY_EXTRA), `shipped-blocked.sh`, `device-recheck.sh check` and
    pr-merge.sh as above, and reports `merged`, `hold`, `released`, `note` and `refresh` lines
    (and supersede-label.sh's lines: it runs that step too; a failed read is one `warn supersede` line and the pass goes on). A `refresh <n> <head> only red check: <name>` row is a PR blocked only by an approval-file gate: run `{{SCRIPTS}}/approval-refresh.sh --repo {{REPO}} --pr <n>` (the approve command comes from `<state dir>/approval-refresh.env`), and report its result line and its `next:` command like a `shipped-blocked` line; it commits and pushes nothing, and `failed` is reported with its reason (`regression-gates.md` section 4). Still yours:
