@@ -9,7 +9,7 @@ routines while the owner's host is off. Each repository has five routines, and a
 | worker-implement | GitHub `issues` events | Opus | the repo | an issue labelled `cloud-dispatch`: implement it per `.claude/briefs/implement.md` |
 | worker-repair | `pull_request` events, label `cloud-repair` | Opus | the repo | repair the PR per `.claude/briefs/repair.md` |
 | worker-review | `pull_request` events, label `cloud-review` | Sonnet | the repo, waaagh | review the head SHA, then have the App broker post `orchestrate/review` |
-| worker-triage | `issues` events, label `cloud-triage` | Sonnet | the repo | diagnose the red runs the `main-red` issue names: re-run a flake once, mark a clear fix `cloud-ready`, or leave it for the owner |
+| worker-triage | `issues` events, label `cloud-triage` | Sonnet | the repo, waaagh | diagnose the red runs the `main-red` issue names: have the App broker re-run a flake once (`app-broker.sh rerun`, #648), mark a clear fix `cloud-ready`, or leave it for the owner |
 
 The orchestrator's event triggers come from `routines.sh hook --role orchestrator`, which prints
 four bodies, one per line: send each with `RemoteTrigger create_webhook_trigger`. The ci-tick
@@ -63,6 +63,7 @@ Prerequisites, per target repository. Check each one, and fix any that is missin
    - Contents: write
    - Pull requests: write
    - Commit statuses: write
+   - Actions: write (the broker's `rerun`, which worker-triage uses to re-run a flake, #648)
 
    The repository has the secrets `GH_APP_ID` and `GH_APP_PRIVATE_KEY`.
 2. **The App broker workflow.** Commit the output of `scripts/app-broker.sh workflow` as

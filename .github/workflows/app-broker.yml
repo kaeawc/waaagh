@@ -1,12 +1,13 @@
 # waaagh App broker (kaeawc/waaagh#268): acts as the repository's GitHub App for a cloud session that
 # must never see the App's key. A session starts it (waaagh's app-broker.sh) with op=status to post
-# the `orchestrate/review` commit status on a PR's head, or op=merge to merge that PR at that head
-# once the App's own `orchestrate/review` there is success. The work is the kaeawc/waaagh
+# the `orchestrate/review` commit status on a PR's head, op=merge to merge that PR at that head
+# once the App's own `orchestrate/review` there is success, or op=rerun to re-run a failed workflow
+# run once (#648). The work is the kaeawc/waaagh
 # actions/app-broker composite action, pinned to a commit: it mints the App token from this
 # repository's GH_APP_ID / GH_APP_PRIVATE_KEY secrets, scoped to this repository and to the one
 # permission the write needs.
 # Triggers: a `repository_dispatch` event of type app-broker, with the request in client_payload
-# (op, pr, sha, state, description, method). Sending one needs only Contents write, which a Claude
+# (op, pr, sha, state, description, method; run and full for op=rerun). Sending one needs only Contents write, which a Claude
 # Code cloud session has; workflow_dispatch needs Actions write, which it does not. workflow_dispatch
 # stays for a manual run from the Actions tab. Both are checked the same way.
 # Callers: the actors listed in the APP_BROKER_ACTORS repository variable (comma-separated logins),
@@ -22,18 +23,31 @@ on:
   workflow_dispatch:
     inputs:
       op:
-        description: "status (post orchestrate/review) or merge (merge at sha once it is success)"
+        description: "status (post orchestrate/review), merge (merge at sha once it is success) or rerun (re-run a failed run once)"
         required: true
         type: choice
-        options: [status, merge]
+        options: [status, merge, rerun]
       pr:
-        description: "Pull request number"
-        required: true
+        description: "op=status or merge: the pull request number"
+        required: false
         type: string
+        default: ""
       sha:
-        description: "The PR head commit (40 hex characters) the status or merge is for"
-        required: true
+        description: "op=status or merge: the PR head commit (40 hex characters) the status or merge is for"
+        required: false
         type: string
+        default: ""
+      run:
+        description: "op=rerun: the workflow run ID"
+        required: false
+        type: string
+        default: ""
+      full:
+        description: "op=rerun: re-run every job, not only the failed ones"
+        required: false
+        type: choice
+        options: ["false", "true"]
+        default: "false"
       state:
         description: "op=status: the status state"
         required: false
@@ -53,12 +67,13 @@ on:
         default: squash
 
 permissions:
+  actions: read
   contents: read
   pull-requests: read
   statuses: read
 
 concurrency:
-  group: app-broker-${{ github.event.inputs.pr || github.event.client_payload.pr }}
+  group: app-broker-${{ github.event.inputs.pr || github.event.client_payload.pr || format('run-{0}', github.event.inputs.run || github.event.client_payload.run) }}
   cancel-in-progress: false
 
 jobs:

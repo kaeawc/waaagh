@@ -89,15 +89,21 @@ ENV=env_0123abc
   [ "$(jq -sc '.[1].filter.clauses[0] | [.field, .op]' <<<"$output")" = '["pr.merged","FILTER_OP_EQ"]' ]
 }
 
-@test "render: triage is a Sonnet worker with no schedule, on the repo alone" {
+@test "render: triage is a Sonnet worker with no schedule, on the repo and waaagh; re-runs go through the broker" {
   run rt render --role triage --repo o/r --env "$ENV"
   [ "$status" -eq 0 ]
   [ "$(jq -r .name <<<"$output")" = "travel: worker-triage (o/r)" ]
   [ "$(jq -r '.cron_expression // "none"' <<<"$output")" = none ]
   [ "$(jq -r .job_config.ccr.session_context.model <<<"$output")" = claude-sonnet-5-5 ]
-  [ "$(jq -c '[.job_config.ccr.session_context.sources[].git_repository.url]' <<<"$output")" = '["https://github.com/o/r"]' ]
+  [ "$(jq -c '[.job_config.ccr.session_context.sources[].git_repository.url]' <<<"$output")" = '["https://github.com/o/r","https://github.com/kaeawc/waaagh"]' ]
   p=$(jq -r '.job_config.ccr.events[0].data.message.content' <<<"$output")
   [[ "$p" == *"cloud-triage"* && "$p" == *"repos/o/r/actions/runs/"* && "$p" != *"{{"* ]]
+  # The session has no Actions write (#648): the App re-runs, and the prompt never POSTs a rerun.
+  [[ "$p" == *'"$SCRIPTS/app-broker.sh" rerun --repo o/r --run <id>'* && "$p" == *"kaeawc/waaagh checkout"* ]]
+  [[ "$p" != *"POST repos/o/r/actions/runs/"* ]]
+  # waaagh's own triage routine lists it once.
+  run rt render --role triage --repo kaeawc/waaagh --env "$ENV"
+  [ "$(jq -c '[.job_config.ccr.session_context.sources[].git_repository.url]' <<<"$output")" = '["https://github.com/kaeawc/waaagh"]' ]
 }
 
 @test "ci-tick: names every pull_request workflow, none twice, never itself or the broker; no PR code runs" {

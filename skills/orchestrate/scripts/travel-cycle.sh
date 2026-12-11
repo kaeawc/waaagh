@@ -27,8 +27,10 @@
 #               no repair in flight, not held: app-broker.sh merge
 #   5 review    READY PRs, and PRs otherwise READY but held until review-ship (a repair's hold),
 #               with no App status at the head and no cloud-review label: add it
-#   6 repair    BLOCK PRs with a failing check or a conflict, no cloud-repair label and none
-#               added in the last hour: add it and record the repair (review-ledger.sh repair)
+#   6 repair    BLOCK PRs with a failing check or a conflict, and PRs whose App orchestrate/review
+#               at the head is failure (fix-first), with no cloud-repair label and none added in
+#               the last hour (fix-first: none ever at that head): add it and record the repair
+#               (review-ledger.sh repair)
 #   7 dispatch  open --ready-label issues with no worker label, no open PR closing them and no
 #               open blocker (open-blockers.sh): add cloud-dispatch until --busy labels are live
 #   8 hygiene   strip Co-Authored-By and "Generated with" lines from bodies of PRs on work/*-auto
@@ -220,11 +222,30 @@ recent_repair() { # N: a cloud-repair label added in the last hour, per the jour
   [[ -f "$sdir/journal.tsv" ]] || return 1
   awk -F'\t' -v n="item=$1 " -v since="$(orch_iso $((now - 3600)))" '$1 >= since && $3 == "label" && index($4 " ", n) == 1 && $4 ~ /label=cloud-repair/ { f = 1 } END { exit !f }' "$sdir/journal.tsv"
 }
+head_repaired() { # N HEAD: a cloud-repair label was ever journaled for N at HEAD (its first 9 characters)
+  [[ -f "$sdir/journal.tsv" ]] || return 1
+  awk -F'\t' -v n="item=$1 " -v h="head=${2:0:9}" '$3 == "label" && index($4 " ", n) == 1 && $4 ~ /label=cloud-repair/ && index($4 " ", h " ") { f = 1 } END { exit !f }' "$sdir/journal.tsv"
+}
+# A fix-first verdict is a failing commit status, not a failing check run, and readiness ignores
+# orchestrate/review (#610), so the row alone never shows it: read the App's status at the head
+# (#647). It needs one repair per head: a repair that pushes nothing is not sent again. Once the
+# ledger mirrors the verdict, pr-ready.sh shows the PR as SKIP review:fix-first, and a repaired PR
+# as SKIP hold (review-ship): both count. Forks, label exclusions and other holds do not.
+fix_first_candidate() { # N VERDICT DETAIL
+  case "$2" in
+    READY | BEHIND | WAIT | BLOCK) return 0 ;;
+    SKIP) [[ "$3" == review:* || "$3" == draft* ]] || { [[ "$3" == hold* ]] && grep -qx "$1" <<<"$review_held"; } ;;
+    *) return 1 ;;
+  esac
+}
 while IFS=$'\t' read -r n verdict head mergeable _ detail; do
   ((repairs < repair_cap)) || break
-  [[ "$verdict" == BLOCK && "$n" =~ ^[0-9]+$ ]] || continue
-  [[ "$detail" == *fail:* || "$mergeable" == CONFLICTING ]] || continue
+  [[ "$n" =~ ^[0-9]+$ ]] || continue
   has_label "$n" cloud-repair && continue
+  if [[ "$verdict" == BLOCK && ("$detail" == *fail:* || "$mergeable" == CONFLICTING) ]]; then :
+  elif fix_first_candidate "$n" "$verdict" "$detail" && [[ "$head" =~ ^[0-9a-f]{7,40}$ ]] && ! head_repaired "$n" "$head" &&
+    [[ "$(app_state "$head")" == failure ]]; then :
+  else continue; fi
   recent_repair "$n" && continue
   add_label "$n" cloud-repair
   [[ "$dry" == yes ]] || orch_run review-ledger.sh repair --repo "$repo" --pr "$n" --session "label:cloud-repair" >/dev/null 2>&1 || true

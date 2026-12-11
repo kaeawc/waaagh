@@ -10,6 +10,9 @@ Prior art from other agent skills (pstack's create and maintain formal verificat
 `statechart`, and `agent-formal-verify`), compared with waaagh's own gates, is in
 [`formal-verification-prior-art.md`](formal-verification-prior-art.md) (#484).
 
+Checking real runs against these models (trace validation, #481) is designed in
+[`trace-validation.md`](trace-validation.md).
+
 ## Tools and versions
 
 | Tool | Version | Source | Size |
