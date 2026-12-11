@@ -56,8 +56,11 @@ calls() { [ -f "$FX/calls" ] || { echo 0; return; }; grep -cF -- "$1" "$FX/calls
 }
 
 @test "merge: only READY, App success at the head, ledger ship, no repair, not held; then the lease is released" {
-  printf '5\tREADY\t%s\tMERGEABLE\t3\t-\n6\tREADY\t%s\tMERGEABLE\t3\t-\n7\tREADY\t%s\tMERGEABLE\t3\t-\n' "$H40" "$B40" "$C40" >"$FX/rows"
+  # pr-ready.sh prints heads abbreviated to 9 characters; the merge reads the full SHA from the PR.
+  printf '5\tREADY\t%s\tMERGEABLE\t3\t-\n6\tREADY\t%s\tMERGEABLE\t3\t-\n7\tREADY\t%s\tMERGEABLE\t3\t-\n' "${H40:0:9}" "${B40:0:9}" "${C40:0:9}" >"$FX/rows"
+  for p in 5:$H40 6:$B40 7:$C40; do jq -n --arg s "${p#*:}" '{head: {sha: $s}}' >"$FX/pull-${p%%:*}.json"; done
   app_status "$H40" success; app_status "$B40" success "someone"; app_status "$C40" success
+  app_status "${H40:0:9}" success; app_status "${B40:0:9}" success "someone"; app_status "${C40:0:9}" success
   printf 'x\t5\tship\t%s\t-\n' "$H40" >"$FX/ledger-5"
   printf 'x\t7\tship\t%s\t-\n' "$C40" >"$FX/ledger-7"; echo 7 >"$FX/held"
   pr 5; pr 6; pr 7
@@ -78,6 +81,18 @@ calls() { [ -f "$FX/calls" ] || { echo 0; return; }; grep -cF -- "$1" "$FX/calls
   run cyc
   [[ "$output" == *"merged #5 (confirmed)"* && "$output" == *"main=red" ]]
   [ "$(calls 'app-broker.sh merge')" -eq 0 ]
+}
+
+@test "merge: a PR whose head moved past the READY row's abbreviated head, or is unreadable, is not merged" {
+  printf '5\tREADY\t%s\tMERGEABLE\t3\t-\n6\tREADY\t%s\tMERGEABLE\t3\t-\n' "${H40:0:9}" "${B40:0:9}" >"$FX/rows"
+  jq -n --arg s "$C40" '{head: {sha: $s}}' >"$FX/pull-5.json"   # moved on
+  for s in "$H40" "${H40:0:9}" "$B40" "${B40:0:9}"; do app_status "$s" success; done
+  printf 'x\t5\tship\t%s\t-\n' "$H40" >"$FX/ledger-5"; printf 'x\t6\tship\t%s\t-\n' "$B40" >"$FX/ledger-6"
+  pr 5; pr 6
+  run cyc
+  [ "$status" -eq 0 ]
+  [ "$(calls 'app-broker.sh merge')" -eq 0 ]
+  [[ "$output" == *"pass merged=0 "* ]]
 }
 
 @test "review, repair and dispatch labels respect their caps, the busy target and blockers" {
@@ -121,7 +136,7 @@ calls() { [ -f "$FX/calls" ] || { echo 0; return; }; grep -cF -- "$1" "$FX/calls
 
 @test "--dry-run takes no lease and writes nothing; it says what it would do" {
   printf '5\tREADY\t%s\tMERGEABLE\t3\t-\n6\tREADY\t%s\tMERGEABLE\t3\t-\n' "$H40" "$B40" >"$FX/rows"
-  app_status "$H40" success; printf 'x\t5\tship\t%s\t-\n' "$H40" >"$FX/ledger-5"; pr 5; pr 6
+  app_status "$H40" success; printf 'x\t5\tship\t%s\t-\n' "$H40" >"$FX/ledger-5"; pr 5; pr 6; jq -n --arg s "$H40" '{head: {sha: $s}}' >"$FX/pull-5.json"
   run cyc --dry-run
   [ "$status" -eq 0 ]
   [[ "$output" == *"would app-broker.sh merge --pr 5 --sha $H40"* ]]
