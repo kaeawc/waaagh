@@ -22,9 +22,15 @@
 #             hasMore). Only the worker's own lines move a message: naming its id -> delivered, a
 #             line that starts with "ACK <id>" -> acked, one that starts with "DONE <id> <evidence>"
 #             (a URL, a #N or a 7-40 hex SHA) -> done; the message showing in the transcript is not
-#             proof. Prints "duplicate ..." once per unconfirmed-... id, and "cursor-jump ..."
-#             (exit 6) when the digest says "more activity: call again", when after=M passed more
-#             messages than it showed since N (or --after), or on a page with hasMore: true.
+#             proof. Leading markdown ("**", "> ", "- ", "1. ") and evidence in backticks, <...> or
+#             a [markdown](link) still count. In a follow digest, which joins consecutive worker
+#             messages on one line, a sentence end (". ", "! ", "? ") also starts a line; a DONE
+#             clipped or mid-sentence there needs a hive_get_session_messages read. Prints
+#             "duplicate ..." once per unconfirmed-... id, and "cursor-jump ..." (exit 6) when the
+#             digest's own line (the after= line, not a worker's quote) says "more activity: call
+#             again", when after=M passed more messages than it showed since N (or --after; a
+#             notice and a reply joined on one worker line count as two), or on a page with
+#             hasMore: true.
 #   hive-guard resume --state S         exit 0 only when S is archived; else 3
 #             (hive_resume_session resumes an archived session only)
 #   hive-guard launch --conflict FILE   a saved hive_launch_session answer: on a 409
@@ -36,8 +42,9 @@
 #             PR, comment or commit URL, or a file:line); failed: it expired, was refused or the
 #             peer ended without it. States only move forward.
 #   reply --from PEER --text REPLY
-#             read a peer's reply and apply every "ACK <id>" and "DONE <id> <evidence>" line in it
-#             for messages sent to PEER; prints one "<id> <state>" line per change
+#             read a peer's reply and apply every line in it that starts (after markdown) with
+#             "ACK <id>" or "DONE <id> <evidence>", for messages sent to PEER; a promise or a
+#             negation mid-line moves nothing; prints one "<id> <state>" line per change
 #   say --id ID       one line for the owner, in exact words ("queued to triage, no receipt yet")
 #   status [--open] [--to PEER]
 #             id, peer, state, age in minutes, ref, summary per message (--open: not done/failed)
@@ -251,19 +258,27 @@ hive_rows() {
       return n > 0 ? n : 1
     }
     { sub(/\r$/, "") }
-    /^Since message [0-9]+:/ { n = $3; sub(/:.*/, "", n); print "since\037" n; ok = 1; next }
+    /^Since message [0-9]+:/ { n = $3; sub(/:.*/, "", n); print "since\037" n; ok = 1; seen = 1; next }
     /^after=[0-9]+/ { v = substr($0, 7); sub(/[^0-9].*/, "", v); print "after\037" v; ok = 1 }
     /^  [a-z]+: / {
       label = substr($0, 3); sub(/:.*/, "", label); body = substr($0, length(label) + 5)
       gsub(/\037/, " ", body)
       weight = 1
       if (label == "tools") weight = w(body)
-      if (label == "worker" && body ~ /^⚙/) { c = body; weight = gsub(/⚙/, "", c) }
+      if (label == "worker" && index(body, "⚙")) {
+        # One message per notice, one for a reply before the first notice, and one for a reply
+        # joined after a notice (text past the notice sentence: "⚙ **Disk** Grown. Running tests.").
+        k = split(body, part, /⚙/); weight = k - 1
+        if (part[1] ~ /[^ ]/) weight++
+        for (i = 2; i <= k; i++) if (part[i] ~ /[.!?)] +[^ ]/) weight++
+      }
       print "msg\037\037\037" label "\037" weight "\037" body
       if (label == "you") next
       msg = 1
     }
-    /more activity: call again/ || (!msg && tolower($0) ~ /more activity|call again/) { print "more\0371" }
+    # The cut-short hint is a line of the digest itself (the after= line, or a line of its own
+    # after "Since message"); a worker line quoting it is not the signal, nor is the title.
+    !msg && (/^after=[0-9]/ || seen) && tolower($0) ~ /more activity|call again/ { print "more\0371" }
     { msg = 0 }
     END { if (!ok) exit 3 }' "$1"
 }
@@ -272,8 +287,37 @@ hive_rows() {
 # A clipped word (ending in …) is not evidence.
 evidence_ok() { [[ "$1" != *"…"* ]] && [[ "$1" =~ ^https?://[^[:space:]]+$ || "$1" =~ ^#[0-9]+$ || "$1" =~ ^[0-9a-fA-F]{7,40}$ ]]; }
 
+# md_lead LINE: sets md to LINE without leading blanks and markdown (a "> " quote, a "- ", "* ",
+# "+ " or "1. " list mark, a "## " heading, "**", "__", "*", "_" or a backtick), so "**ACK r1**",
+# "> ACK r1" and "- DONE r1 #9" start with ACK or DONE.
+md_lead() {
+  local prev
+  md=$1
+  while :; do
+    prev=$md
+    md=${md#"${md%%[![:space:]]*}"}
+    case "$md" in
+      '>'* | '*'* | '_'* | '`'* | '+ '* | '- '*) md=${md:1} ;;
+      '#'*) [[ "$md" =~ ^#{1,6}[[:space:]] ]] && md=${md#"${md%%[!#]*}"} ;;
+      [0-9]*) [[ "$md" =~ ^[0-9]+[.\)][[:space:]] ]] && md=${md#*[.\)]} ;;
+    esac
+    [[ "$md" != "$prev" ]] || break
+  done
+}
+
+# done_ev REST: sets ev to the evidence word that opens REST (the text after "DONE rN"), unwrapped
+# from markdown: "[PR 9](URL)" or "<URL>" gives URL, "`0a1b2c3`" or "**#9**" the word inside, and
+# trailing punctuation goes. The caller still checks it with evidence_ok.
+done_ev() {
+  local link='^\[[^]]*\]\(<?([^)[:space:]>]+)>?\)'
+  if [[ "$1" =~ $link ]]; then ev=${BASH_REMATCH[1]}; return; fi
+  ev=${1%%[[:space:]]*}
+  while [[ "$ev" == [\`*_\<\(\[]* ]]; do ev=${ev:1}; done
+  while [[ "$ev" == *[\`*_\>\)\].,\;:!?] ]]; do ev=${ev%?}; done
+}
+
 hive_ack() {
-  local rows peer=hive:$session kind seq mid role weight body rid st want ev line hi="" since="" cur="" latest="" more=0 json=0 count=0 shown="" rc=0 jump=0 dups=$state/relay-hive-dups.tsv
+  local rows peer=hive:$session kind seq mid role weight body rid st want ev md line hi="" since="" cur="" latest="" more=0 json=0 count=0 shown="" rc=0 jump=0 dups=$state/relay-hive-dups.tsv
   local -a worker=() lines=()
   rows=$(hive_rows "$follow" 2>/dev/null) || { echo "relay.sh: $follow is not a hive_follow or hive_get_session_messages answer" >&2; return 2; }
   touch "$dups"
@@ -305,16 +349,18 @@ hive_ack() {
       # so a promise ("I will reply DONE r1 ..."), a negation ("cannot ACK r1") or a clipped reply
       # ("DONE r1 …") is at most delivered.
       if [[ -z "$want" && " $body " =~ [^A-Za-z0-9_]${rid}[^A-Za-z0-9_] ]]; then want=delivered; fi
+      # A follow digest puts each message on one line and joins consecutive worker messages with
+      # a space, so there a message can also start after a sentence end (". ", "! ", "? ").
+      if ((!json)); then body=${body//. /.$'\x1e'} body=${body//! /!$'\x1e'} body=${body//\? /?$'\x1e'}; fi
       IFS=$'\x1e' read -r -a lines <<<"$body"
       for line in "${lines[@]+"${lines[@]}"}"; do
-        line=${line#"${line%%[![:space:]]*}"}
-        if [[ "$line" =~ ^DONE[[:space:]]+${rid}[[:space:]:]+([^[:space:]]+) ]]; then
-          ev=${BASH_REMATCH[1]}
-          while [[ "$ev" == *[.,\;:\)] ]]; do ev=${ev%?}; done
+        md_lead "$line"
+        if [[ "$md" =~ ^DONE[[:space:]]+${rid}[*_\`]*[[:space:]:]+(.*)$ ]]; then
+          done_ev "${BASH_REMATCH[1]}"
           if evidence_ok "$ev"; then want="done"; break 2; fi
           ev=""
         fi
-        if [[ "$line" =~ ^ACK[[:space:]]+${rid}([^0-9]|$) ]]; then want=acked; fi
+        if [[ "$md" =~ ^ACK[[:space:]]+${rid}([^0-9]|$) ]]; then want=acked; fi
       done
     done
     if [[ -n "$want" ]] && (($(rank "$want") > $(rank "$st"))); then transition "$rid" "$want" "$ev" "hive-ack" || rc=3; else echo "$rid $st (no worker reply shows it)"; fi
@@ -345,17 +391,20 @@ hive_ack() {
 }
 
 reply() {
-  local line rid ev r rc=0 seen=0 any
+  local line md rid ev r rc=0 seen=0 any
   while IFS= read -r line || [[ -n "$line" ]]; do
-    if [[ "$line" =~ (^|[^A-Za-z])(ACK|DONE)[[:space:]]+(r[0-9]+)([[:space:]:]+(.*))?$ ]]; then
-      rid=${BASH_REMATCH[3]} ev=${BASH_REMATCH[5]}
+    # Only a line that starts with ACK or DONE (after markdown), as hive-ack reads a worker: a
+    # promise ("I will reply DONE r1 ...") or a negation ("cannot ACK r1") moves nothing.
+    md_lead "$line"
+    if [[ "$md" =~ ^(ACK|DONE)[*_\`]*[[:space:]]+(r[0-9]+)[*_\`]*([[:space:]:]+(.*))?$ ]]; then
+      rid=${BASH_REMATCH[2]} ev=${BASH_REMATCH[4]}
       r=$(row "$rid")
       if [[ -z "$r" ]]; then echo "relay.sh: unknown id: $rid" >&2; rc=3; continue; fi
       if [[ "$(field "$r" 2)" != "$from" ]]; then
         echo "relay.sh: $rid was sent to $(field "$r" 2), not $from" >&2; rc=3; continue
       fi
       seen=1
-      if [[ "${BASH_REMATCH[2]}" == ACK ]]; then
+      if [[ "$md" == ACK* ]]; then
         transition "$rid" acked "" "reply" || rc=3
       else
         transition "$rid" "done" "$ev" "reply" || rc=3

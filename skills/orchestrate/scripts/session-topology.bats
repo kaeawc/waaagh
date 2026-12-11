@@ -81,6 +81,21 @@ state_of() { awk -F'\t' -v id="$1" '$1 == id { print $3 }' "$STATE/relay.tsv"; }
   [ "$(state_of r1)" = queued ]
 }
 
+@test "reply counts only a line that starts with ACK or DONE, after markdown: not a promise or a negation (#627)" {
+  R send --to triage --text "one" >/dev/null
+  run R reply --from triage --text 'I will reply DONE r1 https://github.com/o/r/pull/5 once CI passes.'
+  [ "$status" -eq 5 ]
+  run R reply --from triage --text 'I cannot ACK r1 yet: blocked.'
+  [ "$status" -eq 5 ]
+  [ "$(state_of r1)" = queued ]
+  run R reply --from triage --text $'Sure.\n**ACK r1**'
+  [ "$status" -eq 0 ]
+  [ "$output" = "r1 acked" ]
+  run R reply --from triage --text '> DONE r1: https://github.com/o/r/pull/5'
+  [ "$status" -eq 0 ]
+  [ "$(state_of r1)" = done ]
+}
+
 @test "done needs evidence and states only move forward" {
   R send --to triage --text "one" >/dev/null
   run R mark --id r1 --state done

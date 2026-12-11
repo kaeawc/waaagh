@@ -69,9 +69,15 @@ expect it to reach.
 worker). `hive-ack --session S --follow <saved hive_follow text or hive_get_session_messages
 JSON>` moves it only on the worker's own lines: naming the id is `delivered`; a line that starts
 with `ACK <id>` is `acked`, and one that starts with `DONE <id>` plus a URL, `#N` or commit SHA is
-`done` (a promise, a negation or a clipped reply is not). It reports each `unconfirmed-…`
-duplicate once, and exits 6 when the digest says "more activity: call again", when its `after=M`
-passed more messages than it showed, or on a `hasMore: true` page. **Resend once:** `check` ends a queued Hive message past its window with `resend-once`;
+`done` (a promise, a negation or a clipped reply is not). Leading markdown (`**ACK r1**`,
+`> ACK r1`, `- ACK r1`) and evidence in backticks, `<…>` or a markdown link still count. A follow
+digest joins consecutive worker messages on one line, so there ACK and DONE also count after a
+sentence end (". DONE r1 #9"); a DONE it clipped or buried mid-sentence needs a
+`hive_get_session_messages` read. It reports each `unconfirmed-…` duplicate once, and exits 6
+when the digest's own line (not a worker's) says "more activity: call again", when its `after=M`
+passed more messages than it showed (each `⚙` notice counts as one, and so does a reply joined to
+one), or on a `hasMore: true` page. `reply` reads a peer's ACK and DONE the same way: only at a
+line's start, after markdown. **Resend once:** `check` ends a queued Hive message past its window with `resend-once`;
 `resend --id` sends it again with an "ignore duplicates" note, and a second time `check` says
 `resent-once: tell the owner it may be stuck` and `resend` refuses. `hive-guard resume --state S`
 and `hive-guard launch --conflict <409 answer>` check a resume or a relaunch before the call.
