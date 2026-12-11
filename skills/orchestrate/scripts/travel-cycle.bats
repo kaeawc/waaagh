@@ -210,3 +210,39 @@ calls() { [ -f "$FX/calls" ] || { echo 0; return; }; grep -cF -- "$1" "$FX/calls
   run cyc
   [ "$(calls 'repos/o/r/issues/77')" -eq 0 ]
 }
+
+@test "a fix-first verdict at the head gets one cloud-repair per head, with all checks green (#647)" {
+  # A fix-first review is a failing orchestrate/review status, not a failing check run, and
+  # readiness ignores that status: the row is READY (or SKIP review:fix-first once the ledger
+  # mirrors it), never BLOCK fail:. 50 READY and 51 SKIP review:fix-first, both App failure at the
+  # head; 52 App success; 53 failure from someone else; 54 a fork; 55 held by hand.
+  printf '50\tREADY\t%s\tMERGEABLE\t3\t-\n51\tSKIP\t%s\tMERGEABLE\t3\treview:fix-first\tREADY\n52\tREADY\t%s\tMERGEABLE\t3\t-\n' "${H40:0:9}" "${B40:0:9}" "${C40:0:9}" >"$FX/rows"
+  printf '53\tREADY\tddddddddd\tMERGEABLE\t3\t-\n54\tSKIP\teeeeeeeee\tMERGEABLE\t3\tfork\t-\n55\tSKIP\tfffffffff\tMERGEABLE\t3\thold ready-but-skipped\tREADY\n' >>"$FX/rows"
+  app_status "${H40:0:9}" failure; app_status "${B40:0:9}" failure; app_status "${C40:0:9}" success
+  app_status ddddddddd failure someone; app_status eeeeeeeee failure; app_status fffffffff failure
+  echo 55 >"$FX/held"; printf '55\towner\t2026-11-21T00:00:00Z\t0\tby hand\n' >"$FX/holds"
+  pr 50; pr 51; pr 52; pr 53; pr 54; pr 55
+  run cyc
+  [ "$status" -eq 0 ]
+  grep -qxF 'gh api -X POST repos/o/r/issues/50/labels -f labels[]=cloud-repair' "$FX/calls"
+  grep -qxF 'gh api -X POST repos/o/r/issues/51/labels -f labels[]=cloud-repair' "$FX/calls"
+  grep -q 'review-ledger.sh repair --repo o/r --pr 50 --session label:cloud-repair' "$FX/calls"
+  for n in 52 53 54 55; do [ "$(calls "issues/$n/labels -f labels[]=cloud-repair")" -eq 0 ]; done
+  [ "$(calls 'app-broker.sh merge')" -eq 0 ]
+  [[ "$output" == *"repairs=2 "* ]]
+  grep -q $'\tlabel\titem=50 label=cloud-repair head='"${H40:0:9}" "$T/store/o__r/journal.tsv"
+  # The repair session removed its label but pushed nothing: the same head is never labelled again,
+  # even after the hour has passed.
+  : >"$FX/calls"
+  export ORCHESTRATE_NOW=$((ORCHESTRATE_NOW + 7200))
+  run cyc
+  [ "$(calls 'labels[]=cloud-repair')" -eq 0 ]
+  [[ "$output" == *"repairs=0 "* ]]
+  # A new head, held until review-ship by the repair, comes back fix-first: one more repair.
+  printf '50\tSKIP\t%s\tMERGEABLE\t3\thold ready-but-skipped\tREADY\n' "${C40:0:9}" >"$FX/rows"
+  app_status "${C40:0:9}" failure
+  echo 50 >"$FX/held"; printf '50\treview-ship\t2026-11-21T00:00:00Z\t0\treview repairing\n' >"$FX/holds"
+  run cyc
+  grep -qxF 'gh api -X POST repos/o/r/issues/50/labels -f labels[]=cloud-repair' "$FX/calls"
+  [[ "$output" == *"repairs=1 "* ]]
+}
