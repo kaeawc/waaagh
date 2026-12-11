@@ -1,89 +1,89 @@
 # One row per .cfg under models/ (tab separated; checked by models/check-all.sh, #487):
-# path from the repo root | expected: pass (no property violated) or violation (TLC finds a counterexample) | tier: ci or slow | invariant a violation row must violate (- for pass; check-all.sh matches TLC's "Invariant X is violated") | note
+# path from the repo root | expected: pass (no property violated) or violation (TLC finds a counterexample) | tier: ci or slow | invariant a violation row must violate (- for pass; check-all.sh matches TLC's "Invariant X is violated") | seconds: one check, measured with TLC_WORKERS=4 on a 4-CPU Linux cloud container (#642; dev/pre-push.sh runs rows of 30 or less) | note
 # Tier slow: over about 3 minutes with 4 workers (measured on an Apple-silicon laptop, TLC_WORKERS=4).
-models/mkdir-lock/MkdirLock.cfg	violation	ci	MutualExclusion	before #475: MutualExclusion, the SESSEE trace (36 states)
-models/mkdir-lock/MkdirLock_fixed.cfg	pass	ci	-	#475, nobody stalls 30 s (46,559 states)
-models/mkdir-lock/MkdirLock_fixed_break.cfg	violation	ci	MutualExclusion	#475, an over-30-s mutex broken anywhere: two reclaimers
-models/mkdir-lock/MkdirLock_fixed_break_release.cfg	violation	ci	MutualExclusion	#475, only the holder's release breaks the mutex
-models/mkdir-lock/MkdirLock_fixed_break_reclaim.cfg	violation	ci	MutualExclusion	#475, only a waiter breaks the mutex
-models/mkdir-lock/MkdirLock_fixed_lockage.cfg	violation	ci	MutualExclusion	#475, a holder stalls over 1 min between mkdir and its pid write
-models/mkdir-lock/MkdirLock_fixed_pidreuse.cfg	violation	ci	DeadHolderReclaimable	#475, PID reuse: DeadHolderReclaimable violated
-models/mkdir-lock/MkdirLock_round2.cfg	violation	slow	MutualExclusion	#475 round 2, every death, no stall: MutualExclusion (about 200 s with 4 workers, 19 min with 1)
-models/mkdir-lock/MkdirLock_round2_noputfail.cfg	violation	ci	MutexExclusion	round 2, put-backs never fail: MutexExclusion
-models/mkdir-lock/MkdirLock_round2_orphan.cfg	violation	ci	NoOrphanMutex	round 2: NoOrphanMutex violated
-models/mkdir-lock/MkdirLock_round2_lockage.cfg	violation	ci	MutualExclusion	round 2, a holder stalls over 1 min: MutualExclusion
-models/mkdir-lock/MkdirLock_round2_mutexage.cfg	violation	ci	MutualExclusion	round 2, a mutex taker stalls over 1 min: MutualExclusion (about 140 s with 4 workers)
-models/mkdir-lock/MkdirLock_round2_pidreuse.cfg	violation	ci	DeadHolderReclaimable	round 2, PID reuse: DeadHolderReclaimable violated
-models/mkdir-lock/MkdirLock_round2_fix.cfg	violation	ci	MutexExclusion	round 2 plus a candidate fix: MutexExclusion still violated (about 80 s with 4 workers)
-models/mkdir-lock/FlockLock.cfg	pass	ci	-	the flock replacement, fd closed for children
-models/mkdir-lock/FlockLock_inherit.cfg	pass	ci	-	flock, children inherit the fd: safety holds
-models/mkdir-lock/FlockLock_inherit_orphan.cfg	violation	ci	NoOrphanHold	flock, children inherit the fd: NoOrphanHold violated
-models/approval-refresh-lock/ApprovalRefreshLock.cfg	violation	ci	MutualExclusion	pre-#502 mkdir lock: MutualExclusion
-models/approval-refresh-lock/ApprovalRefreshLock_empty.cfg	violation	ci	MutualExclusion	pre-#502, pid-less start: MutualExclusion
-models/approval-refresh-lock/ApprovalRefreshLock_nodeath.cfg	violation	ci	MutualExclusion	pre-#502, nobody killed, 3 runs: MutualExclusion
-models/approval-refresh-lock/ApprovalRefreshLock_nodeath4.cfg	violation	ci	MutualExclusion	pre-#502, nobody killed, 4 runs: MutualExclusion
-models/approval-refresh-lock/ApprovalRefreshLock_nodeath_empty.cfg	violation	ci	MutualExclusion	pre-#502, a run stalls 1 s before its pid write: MutualExclusion
-models/approval-refresh-lock/ApprovalRefreshLock_pidreuse.cfg	violation	ci	DeadHolderReclaimable	pre-#502, PID reuse: DeadHolderReclaimable violated
-models/approval-refresh-lock/ApprovalRefreshFlock.cfg	pass	ci	-	the fix of #502: MutualExclusion and NoOrphanHold hold
-models/approval-refresh-lock/ApprovalRefreshFlock_pidreuse.cfg	pass	ci	-	the fix of #502 with PID reuse
-models/approval-refresh-lock/ApprovalRefreshFlock_stall.cfg	violation	ci	MutualExclusion	documented residual: a live older copy stalls over 2 min before its pid write
-models/approval-refresh-lock/ApprovalRefreshFlock_mixed.cfg	violation	ci	MutualExclusion	documented residual: an older copy starts a run while a new one holds the flock
-models/device-lock/DeviceLock.cfg	violation	ci	MutualExclusion	before #503: MutualExclusion
-models/device-lock/DeviceLock_nodeath.cfg	violation	ci	MutualExclusion	before #503, nobody killed: MutualExclusion
-models/device-lock/DeviceLock_check.cfg	violation	ci	UseExclusion	check allows two agents to run a device command: UseExclusion
-models/device-lock/DeviceLock_release.cfg	violation	ci	NoForeignRelease	a release removes another agent's lock: NoForeignRelease
-models/device-lock/DeviceLock_nopid.cfg	violation	ci	MutualExclusion	claims with --no-pid: MutualExclusion
-models/device-lock/DeviceLock_pidreuse.cfg	pass	ci	-	PID reuse, 2 agents: the start-time comparison catches it (11 s with 4 workers)
-models/device-lock/DeviceLock_guard.cfg	violation	ci	DeadGuardBreakable	a guard left by a dead run: DeadGuardBreakable violated
-models/device-lock/DeviceLock_guard_pidreuse.cfg	violation	ci	DeadGuardBreakable	the same with PID reuse: DeadGuardBreakable violated
-models/device-lock/DeviceLock_sharedname.cfg	violation	ci	NoForeignRelease	two agents with one --name: NoForeignRelease, by design
-models/device-lock/DeviceLock_flock.cfg	pass	ci	-	the fix of #503: all six properties hold
-models/device-lock/DeviceLock_flock_pidreuse.cfg	pass	ci	-	the fix of #503 with PID reuse
-models/device-lock/DeviceLock_flock_mixed.cfg	violation	ci	MutualExclusion	documented residual: an old copy and the fix together
-models/lane-claim-lock/LaneClaimLock.cfg	pass	ci	-	#520, #531: the flock guards the stale break, removal by tombstone; deaths, a dead run's lock with or without its pid: MutualExclusion, NoLiveBreak, DeadHolderReclaimable, NoStrandedLock and NoLiveSweep hold (14,333 states)
-models/lane-claim-lock/LaneClaimLock_nodeath.cfg	pass	ci	-	#507, #520: nobody killed, no holder over 10 min: safety holds
-models/lane-claim-lock/LaneClaimLock_stall.cfg	pass	ci	-	#520: a live holder over 5 (and 10) min is never broken: only the flock holder judges, and a live pid is busy
-models/lane-claim-lock/LaneClaimLock_noflock.cfg	violation	ci	NoLiveBreak	#520 evidence: the same break with the dir alone, two waiters both break the dead lock (15 states)
-models/lane-claim-lock/LaneClaimLock_twostep.cfg	violation	ci	NoStrandedLock	#531 evidence: the release before #531 (rm -f pid start, then rmdir); a kill between them strands a pid-less lock (7 states)
-models/hold-lock/HoldLock.cfg	pass	ci	-	#521, #522, #531: every role and leftover lock, deaths: MutualExclusion holds (786,830 states)
-models/hold-lock/HoldLock_release.cfg	pass	ci	-	the fix of #521: check --release releases only the row it judged, under the lock
-models/hold-lock/HoldLock_wedge.cfg	pass	ci	-	the fix of #522: a dead holder's lock is broken, never waited on to exit 4; #531: a kill mid-removal strands no lock, no live tombstone swept
-models/hold-lock/HoldLock_break.cfg	pass	ci	-	#522, #531: the stale break under the flock, removal by tombstone, deaths and three waiters: no live lock removed, MutualExclusion, NoStrandedLock and NoLiveSweep hold (538,117 states)
-models/hold-lock/HoldLock_noflock.cfg	violation	ci	NoLiveBreak	#522 evidence: the same break with the dir alone, two waiters both break the dead lock (15 states)
-models/hold-lock/HoldLock_twostep.cfg	violation	ci	NoStrandedLock	#531 evidence: the release before #531 (rm -f pid start, then rmdir); a kill between them strands a pid-less lock (7 states)
-models/shared-build-lock/SharedBuildLock.cfg	pass	ci	-	#523, #538: the flock guards the stale break, removal by tombstone, the prune's sweep; deaths, a dead run's lock with or without its pid: MutualExclusion, NoLiveBreak, DeadHolderReclaimable, NoStrandedLock and NoLiveSweep hold (14,333 states)
-models/shared-build-lock/SharedBuildLock_nodeath.cfg	pass	ci	-	#523: nobody killed: a waiter never judges while a live holder has the flock, so race B is gone
-models/shared-build-lock/SharedBuildLock_noflock.cfg	violation	ci	NoLiveBreak	#523 evidence: the same break with the dir alone, two waiters both break the dead lock (15 states)
-models/shared-build-lock/SharedBuildLock_twostep.cfg	violation	ci	NoStrandedLock	#538 evidence: the release before #538 (rm -f owner, then rmdir); a kill between them strands a pid-less lock (7 states)
-models/slots-lock/SlotsLock.cfg	pass	ci	-	#524, #531: the flock guards the pool lock's break, removal by tombstone; deaths, a dead wrapper's lock (with or without its pid) and slot: SlotExclusion, PoolLockExclusion, NoLiveBreak, NoStrandedLock and NoLiveSweep hold (277,054 distinct states, about 3 s with 1 worker)
-models/slots-lock/SlotsLock_clean.cfg	pass	ci	-	#524: nothing left at the start, deaths: a killed wrapper's slot is swept by one flock holder only
-models/slots-lock/SlotsLock_nodeath.cfg	pass	ci	-	#524: nobody killed: a waiter never judges while the holder has the flock, so the pool lock is exclusive
-models/slots-lock/SlotsLock_nodeath_slot.cfg	pass	ci	-	#507: nobody killed, nothing left: the slot stays exclusive
-models/slots-lock/SlotsLock_deadslot.cfg	pass	ci	-	#507: only a killed wrapper's slot at the start, nobody else killed: the slot stays exclusive
-models/slots-lock/SlotsLock_noflock.cfg	violation	ci	SlotExclusion	#524 evidence: the same lock with the dir alone; two waiters both break the dead wrapper's lock and both sweep its slot (35 states)
-models/slots-lock/SlotsLock_twostep.cfg	violation	ci	NoStrandedLock	#531 evidence: the pool lock's release before #531 (rm -f pid start, then rmdir); a kill between them strands a pid-less lock (11 states)
-models/merge-sensitive-lock/MergeSensitiveLock.cfg	pass	ci	-	#525: the guard flock; deaths, a kept or at-less lock left: MutualExclusion and NoLiveBreak hold (104,678 states)
-models/merge-sensitive-lock/MergeSensitiveLock_nodeath.cfg	pass	ci	-	#507, #525: nobody killed, 3 runs; a lock is never read between its pr and at writes (2,687 states)
-models/merge-sensitive-lock/MergeSensitiveLock_noguard.cfg	violation	ci	MutualExclusion	#525 evidence: the script before #525, 2 runs; a lock read before its at write counts as expired (16 states)
-models/merge-sensitive-lock/MergeSensitiveLock_noflock.cfg	violation	ci	NoLiveBreak	#525 evidence: the at rule without the flock; two waiters both break a dead run's expired lock (15 states)
-models/merge-sensitive-lock/MergeSensitiveLock_reclaim.cfg	violation	ci	NoReclaim	#525 reachability: a dead run's lock is broken and a run merges (12 states)
-models/merge-sensitive-lock/MergeSensitiveLock_busynoat.cfg	violation	ci	NoBusyOnNoAt	#525 reachability: a run is busy on an at-less lock (7 states)
-models/approval-refresh-rollback/ApprovalRollback.cfg	pass	ci	-	#491: a lane's edits outside the approvals paths, failures, one signal: nothing foreign discarded, no foreign commit reset away, rollback completes (1,648 states)
-models/approval-refresh-rollback/ApprovalRollback_conflict.cfg	pass	ci	-	#491: the same with a conflicting base merge and its abort, the lane editing O (168 states)
-models/approval-refresh-rollback/ApprovalRollback_post.cfg	pass	ci	-	#474: a lane edits the approvals paths after the approve command exits: approvals_fp sees it and they are kept (172 states)
-models/approval-refresh-rollback/ApprovalRollback_pre.cfg	pass	ci	-	the fix of #491: a lane edits the approvals paths after the dirty check: the recheck before the command fails the run and the rollback keeps them (42 states)
-models/approval-refresh-rollback/ApprovalRollback_stagedmerge.cfg	pass	ci	-	the fix of #491: a merge git refuses over a lane's staged edit: no merge --abort without MERGE_HEAD, no reset --merge (178 states)
-models/approval-refresh-rollback/ApprovalRollback_headrace.cfg	pass	ci	-	the fix of #491: a lane commit between before= and the merge stays: reset --keep goes to the merge's first parent (167 states)
-models/approval-refresh-rollback/ApprovalRollback_signal2.cfg	pass	ci	-	the fix of #491: a signal trap ignores TERM INT HUP before exit, so a second one cannot end the rollback (112 states)
-models/approval-refresh-rollback/ApprovalRollback_signalmerge.cfg	pass	ci	-	the fix of #491: the rollback aborts a conflicted merge a signal left in progress (82 states)
-models/approval-refresh-rollback/ApprovalRollback_old.cfg	violation	ci	NoForeignDiscard	#474 evidence: _post before #474, the approvals paths always restored (14 states)
-models/approval-refresh-rollback/ApprovalRollback_addall.cfg	violation	ci	OnlyApprovalsStaged	#491 evidence: next: as git add -A takes a lane's edit into the run's commit (13 states)
-models/approval-refresh-rollback/ApprovalRollback_conflictedit.cfg	violation	ci	NoForeignDiscard	documented residual (#491): a lane edits a conflicted path before merge --abort, which resets it (6 states)
-models/approval-refresh-rollback/ApprovalRollback_conflictstuck.cfg	violation	ci	NoStuckMerge	documented residual (#491): a lane edits a path the conflicted merge staged (in git, also a cleanly merged one): merge --abort refuses and the run ends mid-merge (14 states)
-models/approval-refresh-rollback/ApprovalRollback_conflictstage.cfg	violation	ci	NoForeignLoss	documented residual (#491): a lane stages an edit of an untouched path during a conflicted merge; merge --abort resets it (7 states)
-models/approval-refresh-rollback/ApprovalRollback_rbrace.cfg	violation	ci	NoForeignDiscard	documented residual (#491): a lane edits the approvals paths between the rollback's approvals_fp compare and its checkout (14 states)
-models/approval-refresh-rollback/ApprovalRollback_rbcommit.cfg	violation	ci	NoHeadPastForeign	documented residual (#491): a lane commits between the rollback's rev-parse HEAD and its reset --keep (16 states)
-models/approval-refresh-rollback/ApprovalRollback_rolledback.cfg	violation	ci	NeverRolledBack	#491 reachability: a failed run's reset --keep moves HEAD back to the PR head (11 states)
-models/approval-refresh-rollback/ApprovalRollback_refused.cfg	violation	ci	NeverRefused	#491 reachability: reset --keep refuses on a lane's edit of a file the merge changed (12 states)
-models/approval-refresh-rollback/ApprovalRollback_committed.cfg	violation	ci	NeverCommitted	#491 reachability: a run succeeds and next: commits the approvals paths (12 states)
-models/approval-refresh-rollback/ApprovalRollback_kept.cfg	violation	ci	NeverKept	#491 reachability: approvals_fp sees a lane's edit and the rollback keeps the approvals paths (13 states)
+models/mkdir-lock/MkdirLock.cfg	violation	ci	MutualExclusion	3	before #475: MutualExclusion, the SESSEE trace (36 states)
+models/mkdir-lock/MkdirLock_fixed.cfg	pass	ci	-	2	#475, nobody stalls 30 s (46,559 states)
+models/mkdir-lock/MkdirLock_fixed_break.cfg	violation	ci	MutualExclusion	4	#475, an over-30-s mutex broken anywhere: two reclaimers
+models/mkdir-lock/MkdirLock_fixed_break_release.cfg	violation	ci	MutualExclusion	3	#475, only the holder's release breaks the mutex
+models/mkdir-lock/MkdirLock_fixed_break_reclaim.cfg	violation	ci	MutualExclusion	4	#475, only a waiter breaks the mutex
+models/mkdir-lock/MkdirLock_fixed_lockage.cfg	violation	ci	MutualExclusion	2	#475, a holder stalls over 1 min between mkdir and its pid write
+models/mkdir-lock/MkdirLock_fixed_pidreuse.cfg	violation	ci	DeadHolderReclaimable	1	#475, PID reuse: DeadHolderReclaimable violated
+models/mkdir-lock/MkdirLock_round2.cfg	violation	slow	MutualExclusion	340	#475 round 2, every death, no stall: MutualExclusion (about 200 s with 4 workers, 19 min with 1)
+models/mkdir-lock/MkdirLock_round2_noputfail.cfg	violation	ci	MutexExclusion	23	round 2, put-backs never fail: MutexExclusion
+models/mkdir-lock/MkdirLock_round2_orphan.cfg	violation	ci	NoOrphanMutex	19	round 2: NoOrphanMutex violated
+models/mkdir-lock/MkdirLock_round2_lockage.cfg	violation	ci	MutualExclusion	4	round 2, a holder stalls over 1 min: MutualExclusion
+models/mkdir-lock/MkdirLock_round2_mutexage.cfg	violation	ci	MutualExclusion	245	round 2, a mutex taker stalls over 1 min: MutualExclusion (about 140 s with 4 workers)
+models/mkdir-lock/MkdirLock_round2_pidreuse.cfg	violation	ci	DeadHolderReclaimable	1	round 2, PID reuse: DeadHolderReclaimable violated
+models/mkdir-lock/MkdirLock_round2_fix.cfg	violation	ci	MutexExclusion	144	round 2 plus a candidate fix: MutexExclusion still violated (about 80 s with 4 workers)
+models/mkdir-lock/FlockLock.cfg	pass	ci	-	1	the flock replacement, fd closed for children
+models/mkdir-lock/FlockLock_inherit.cfg	pass	ci	-	0	flock, children inherit the fd: safety holds
+models/mkdir-lock/FlockLock_inherit_orphan.cfg	violation	ci	NoOrphanHold	1	flock, children inherit the fd: NoOrphanHold violated
+models/approval-refresh-lock/ApprovalRefreshLock.cfg	violation	ci	MutualExclusion	1	pre-#502 mkdir lock: MutualExclusion
+models/approval-refresh-lock/ApprovalRefreshLock_empty.cfg	violation	ci	MutualExclusion	1	pre-#502, pid-less start: MutualExclusion
+models/approval-refresh-lock/ApprovalRefreshLock_nodeath.cfg	violation	ci	MutualExclusion	1	pre-#502, nobody killed, 3 runs: MutualExclusion
+models/approval-refresh-lock/ApprovalRefreshLock_nodeath4.cfg	violation	ci	MutualExclusion	1	pre-#502, nobody killed, 4 runs: MutualExclusion
+models/approval-refresh-lock/ApprovalRefreshLock_nodeath_empty.cfg	violation	ci	MutualExclusion	1	pre-#502, a run stalls 1 s before its pid write: MutualExclusion
+models/approval-refresh-lock/ApprovalRefreshLock_pidreuse.cfg	violation	ci	DeadHolderReclaimable	0	pre-#502, PID reuse: DeadHolderReclaimable violated
+models/approval-refresh-lock/ApprovalRefreshFlock.cfg	pass	ci	-	1	the fix of #502: MutualExclusion and NoOrphanHold hold
+models/approval-refresh-lock/ApprovalRefreshFlock_pidreuse.cfg	pass	ci	-	1	the fix of #502 with PID reuse
+models/approval-refresh-lock/ApprovalRefreshFlock_stall.cfg	violation	ci	MutualExclusion	1	documented residual: a live older copy stalls over 2 min before its pid write
+models/approval-refresh-lock/ApprovalRefreshFlock_mixed.cfg	violation	ci	MutualExclusion	0	documented residual: an older copy starts a run while a new one holds the flock
+models/device-lock/DeviceLock.cfg	violation	ci	MutualExclusion	15	before #503: MutualExclusion
+models/device-lock/DeviceLock_nodeath.cfg	violation	ci	MutualExclusion	5	before #503, nobody killed: MutualExclusion
+models/device-lock/DeviceLock_check.cfg	violation	ci	UseExclusion	51	check allows two agents to run a device command: UseExclusion
+models/device-lock/DeviceLock_release.cfg	violation	ci	NoForeignRelease	52	a release removes another agent's lock: NoForeignRelease
+models/device-lock/DeviceLock_nopid.cfg	violation	ci	MutualExclusion	11	claims with --no-pid: MutualExclusion
+models/device-lock/DeviceLock_pidreuse.cfg	pass	ci	-	16	PID reuse, 2 agents: the start-time comparison catches it (11 s with 4 workers)
+models/device-lock/DeviceLock_guard.cfg	violation	ci	DeadGuardBreakable	1	a guard left by a dead run: DeadGuardBreakable violated
+models/device-lock/DeviceLock_guard_pidreuse.cfg	violation	ci	DeadGuardBreakable	0	the same with PID reuse: DeadGuardBreakable violated
+models/device-lock/DeviceLock_sharedname.cfg	violation	ci	NoForeignRelease	4	two agents with one --name: NoForeignRelease, by design
+models/device-lock/DeviceLock_flock.cfg	pass	ci	-	8	the fix of #503: all six properties hold
+models/device-lock/DeviceLock_flock_pidreuse.cfg	pass	ci	-	11	the fix of #503 with PID reuse
+models/device-lock/DeviceLock_flock_mixed.cfg	violation	ci	MutualExclusion	3	documented residual: an old copy and the fix together
+models/lane-claim-lock/LaneClaimLock.cfg	pass	ci	-	1	#520, #531: the flock guards the stale break, removal by tombstone; deaths, a dead run's lock with or without its pid: MutualExclusion, NoLiveBreak, DeadHolderReclaimable, NoStrandedLock and NoLiveSweep hold (14,333 states)
+models/lane-claim-lock/LaneClaimLock_nodeath.cfg	pass	ci	-	0	#507, #520: nobody killed, no holder over 10 min: safety holds
+models/lane-claim-lock/LaneClaimLock_stall.cfg	pass	ci	-	1	#520: a live holder over 5 (and 10) min is never broken: only the flock holder judges, and a live pid is busy
+models/lane-claim-lock/LaneClaimLock_noflock.cfg	violation	ci	NoLiveBreak	1	#520 evidence: the same break with the dir alone, two waiters both break the dead lock (15 states)
+models/lane-claim-lock/LaneClaimLock_twostep.cfg	violation	ci	NoStrandedLock	0	#531 evidence: the release before #531 (rm -f pid start, then rmdir); a kill between them strands a pid-less lock (7 states)
+models/hold-lock/HoldLock.cfg	pass	ci	-	7	#521, #522, #531: every role and leftover lock, deaths: MutualExclusion holds (786,830 states)
+models/hold-lock/HoldLock_release.cfg	pass	ci	-	1	the fix of #521: check --release releases only the row it judged, under the lock
+models/hold-lock/HoldLock_wedge.cfg	pass	ci	-	1	the fix of #522: a dead holder's lock is broken, never waited on to exit 4; #531: a kill mid-removal strands no lock, no live tombstone swept
+models/hold-lock/HoldLock_break.cfg	pass	ci	-	5	#522, #531: the stale break under the flock, removal by tombstone, deaths and three waiters: no live lock removed, MutualExclusion, NoStrandedLock and NoLiveSweep hold (538,117 states)
+models/hold-lock/HoldLock_noflock.cfg	violation	ci	NoLiveBreak	1	#522 evidence: the same break with the dir alone, two waiters both break the dead lock (15 states)
+models/hold-lock/HoldLock_twostep.cfg	violation	ci	NoStrandedLock	1	#531 evidence: the release before #531 (rm -f pid start, then rmdir); a kill between them strands a pid-less lock (7 states)
+models/shared-build-lock/SharedBuildLock.cfg	pass	ci	-	1	#523, #538: the flock guards the stale break, removal by tombstone, the prune's sweep; deaths, a dead run's lock with or without its pid: MutualExclusion, NoLiveBreak, DeadHolderReclaimable, NoStrandedLock and NoLiveSweep hold (14,333 states)
+models/shared-build-lock/SharedBuildLock_nodeath.cfg	pass	ci	-	1	#523: nobody killed: a waiter never judges while a live holder has the flock, so race B is gone
+models/shared-build-lock/SharedBuildLock_noflock.cfg	violation	ci	NoLiveBreak	1	#523 evidence: the same break with the dir alone, two waiters both break the dead lock (15 states)
+models/shared-build-lock/SharedBuildLock_twostep.cfg	violation	ci	NoStrandedLock	0	#538 evidence: the release before #538 (rm -f owner, then rmdir); a kill between them strands a pid-less lock (7 states)
+models/slots-lock/SlotsLock.cfg	pass	ci	-	4	#524, #531: the flock guards the pool lock's break, removal by tombstone; deaths, a dead wrapper's lock (with or without its pid) and slot: SlotExclusion, PoolLockExclusion, NoLiveBreak, NoStrandedLock and NoLiveSweep hold (277,054 distinct states, about 3 s with 1 worker)
+models/slots-lock/SlotsLock_clean.cfg	pass	ci	-	1	#524: nothing left at the start, deaths: a killed wrapper's slot is swept by one flock holder only
+models/slots-lock/SlotsLock_nodeath.cfg	pass	ci	-	1	#524: nobody killed: a waiter never judges while the holder has the flock, so the pool lock is exclusive
+models/slots-lock/SlotsLock_nodeath_slot.cfg	pass	ci	-	1	#507: nobody killed, nothing left: the slot stays exclusive
+models/slots-lock/SlotsLock_deadslot.cfg	pass	ci	-	1	#507: only a killed wrapper's slot at the start, nobody else killed: the slot stays exclusive
+models/slots-lock/SlotsLock_noflock.cfg	violation	ci	SlotExclusion	9	#524 evidence: the same lock with the dir alone; two waiters both break the dead wrapper's lock and both sweep its slot (35 states)
+models/slots-lock/SlotsLock_twostep.cfg	violation	ci	NoStrandedLock	1	#531 evidence: the pool lock's release before #531 (rm -f pid start, then rmdir); a kill between them strands a pid-less lock (11 states)
+models/merge-sensitive-lock/MergeSensitiveLock.cfg	pass	ci	-	1	#525: the guard flock; deaths, a kept or at-less lock left: MutualExclusion and NoLiveBreak hold (104,678 states)
+models/merge-sensitive-lock/MergeSensitiveLock_nodeath.cfg	pass	ci	-	1	#507, #525: nobody killed, 3 runs; a lock is never read between its pr and at writes (2,687 states)
+models/merge-sensitive-lock/MergeSensitiveLock_noguard.cfg	violation	ci	MutualExclusion	1	#525 evidence: the script before #525, 2 runs; a lock read before its at write counts as expired (16 states)
+models/merge-sensitive-lock/MergeSensitiveLock_noflock.cfg	violation	ci	NoLiveBreak	1	#525 evidence: the at rule without the flock; two waiters both break a dead run's expired lock (15 states)
+models/merge-sensitive-lock/MergeSensitiveLock_reclaim.cfg	violation	ci	NoReclaim	0	#525 reachability: a dead run's lock is broken and a run merges (12 states)
+models/merge-sensitive-lock/MergeSensitiveLock_busynoat.cfg	violation	ci	NoBusyOnNoAt	1	#525 reachability: a run is busy on an at-less lock (7 states)
+models/approval-refresh-rollback/ApprovalRollback.cfg	pass	ci	-	1	#491: a lane's edits outside the approvals paths, failures, one signal: nothing foreign discarded, no foreign commit reset away, rollback completes (1,648 states)
+models/approval-refresh-rollback/ApprovalRollback_conflict.cfg	pass	ci	-	0	#491: the same with a conflicting base merge and its abort, the lane editing O (168 states)
+models/approval-refresh-rollback/ApprovalRollback_post.cfg	pass	ci	-	1	#474: a lane edits the approvals paths after the approve command exits: approvals_fp sees it and they are kept (172 states)
+models/approval-refresh-rollback/ApprovalRollback_pre.cfg	pass	ci	-	0	the fix of #491: a lane edits the approvals paths after the dirty check: the recheck before the command fails the run and the rollback keeps them (42 states)
+models/approval-refresh-rollback/ApprovalRollback_stagedmerge.cfg	pass	ci	-	1	the fix of #491: a merge git refuses over a lane's staged edit: no merge --abort without MERGE_HEAD, no reset --merge (178 states)
+models/approval-refresh-rollback/ApprovalRollback_headrace.cfg	pass	ci	-	1	the fix of #491: a lane commit between before= and the merge stays: reset --keep goes to the merge's first parent (167 states)
+models/approval-refresh-rollback/ApprovalRollback_signal2.cfg	pass	ci	-	0	the fix of #491: a signal trap ignores TERM INT HUP before exit, so a second one cannot end the rollback (112 states)
+models/approval-refresh-rollback/ApprovalRollback_signalmerge.cfg	pass	ci	-	1	the fix of #491: the rollback aborts a conflicted merge a signal left in progress (82 states)
+models/approval-refresh-rollback/ApprovalRollback_old.cfg	violation	ci	NoForeignDiscard	1	#474 evidence: _post before #474, the approvals paths always restored (14 states)
+models/approval-refresh-rollback/ApprovalRollback_addall.cfg	violation	ci	OnlyApprovalsStaged	0	#491 evidence: next: as git add -A takes a lane's edit into the run's commit (13 states)
+models/approval-refresh-rollback/ApprovalRollback_conflictedit.cfg	violation	ci	NoForeignDiscard	1	documented residual (#491): a lane edits a conflicted path before merge --abort, which resets it (6 states)
+models/approval-refresh-rollback/ApprovalRollback_conflictstuck.cfg	violation	ci	NoStuckMerge	1	documented residual (#491): a lane edits a path the conflicted merge staged (in git, also a cleanly merged one): merge --abort refuses and the run ends mid-merge (14 states)
+models/approval-refresh-rollback/ApprovalRollback_conflictstage.cfg	violation	ci	NoForeignLoss	0	documented residual (#491): a lane stages an edit of an untouched path during a conflicted merge; merge --abort resets it (7 states)
+models/approval-refresh-rollback/ApprovalRollback_rbrace.cfg	violation	ci	NoForeignDiscard	1	documented residual (#491): a lane edits the approvals paths between the rollback's approvals_fp compare and its checkout (14 states)
+models/approval-refresh-rollback/ApprovalRollback_rbcommit.cfg	violation	ci	NoHeadPastForeign	1	documented residual (#491): a lane commits between the rollback's rev-parse HEAD and its reset --keep (16 states)
+models/approval-refresh-rollback/ApprovalRollback_rolledback.cfg	violation	ci	NeverRolledBack	1	#491 reachability: a failed run's reset --keep moves HEAD back to the PR head (11 states)
+models/approval-refresh-rollback/ApprovalRollback_refused.cfg	violation	ci	NeverRefused	1	#491 reachability: reset --keep refuses on a lane's edit of a file the merge changed (12 states)
+models/approval-refresh-rollback/ApprovalRollback_committed.cfg	violation	ci	NeverCommitted	0	#491 reachability: a run succeeds and next: commits the approvals paths (12 states)
+models/approval-refresh-rollback/ApprovalRollback_kept.cfg	violation	ci	NeverKept	1	#491 reachability: approvals_fp sees a lane's edit and the rollback keeps the approvals paths (13 states)

@@ -178,7 +178,7 @@ all_repo() {
   mkdir -p "$A/models/m"
   printf '0\n' >"$A/models/m/Good.cfg"
   printf '1\nError: Invariant MutualExclusion is violated.\n' >"$A/models/m/Bad.cfg"
-  printf '# header\nmodels/m/Bad.cfg\tviolation\tci\tMutualExclusion\tfinds it\nmodels/m/Good.cfg\tpass\tci\t-\tholds\n' >"$A/models/expected.tsv"
+  printf '# header\nmodels/m/Bad.cfg\tviolation\tci\tMutualExclusion\t5\tfinds it\nmodels/m/Good.cfg\tpass\tci\t-\t5\tholds\n' >"$A/models/expected.tsv"
   cat >"$T/stub" <<'STUB'
 #!/usr/bin/env bash
 code=$(head -n 1 "$1")
@@ -209,14 +209,14 @@ all() { run "$REPO/models/check-all.sh" --root "$A" "$@"; }
 }
 
 @test "check-all: a row with no cfg fails" {
-  all_repo; printf 'models/m/Gone.cfg\tpass\tci\t-\tx\n' >>"$A/models/expected.tsv"
+  all_repo; printf 'models/m/Gone.cfg\tpass\tci\t-\t5\tx\n' >>"$A/models/expected.tsv"
   all
   [ "$status" -eq 1 ]
   [[ "$output" == *"names models/m/Gone.cfg, which does not exist"* ]]
 }
 
 @test "check-all: a repeated or malformed row fails" {
-  all_repo; printf 'models/m/Good.cfg\tpass\tci\t-\tagain\n' >>"$A/models/expected.tsv"
+  all_repo; printf 'models/m/Good.cfg\tpass\tci\t-\t5\tagain\n' >>"$A/models/expected.tsv"
   all
   [ "$status" -eq 1 ]
   [[ "$output" == *"two rows"* ]]
@@ -263,15 +263,15 @@ all() { run "$REPO/models/check-all.sh" --root "$A" "$@"; }
 }
 
 @test "check-all: the invariant column: - for pass, a name (not TypeOK) for violation" {
-  all_repo; printf 'models/m/Bad.cfg\tviolation\tci\t-\tx\nmodels/m/Good.cfg\tpass\tci\t-\ty\n' >"$A/models/expected.tsv"
+  all_repo; printf 'models/m/Bad.cfg\tviolation\tci\t-\t5\tx\nmodels/m/Good.cfg\tpass\tci\t-\t5\ty\n' >"$A/models/expected.tsv"
   all
   [ "$status" -eq 1 ]
   [[ "$output" == *"the invariant column"* ]]
-  all_repo; printf 'models/m/Bad.cfg\tviolation\tci\tTypeOK\tx\nmodels/m/Good.cfg\tpass\tci\t-\ty\n' >"$A/models/expected.tsv"
+  all_repo; printf 'models/m/Bad.cfg\tviolation\tci\tTypeOK\t5\tx\nmodels/m/Good.cfg\tpass\tci\t-\t5\ty\n' >"$A/models/expected.tsv"
   all
   [ "$status" -eq 1 ]
   [[ "$output" == *"the invariant column"* ]]
-  all_repo; printf 'models/m/Bad.cfg\tviolation\tci\tMutualExclusion\tx\nmodels/m/Good.cfg\tpass\tci\tMutualExclusion\ty\n' >"$A/models/expected.tsv"
+  all_repo; printf 'models/m/Bad.cfg\tviolation\tci\tMutualExclusion\t5\tx\nmodels/m/Good.cfg\tpass\tci\tMutualExclusion\t5\ty\n' >"$A/models/expected.tsv"
   all
   [ "$status" -eq 1 ]
   [[ "$output" == *"the invariant column"* ]]
@@ -296,7 +296,7 @@ all() { run "$REPO/models/check-all.sh" --root "$A" "$@"; }
 
 @test "check-all: tier ci skips slow rows, tier all runs them" {
   all_repo
-  printf 'models/m/Slow.cfg\tviolation\tslow\tMutualExclusion\tlong\n' >>"$A/models/expected.tsv"
+  printf 'models/m/Slow.cfg\tviolation\tslow\tMutualExclusion\t5\tlong\n' >>"$A/models/expected.tsv"
   printf '1\nError: Invariant MutualExclusion is violated.\n' >"$A/models/m/Slow.cfg"
   all
   [ "$status" -eq 0 ]
@@ -314,6 +314,67 @@ all() { run "$REPO/models/check-all.sh" --root "$A" "$@"; }
   all --timeout 0
   [ "$status" -eq 2 ]
   all --bogus
+  [ "$status" -eq 2 ]
+}
+
+@test "check-all: the seconds column must be a whole number" {
+  all_repo; printf 'models/m/Bad.cfg\tviolation\tci\tMutualExclusion\tfast\tx\nmodels/m/Good.cfg\tpass\tci\t-\t5\ty\n' >"$A/models/expected.tsv"
+  all
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"the seconds column"*"models/m/Bad.cfg"* ]]
+  all_repo; printf 'models/m/Bad.cfg\tviolation\tci\tMutualExclusion\nmodels/m/Good.cfg\tpass\tci\t-\t5\ty\n' >"$A/models/expected.tsv"
+  all
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"the seconds column"* ]]
+}
+
+# all_repo plus a second model directory, n, with one cfg that would fail if it ran.
+two_dirs() {
+  all_repo
+  mkdir -p "$A/models/n"
+  printf '1\n' >"$A/models/n/Other.cfg"
+  printf 'models/n/Other.cfg\tpass\tci\t-\t5\tfails if run\n' >>"$A/models/expected.tsv"
+}
+
+@test "check-all: --dir runs one model directory only, either spelling" {
+  two_dirs
+  all
+  [ "$status" -eq 1 ]
+  all --dir m
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"PASS: 2 run, 2 ok"*"models/m)"* && "$output" != *"Other.cfg"* ]]
+  all --dir models/m/
+  [ "$status" -eq 0 ]
+  all --dir n
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"Other.cfg"* && "$output" != *"Good.cfg"* ]]
+}
+
+@test "check-all: --dir with no rows, or not one directory name, exits 2; the whole table is still checked" {
+  two_dirs
+  all --dir none
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"no configuration under models/none/"* ]]
+  all --dir ../m
+  [ "$status" -eq 2 ]
+  printf '0\n' >"$A/models/n/Extra.cfg"
+  all --dir m
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"models/n/Extra.cfg has no row"* ]]
+}
+
+@test "check-all: --max-seconds skips the rows measured over it, with a skip line ending in the path" {
+  all_repo
+  printf '# header\nmodels/m/Bad.cfg\tviolation\tci\tMutualExclusion\t31\tslow one\nmodels/m/Good.cfg\tpass\tci\t-\t30\tholds\n' >"$A/models/expected.tsv"
+  printf 'sleep\n' >"$A/models/m/Bad.cfg"
+  local start=$SECONDS
+  all --max-seconds 30
+  [ "$status" -eq 0 ]
+  [ $((SECONDS - start)) -lt 15 ]
+  [[ "$output" == *"skip"*"31s"*"models/m/Bad.cfg"* ]]
+  [[ "$(grep '^skip ' <<<"$output" | awk '{ print $NF }')" == models/m/Bad.cfg ]]
+  [[ "$output" == *"PASS: 1 run, 1 ok, 0 failed"*"1 skipped over 30s"* ]]
+  all --max-seconds x
   [ "$status" -eq 2 ]
 }
 
