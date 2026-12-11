@@ -79,6 +79,23 @@ mq() { "$SCRIPTS/merge-queue.sh" "$1" --repo o/r "${@:2}"; }
   [ "$status" -eq 0 ]
 }
 
+@test "covers: a GitHub Enterprise update-branch merge keeps the review only on its own host" {
+  main_moves m1
+  git -C "$W" fetch -q origin
+  env GIT_COMMITTER_NAME="GitHub Enterprise" GIT_COMMITTER_EMAIL=noreply@ghe.example.com git -C "$W" merge -q --no-ff --no-edit origin/main
+  push_a
+  GH_HOST=ghe.example.com covers "$R" "$H"
+  [ "$status" -eq 0 ]
+  [ "$output" = "" ]
+  # The same committer on another host (or github.com) is a merge made by hand.
+  GH_HOST=other.example.com covers "$R" "$H"
+  [ "$status" -eq 1 ]
+  [ "$output" = "${H:0:9} is a merge made by hand (GitHub Enterprise <noreply@ghe.example.com>)" ]
+  unset GH_HOST
+  covers "$R" "$H"
+  [ "$status" -eq 1 ]
+}
+
 @test "covers: a merge made by hand is never accepted, even a clean one" {
   main_moves m1
   git -C "$W" fetch -q origin

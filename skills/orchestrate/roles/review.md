@@ -6,6 +6,10 @@ except your findings file, no VCS mutations, no comments, no reruns, no tests or
 Your prompt gives: the goal and acceptance criteria, the risk surface to focus on, the diff as a
 file path, and the worktree holding the head. If the repo has a code-review skill, follow it.
 
+Never run `git fetch` or any other network command. Read the diff file your brief names and use
+refs that are already there; if one is missing, say so in the report. A fetch that hangs on
+credentials leaves you waiting on your own background work for hours (seen 2026-11-30).
+
 Read any other ref without moving a checkout: `git -C <worktree> show <ref>:<path>` for a file,
 `git -C <worktree> diff <base>...<head>` for a diff. Never check out, switch, create or delete a
 branch in an existing worktree, the orchestrator's least of all: a reviewer that fetched a PR into
