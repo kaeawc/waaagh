@@ -36,11 +36,13 @@ the routines, follow `../routines.md`, or use the `travel-routines-create`, `-re
   - A session acts as the GitHub App only through the App broker in the target repository
     (`../traveling-mode.md`, #268).
   - worker-review asks for the `orchestrate/review` status. The orchestrator asks for merges.
+    worker-triage asks for a flake's re-run (#648): the session's own Actions API call is a 403.
   - A routine never holds the App's key or a token.
 
   ```
   "$SCRIPTS/app-broker.sh" status --repo R --pr N --sha <head> --state success|failure --description "..."
   "$SCRIPTS/app-broker.sh" merge  --repo R --pr N --sha <head>
+  "$SCRIPTS/app-broker.sh" rerun  --repo R --run <id> [--full]
   "$SCRIPTS/app-broker.sh" check  --repo R --sha <head>
   ```
 

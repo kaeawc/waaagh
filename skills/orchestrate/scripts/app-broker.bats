@@ -58,6 +58,22 @@ tg() { "$SCRIPTS/travel-guard.sh" "$@" --repo o/r; }
   [[ "$output" == "app-broker.sh: dispatch refused: HTTP 403"* ]]
 }
 
+@test "rerun sends op=rerun with the run ID, failed jobs unless --full (#648)" {
+  run ab rerun --run 4242
+  [ "$status" -eq 0 ]
+  [[ "$output" == "dispatched rerun run=4242 full=false repo=o/r: confirm on the next pass that run 4242's run_attempt is 2"* ]]
+  [ "$(jq -sc 'last' "$FX/bodies")" = '{"event_type":"app-broker","client_payload":{"op":"rerun","run":"4242","full":"false"}}' ]
+  run ab rerun --run 4242 --full
+  [ "$status" -eq 0 ]
+  [ "$(jq -sc 'last.client_payload.full' "$FX/bodies")" = '"true"' ]
+  # Never the Actions API itself: the caller has no Actions write.
+  [ "$(grep -c 'actions/runs' "$FX/calls" || true)" -eq 0 ]
+  touch "$FX/dispatch-fails"
+  run ab rerun --run 4242
+  [ "$status" -eq 3 ]
+  [[ "$output" == "app-broker.sh: dispatch refused: HTTP 403"* ]]
+}
+
 @test "check reads the newest orchestrate/review on the head, and its poster" {
   jq -n '[[{context: "ci", state: "success", creator: {login: "x"}, updated_at: "2026-11-20T01:00:00Z"},
            {context: "orchestrate/review", state: "pending", creator: {login: "waaagh-bot[bot]"}, updated_at: "2026-11-20T01:00:00Z"},
@@ -84,6 +100,12 @@ tg() { "$SCRIPTS/travel-guard.sh" "$@" --repo o/r; }
   run ab status --pr 5 --sha "$SHA" --description "$(printf 'x%.0s' $(seq 1 141))"
   [ "$status" -eq 2 ]
   run "$SCRIPTS/app-broker.sh" approve
+  [ "$status" -eq 2 ]
+  run ab rerun
+  [ "$status" -eq 2 ]
+  run ab rerun --run 12abc
+  [ "$status" -eq 2 ]
+  run ab rerun --run 0
   [ "$status" -eq 2 ]
   [ ! -e "$FX/calls" ]
 }
@@ -161,10 +183,15 @@ tg() { "$SCRIPTS/travel-guard.sh" "$@" --repo o/r; }
     inrun && NF && match($0, /[^ ]/) <= ind { inrun = 0 }
     inrun && /\$\{\{/ { print NR ": " $0 }' "$a")
   [ -z "$spliced" ] || { echo "expression in a run block: $spliced"; false; }
-  [ "$(grep -c 'run: |' "$a")" -eq 3 ]
+  [ "$(grep -c 'run: |' "$a")" -eq 4 ]
   grep -qF '[[ "$head" == "$SHA" ]]' "$a"
   grep -qF '"$BOT"' "$a"
-  grep -qF 'case "$OP" in status | merge)' "$a"
+  grep -qF 'case "$OP" in status | merge | rerun)' "$a"
+  # rerun (#648): once per run, never a fork's, and the token gets Actions write only for it.
+  grep -qF '[[ "$attempt" == 1 ]]' "$a"
+  grep -qF '.head_repository.full_name' "$a"
+  grep -qF "permission-actions: \${{ steps.request.outputs.op == 'rerun' && 'write' || '' }}" "$a"
+  grep -qF 'actions/runs/$RUN/rerun-failed-jobs' "$a"
   # Every third-party step is pinned to a commit.
   [ -z "$(grep -E '^ +uses: [^.][^@]*@[^0-9a-f]' "$a")" ]
 }
