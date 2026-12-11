@@ -61,8 +61,18 @@ cleanup() {
 }
 trap cleanup EXIT
 mkdir "$fx/wt1" "$fx/out"
-# Started from a subshell that exits at once, so its parent is pid 1 and `orphans` lists it.
-(cd "$fx/wt1" && { nohup sleep 600 >/dev/null 2>&1 3>&- & echo $! >"$fx/pid"; })
+# Started from a subshell that exits at once, so its parent is pid 1 and `orphans` lists it. On
+# Linux, spectra (0.3+) counts a child of init as an orphan only outside a `.service` cgroup, and a
+# CI job runs inside its runner's service: there the subshell runs in its own transient scope
+# (systemd-run --scope, through passwordless sudo, as this user) when it can.
+start_idle='cd "$1" && { nohup sleep 600 >/dev/null 2>&1 3>&- & echo $! >"$2"; }'
+if [[ "$(uname -s)" == Linux ]] && grep -q '\.service' /proc/self/cgroup 2>/dev/null &&
+  command -v systemd-run >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+  sudo -n systemd-run --scope --quiet --uid="$(id -u)" --gid="$(id -g)" -- \
+    sh -c "$start_idle" sh "$fx/wt1" "$fx/pid"
+else
+  sh -c "$start_idle" sh "$fx/wt1" "$fx/pid"
+fi
 pid=$(cat "$fx/pid"); pids+=("$pid")
 if printf '%s\n' "${cmds[@]}" | grep -qE '^jvm( |$)'; then
   command -v java >/dev/null 2>&1 || { echo "spectra-contract.sh: a jvm row needs java on PATH to start a JVM to list" >&2; exit 2; }
