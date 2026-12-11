@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# git's pre-push hook for this repository (#642): runs dev/pre-push.sh with git's arguments and its
+# ref lines on stdin. Install: git config core.hooksPath dev/githooks. Escape: WAAAGH_PREPUSH=skip.
+exec "$(git rev-parse --show-toplevel)/dev/pre-push.sh" "$@"

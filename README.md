@@ -175,6 +175,7 @@ shellcheck -S warning -x skills/orchestrate/scripts/*.sh skills/orchestrate/scri
 dev/test.sh                 # every suite, in parallel (-j N); or dev/test.sh path/to/one.bats
 dev/test.sh --ignore-sigpipe   # the same with SIGPIPE ignored, as on GitHub's runners
 dev/test.sh --bashcov-shellopts   # the same with bashcov's exported errexit/nounset/pipefail (CI runs this)
+git config core.hooksPath dev/githooks   # the pre-push check, dev/pre-push.sh: only what the push affects, 120 s cap
 dev/coverage.sh             # line coverage per script (needs: gem install bashcov)
 dev/coverage.sh skills/orchestrate/scripts/job-log.bats   # only these suites: partial numbers, said so
 dev/coverage.sh --changed   # only the suites naming scripts changed vs origin/main, then their floors (a lane's check: seconds to a few minutes; a full run is ~20 min)
@@ -185,7 +186,12 @@ claude --plugin-dir .
 ```
 
 Every suite isolates its state under `$BATS_TEST_TMPDIR`, so suites can run in parallel; CI runs
-`dev/test.sh -j "$(nproc)" --bashcov-shellopts`. `cli-contract.bats` holds every script to the same command line: `-h`
+`dev/test.sh -j "$(nproc)" --bashcov-shellopts`. The pre-push hook (`dev/githooks/pre-push`, #642) runs
+`dev/pre-push.sh` on the pushed range: shellcheck on the changed scripts, the stale-model guard (a
+`model-unaffected: <reason>` line in a commit message counts), the configurations of the affected
+models measured at 30 s or less, the changed scripts' own suites (`X.sh` to `X*.bats`) and, once it
+exists, the lane-safety corpus gate. A tree that passed, or one with a `validate.sh` PASS, is
+skipped; past 120 s the push goes through and names what it left to CI. `WAAAGH_PREPUSH=skip` skips it. `cli-contract.bats` holds every script to the same command line: `-h`
 prints exactly its header comment, and an unknown flag exits 2 before any GitHub call.
 
 ## License
