@@ -6,6 +6,9 @@ piece: the directory lock of `skills/orchestrate/scripts/main-sync.sh`, modelled
 them are in [`models/README.md`](../models/README.md). The owner has since chosen TLA+ with TLC
 (#485); this write-up records the evidence.
 
+Checking real runs against these models (trace validation, #481) is designed in
+[`trace-validation.md`](trace-validation.md).
+
 ## Tools and versions
 
 | Tool | Version | Source | Size |
