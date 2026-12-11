@@ -31,6 +31,7 @@ dev-coverage-partial.bats	4
 dev-coverage-shard.bats	14
 dev-coverage-sourced.bats	3
 dev-coverage.bats	9
+dev-pre-push.bats	40
 dev-test.bats	56
 device-lock-gaps.bats	84
 device-ownership.bats	39

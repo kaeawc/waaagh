@@ -46,6 +46,19 @@ exit "\$code"
 STUB
   chmod +x "$T/stub"
   export MODELS_CHECK_CMD=$T/stub
+  # A stub bats for dev/test.sh: a nested real bats run is traced line by line under bashcov and
+  # took minutes a test in the coverage job. The suite's one test passes, fails on `false`, or
+  # hangs on `sleep`, as the real one would.
+  cat >"$T/bats" <<'STUB'
+#!/usr/bin/env bash
+name=$(sed -n 's/^@test "\(.*\)" {$/\1/p' "$1" | head -n 1)
+echo "1..1"
+if grep -q sleep "$1"; then sleep 30; fi
+if grep -q false "$1"; then echo "not ok 1 $name"; exit 1; fi
+echo "ok 1 $name"
+STUB
+  chmod +x "$T/bats"
+  export BATS=$T/bats
   git -C "$R" init -q
   git -C "$R" add -A
   git -C "$R" commit -q -m base
