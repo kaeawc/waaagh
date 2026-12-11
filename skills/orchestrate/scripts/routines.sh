@@ -107,7 +107,7 @@ case "$op" in
       implement) names="travel: worker-implement" sources="$repo" def=claude-opus-5-5 cron="" ;;
       repair) names="travel: worker-repair" sources="$repo" def=claude-opus-5-5 cron="" ;;
       review) names="travel: worker-review" sources="$repo $waaagh" def=claude-sonnet-5-5 cron="" ;;
-      triage) names="travel: worker-triage" sources="$repo" def=claude-sonnet-5-5 cron="" ;;
+      triage) names="travel: worker-triage" sources="$repo $waaagh" def=claude-sonnet-5-5 cron="" ;;
     esac
     model=${model:-$def}
     [[ "$model" =~ ^claude-[a-z0-9-]+$ ]] || bad "--model claude-..."

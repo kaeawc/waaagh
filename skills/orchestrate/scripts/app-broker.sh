@@ -1,19 +1,24 @@
 #!/usr/bin/env bash
 # Ask the waaagh-bot App broker (the app-broker.yml workflow in the target repository, #268) to act
 # as the App: post the `orchestrate/review` commit status on a PR's head, or merge the PR at that
-# head once the App's own status there is success. For cloud sessions, which must never hold the
-# App's key: this script only dispatches the workflow and reads results; the token is minted and
+# head once the App's own status there is success, or re-run a failed workflow run. For cloud
+# sessions, which must never hold the App's key: this script only dispatches the workflow and reads results; the token is minted and
 # used inside the workflow run.
 #
 # Usage: app-broker.sh status --pr N --sha SHA [--state success|failure|pending|error]
 #                             [--description TEXT] [--repo OWNER/REPO]
 #        app-broker.sh merge  --pr N --sha SHA [--method squash|merge|rebase] [--repo OWNER/REPO]
+#        app-broker.sh rerun  --run ID [--full] [--repo OWNER/REPO]
 #        app-broker.sh check  --sha SHA [--repo OWNER/REPO]
 #        app-broker.sh workflow [--ref REF | --sha SHA]
 #   status  dispatch op=status: the App posts orchestrate/review=STATE (default success) on SHA,
 #           which must still be the PR's head when the run starts
 #   merge   dispatch op=merge: the run merges PR N at SHA only if the newest orchestrate/review on
 #           SHA is success and was posted by the App itself
+#   rerun   dispatch op=rerun: the App re-runs the failed jobs of workflow run ID (--full: every
+#           job, for a job whose `needs` dependency did not succeed), only while the run is
+#           completed, not a success, on its first attempt and not from a fork (#648: the Claude
+#           GitHub App has no Actions write, so a cloud session's own rerun-failed-jobs is a 403)
 #   check   print the newest orchestrate/review on SHA: `<state> by <login> at <time>`, or `absent`
 #   workflow print the app-broker.yml a target repository commits as .github/workflows/app-broker.yml:
 #           templates/app-broker.yml with the kaeawc/waaagh actions/app-broker action pinned to the
@@ -25,7 +30,8 @@
 # which needs only Contents write: a Claude Code cloud session has that, but not the Actions write a
 # workflow_dispatch needs. It runs app-broker.yml from the default branch; only the actors in the
 # repository variable APP_BROKER_ACTORS (default: the owner) may start it. Sending returns before
-# the run does: confirm with `check` (status) or a read of the PR (merge) on the next pass.
+# the run does: confirm with `check` (status), a read of the PR (merge) or of the run's
+# run_attempt (rerun) on the next pass.
 # Exit: 0 dispatched, or check printed a status | 3 the dispatch was refused, or check could not
 #   read the statuses | 4 check: no orchestrate/review on SHA | 2 usage
 set -euo pipefail
@@ -36,8 +42,8 @@ source "$here/_lib.sh"
 orch_gh_priority high
 
 op=${1:-}
-case "$op" in status | merge | check | workflow) shift ;; -h | --help) orch_usage; exit 0 ;; *) orch_usage >&2; exit 2 ;; esac
-repo="" pr="" sha="" state=success description="" method=squash ref=""
+case "$op" in status | merge | rerun | check | workflow) shift ;; -h | --help) orch_usage; exit 0 ;; *) orch_usage >&2; exit 2 ;; esac
+repo="" pr="" sha="" state=success description="" method=squash ref="" run="" full=false
 while (($#)); do
   case "$1" in
     --repo) repo=${2:-}; shift 2 ;;
@@ -47,6 +53,8 @@ while (($#)); do
     --description) description=${2:-}; shift 2 ;;
     --method) method=${2:-}; shift 2 ;;
     --ref) ref=${2:-}; shift 2 ;;
+    --run) run=${2:-}; shift 2 ;;
+    --full) full=true; shift ;;
     -h | --help) orch_usage; exit 0 ;;
     *) echo "app-broker.sh: unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -75,10 +83,12 @@ if [[ "$op" == workflow ]]; then
     "$here/../templates/app-broker.yml"
   exit 0
 fi
-[[ "$sha" =~ ^[0-9a-f]{40}$ ]] || bad "--sha needs the full 40-character head SHA"
-if [[ "$op" != check ]]; then
-  [[ "$pr" =~ ^[1-9][0-9]*$ ]] || bad "--pr needs a pull request number"
+if [[ "$op" == rerun ]]; then
+  [[ "$run" =~ ^[1-9][0-9]*$ ]] || bad "--run needs a workflow run ID"
+else
+  [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || bad "--sha needs the full 40-character head SHA"
 fi
+case "$op" in status | merge) [[ "$pr" =~ ^[1-9][0-9]*$ ]] || bad "--pr needs a pull request number" ;; esac
 case "$state" in success | failure | pending | error) ;; *) bad "--state must be success, failure, pending or error" ;; esac
 case "$method" in squash | merge | rebase) ;; *) bad "--method must be squash, merge or rebase" ;; esac
 ((${#description} <= 140)) || bad "--description is over 140 characters"
@@ -94,11 +104,19 @@ if [[ "$op" == check ]]; then
   exit 0
 fi
 
-body=$(jq -cn --arg op "$op" --arg pr "$pr" --arg sha "$sha" --arg state "$state" --arg d "$description" --arg m "$method" '
-  {event_type: "app-broker", client_payload: ({op: $op, pr: $pr, sha: $sha}
-    + (if $op == "status" then {state: $state, description: $d} else {method: $m} end))}')
+if [[ "$op" == rerun ]]; then
+  body=$(jq -cn --arg run "$run" --arg full "$full" '{event_type: "app-broker", client_payload: {op: "rerun", run: $run, full: $full}}')
+else
+  body=$(jq -cn --arg op "$op" --arg pr "$pr" --arg sha "$sha" --arg state "$state" --arg d "$description" --arg m "$method" '
+    {event_type: "app-broker", client_payload: ({op: $op, pr: $pr, sha: $sha}
+      + (if $op == "status" then {state: $state, description: $d} else {method: $m} end))}')
+fi
 if ! err=$(gh api -X POST "repos/$repo/dispatches" --input - <<<"$body" 2>&1); then
   echo "app-broker.sh: dispatch refused: ${err:0:300}" >&2
   exit 3
+fi
+if [[ "$op" == rerun ]]; then
+  echo "dispatched rerun run=$run full=$full repo=$repo: confirm on the next pass that run $run's run_attempt is 2 (gh api repos/$repo/actions/runs/$run --jq .run_attempt)"
+  exit 0
 fi
 echo "dispatched $op pr=$pr sha=${sha:0:12} repo=$repo: confirm with $( [[ "$op" == status ]] && echo "app-broker.sh check --sha $sha" || echo "a read of PR $pr" ) on the next pass"
