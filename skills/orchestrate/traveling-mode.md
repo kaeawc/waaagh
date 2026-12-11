@@ -240,7 +240,8 @@ on its next pass (`check`, or a read of the PR): on `absent`, send it again.
 5. **Review.** Add `cloud-review` to READY PRs that have no verdict at their head, with a cap per
    pass.
 6. **Repair.** Add `cloud-repair` to PRs with a failing required check or a conflict, at most once
-   an hour per PR and at most 2 per stack.
+   an hour per PR and at most 2 per stack. A fix-first verdict (the App's `orchestrate/review` is
+   `failure` at the head) counts too, even with every check green: once per head (#647).
 7. **Dispatch.** Add `cloud-dispatch` to `cloud-ready` issues that have no PR, branch, ledger row
    or open blocker (`open-blockers.sh`), up to the campaign's busy-worker target.
 8. **Hygiene.** Strip attribution lines from PR bodies the workers opened.
