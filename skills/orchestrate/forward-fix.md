@@ -44,7 +44,9 @@ fix lane can run exactly the job that is red on its branch without the rest of t
     gh workflow run <workflow file> --ref <fix branch>
     gh run list --workflow <workflow file> --branch <fix branch> --limit 1
 
-Local lanes, cloud routines and Hive workers use the same command. A fix is done when that job is
+Local lanes and Hive workers use the same command. A cloud routine has no Actions write (GitHub
+answers 403), so it asks the App broker instead: `app-broker.sh dispatch --repo <repo> --workflow
+<workflow file> --ref <fix branch>`, then `app-broker.sh result` with the same workflow and ref. A fix is done when that job is
 green on the branch and, after the merge, on main.
 
 ## CI tiering

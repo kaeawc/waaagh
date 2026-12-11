@@ -104,8 +104,8 @@ case "$op" in
     [[ "$minute" =~ ^([0-9]|[1-5][0-9])$ ]] || bad "--minute 0-59"
     case "$role" in
       orchestrator) names="travel: orchestrator" sources="$repo $store $waaagh" def=claude-haiku-5-5 cron="$minute * * * *" ;;
-      implement) names="travel: worker-implement" sources="$repo" def=claude-opus-5-5 cron="" ;;
-      repair) names="travel: worker-repair" sources="$repo" def=claude-opus-5-5 cron="" ;;
+      implement) names="travel: worker-implement" sources="$repo $waaagh" def=claude-opus-5-5 cron="" ;;
+      repair) names="travel: worker-repair" sources="$repo $waaagh" def=claude-opus-5-5 cron="" ;;
       review) names="travel: worker-review" sources="$repo $waaagh" def=claude-sonnet-5-5 cron="" ;;
       triage) names="travel: worker-triage" sources="$repo $waaagh" def=claude-sonnet-5-5 cron="" ;;
     esac

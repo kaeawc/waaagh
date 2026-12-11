@@ -44,8 +44,9 @@ The full reference is `../orchestrate/routines.md`. Read it first. Also read
 
    Stop and ask the user about what only they can do: installing the GitHub App, its secrets,
    its permissions (Actions write too: worker-triage re-runs a flake through the broker's `rerun`,
-   #648), creating the private state store, creating a cloud environment.
-   A broker workflow committed before `rerun` existed refuses `op=rerun`: regenerate it with
+   #648, and worker-implement and worker-repair run a post-merge workflow through its `dispatch`,
+   #659), creating the private state store, creating a cloud environment.
+   A broker workflow committed before `rerun` or `dispatch` existed refuses that op: regenerate it with
    `app-broker.sh workflow` in the same PR.
 4. **Create.** For each repository and each role in `routines.sh roles` (orchestrator first):
    - `"$SCRIPTS/routines.sh" render --role ROLE --repo R --env ENV [--minute M]`. Add

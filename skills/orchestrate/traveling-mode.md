@@ -33,7 +33,7 @@ Caps to plan around:
 | Routine | Trigger | Model | Does |
 |---|---|---|---|
 | orchestrator | GitHub events (below), and hourly cron | Haiku | the cycle below; never writes code and makes no judgment calls: it runs `travel-cycle.sh` and stops |
-| worker-implement | issue labelled `cloud-dispatch` | Opus | swaps the label for `cloud-dispatched`, then follows the repository's `.claude/briefs/implement.md` |
+| worker-implement | issue labelled `cloud-dispatch` | Opus | swaps the label for `cloud-dispatched`, then follows the repository's `.claude/briefs/implement.md`; has the App broker run a post-merge workflow it touches on its branch (`app-broker.sh dispatch`, #659) |
 | worker-repair | PR labelled `cloud-repair` | Opus | `.claude/briefs/repair.md`; removes the label when it ends |
 | worker-review | PR labelled `cloud-review` | Sonnet, and never the model that wrote the PR | reviews the labelled head; records the verdict (below); removes the label |
 | worker-triage | issue labelled `cloud-triage` | Sonnet | reads the red default-branch runs the `main-red` issue names; has the App broker re-run a flake once (`app-broker.sh rerun`), marks a clear small fix `cloud-ready`, or leaves it for the owner; comments the diagnosis; removes the label |
@@ -187,11 +187,12 @@ is `waaagh-bot`, installed on each target repository; the store does not need it
   No other copy exists.
 - **The token.** One step mints an installation token with `actions/create-github-app-token`,
   scoped to that repository and to the one permission the write needs (`statuses`, `contents`
-  and `pull-requests`, or `actions` for `rerun`). It lives only inside that job. It is never printed, passed as an output,
+  and `pull-requests`, or `actions` for `rerun` and `dispatch`). It lives only inside that job. It is never printed, passed as an output,
   written to the store, or returned to the caller. Reads use the run's read-only `GITHUB_TOKEN`.
-- **Inputs.** `op` (`status`, `merge` or `rerun`); `pr` and `sha`, plus `state` and `description`
+- **Inputs.** `op` (`status`, `merge`, `rerun` or `dispatch`); `pr` and `sha`, plus `state` and `description`
   for `status` and `method` for `merge`; `run` and `full` (`true` re-runs every job, not only the
-  failed ones) for `rerun`; in the event's `client_payload`. They reach the shell only
+  failed ones) for `rerun`; `workflow` (a file name in `.github/workflows`) and `ref` for
+  `dispatch`; in the event's `client_payload`. They reach the shell only
   through `env:`, and the workflow validates each one, since GitHub does not validate a payload.
 - **Checks before acting:**
   - the caller is in the repository variable `APP_BROKER_ACTORS` (default: the owner);
@@ -199,16 +200,22 @@ is `waaagh-bot`, installed on each target repository; the store does not need it
   - for `merge`, the newest `orchestrate/review` at `sha` is `success` and was posted by the App;
   - for `rerun` (#648), the run is completed, concluded `failure`, `cancelled` or `timed_out`, is
     on its first attempt (a run is re-run once: a second failure is a real red), and is not from a
-    fork.
+    fork;
+  - for `dispatch` (#659), `ref` is `main` or a `work/*` branch of this repository, `workflow` is
+    not the broker itself, and the file at `ref` declares `workflow_dispatch`.
 - **The call.** The broker then calls `POST /repos/{repo}/statuses/{sha}`,
   `PUT /repos/{repo}/pulls/{pr}/merge` with `sha`, or
-  `POST /repos/{repo}/actions/runs/{run}/rerun-failed-jobs` (`/rerun` with `full`). The Claude
-  GitHub App a cloud session uses has no Actions write, so a session's own re-run is a 403
+  `POST /repos/{repo}/actions/runs/{run}/rerun-failed-jobs` (`/rerun` with `full`), or
+  `POST /repos/{repo}/actions/workflows/{workflow}/dispatches` with `ref`. The Claude
+  GitHub App a cloud session uses has no Actions write, so a session's own re-run or
+  `gh workflow run` is a 403
   ("Resource not accessible by integration", kaeawc/spectra#1272); the App needs Actions write.
-- **The caller.** A cloud session runs `"$SCRIPTS/app-broker.sh" status|merge --repo R --pr N --sha S`
-  or `"$SCRIPTS/app-broker.sh" rerun --repo R --run ID [--full]`, which sends that event. It
-  confirms the result on its next pass (`app-broker.sh check --sha S`, a read of the PR, or the
-  run's `run_attempt`) and never assumes success from the dispatch.
+- **The caller.** A cloud session runs `"$SCRIPTS/app-broker.sh" status|merge --repo R --pr N --sha S`,
+  `"$SCRIPTS/app-broker.sh" rerun --repo R --run ID [--full]` or
+  `"$SCRIPTS/app-broker.sh" dispatch --repo R --workflow FILE --ref BRANCH`, which sends that
+  event. It confirms the result on its next pass (`app-broker.sh check --sha S`, a read of the PR,
+  the run's `run_attempt`, or `app-broker.sh result --workflow FILE --ref BRANCH`: a run whose
+  head is BRANCH's head) and never assumes success from the dispatch.
 
 **Verified 2026-11-21.** waaagh-bot has Commit statuses write. The broker is on the default branch
 of waaagh, spectra and krit, and in an open auto-mobile PR. A cloud session ran

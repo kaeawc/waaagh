@@ -7,12 +7,16 @@
 #   op=rerun   re-run the failed jobs (or, with full=true, every job) of a failed workflow run, once:
 #              the run must be completed, not a success, on its first attempt and not from a fork
 #              (#648: a cloud session's own rerun-failed-jobs is a 403, it has no Actions write)
+#   op=dispatch start a workflow through workflow_dispatch on a branch (#659), so a forward-fix lane
+#              can run the post-merge workflow its fix touches: the ref must be main or a work/*
+#              branch of this repository, and the workflow file must declare workflow_dispatch
+#              there and may not be the broker itself
 # The request comes from the triggering event (client_payload, or the dispatch inputs): op, pr, sha,
-# state, description, method; run and full for op=rerun. The App token is minted here, scoped to this repository and to the
+# state, description, method; run and full for op=rerun; workflow and ref for op=dispatch. The App token is minted here, scoped to this repository and to the
 # one permission the write needs, used once and never printed or passed on. Reads use read-token.
 # Inputs reach the shell only through the environment: no expression is spliced into a script.
 name: waaagh App broker
-description: Post orchestrate/review, merge at a reviewed head or re-run a failed workflow run as the repository's GitHub App, for callers that never hold the App's key.
+description: Post orchestrate/review, merge at a reviewed head, re-run a failed workflow run or dispatch a workflow on a work branch as the repository's GitHub App, for callers that never hold the App's key.
 author: kaeawc
 branding:
   icon: shield
@@ -36,7 +40,7 @@ inputs:
 
 outputs:
   op:
-    description: The operation that ran (status, merge or rerun).
+    description: The operation that ran (status, merge, rerun or dispatch).
     value: ${{ steps.request.outputs.op }}
 
 runs:
@@ -59,11 +63,34 @@ runs:
         METHOD: ${{ github.event.inputs.method || github.event.client_payload.method }}
         RUN: ${{ github.event.inputs.run || github.event.client_payload.run }}
         FULL: ${{ github.event.inputs.full || github.event.client_payload.full }}
+        WORKFLOW: ${{ github.event.inputs.workflow || github.event.client_payload.workflow }}
+        REF: ${{ github.event.inputs.ref || github.event.client_payload.ref }}
       run: |
         set -euo pipefail
         allowed=${ALLOWED:-$OWNER}
         case ",${allowed// /}," in *",$ACTOR,"*) ;; *) echo "::error::$ACTOR may not use the broker (allowed: $allowed)"; exit 1 ;; esac
-        case "$OP" in status | merge | rerun) ;; *) echo "::error::op must be status, merge or rerun"; exit 1 ;; esac
+        case "$OP" in status | merge | rerun | dispatch) ;; *) echo "::error::op must be status, merge, rerun or dispatch"; exit 1 ;; esac
+        if [[ "$OP" == dispatch ]]; then
+          # The allowlist (#659): a workflow file by name, never the broker, on main or work/*.
+          [[ "$WORKFLOW" =~ ^[A-Za-z0-9._-]+\.ya?ml$ ]] || { echo "::error::op=dispatch needs workflow: a file name in .github/workflows"; exit 1; }
+          [[ "$WORKFLOW" != app-broker.yml && "$WORKFLOW" != app-broker.yaml ]] || { echo "::error::the broker does not dispatch itself"; exit 1; }
+          [[ "$REF" == main || ( "$REF" =~ ^work/[A-Za-z0-9._/-]+$ && "$REF" != *..* && "$REF" != */ ) ]] ||
+            { echo "::error::ref must be main or a work/* branch, not $REF"; exit 1; }
+          # The branch is this repository's (a fork's branch is never a ref here), and the file at
+          # that branch must declare workflow_dispatch: comments stripped, as a whole word.
+          gh api "repos/$GH_REPO/branches/$REF" --jq .name >/dev/null ||
+            { echo "::error::branch $REF not found in $GH_REPO"; exit 1; }
+          src=$(gh api "repos/$GH_REPO/contents/.github/workflows/$WORKFLOW?ref=$REF" --jq .content | base64 -d) ||
+            { echo "::error::.github/workflows/$WORKFLOW not found at $REF"; exit 1; }
+          sed -e 's/#.*$//' <<<"$src" | grep -Eq '(^|[^A-Za-z0-9_-])workflow_dispatch([^A-Za-z0-9_-]|$)' ||
+            { echo "::error::$WORKFLOW does not declare workflow_dispatch at $REF: nothing done"; exit 1; }
+          {
+            echo "op=$OP"
+            echo "workflow=$WORKFLOW"
+            echo "ref=$REF"
+          } >>"$GITHUB_OUTPUT"
+          exit 0
+        fi
         if [[ "$OP" == rerun ]]; then
           # Once per run: a second failure is a real red, not a flake to re-run again.
           [[ "$RUN" =~ ^[1-9][0-9]*$ ]] || { echo "::error::op=rerun needs run: a workflow run ID"; exit 1; }
@@ -111,7 +138,7 @@ runs:
         permission-statuses: ${{ steps.request.outputs.op == 'status' && 'write' || '' }}
         permission-contents: ${{ steps.request.outputs.op == 'merge' && 'write' || '' }}
         permission-pull-requests: ${{ steps.request.outputs.op == 'merge' && 'write' || '' }}
-        permission-actions: ${{ steps.request.outputs.op == 'rerun' && 'write' || '' }}
+        permission-actions: ${{ (steps.request.outputs.op == 'rerun' || steps.request.outputs.op == 'dispatch') && 'write' || '' }}
 
     - name: Post the orchestrate/review status
       if: steps.request.outputs.op == 'status'
@@ -164,3 +191,16 @@ runs:
           gh api -X POST "repos/$GH_REPO/actions/runs/$RUN/rerun-failed-jobs" >/dev/null
           echo "re-ran the failed jobs of run $RUN"
         fi
+
+    - name: Dispatch the workflow on the branch
+      if: steps.request.outputs.op == 'dispatch'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.app.outputs.token }}
+        GH_REPO: ${{ github.repository }}
+        WORKFLOW: ${{ steps.request.outputs.workflow }}
+        REF: ${{ steps.request.outputs.ref }}
+      run: |
+        set -euo pipefail
+        gh api -X POST "repos/$GH_REPO/actions/workflows/$WORKFLOW/dispatches" -f ref="$REF" >/dev/null
+        echo "dispatched $WORKFLOW on $REF"

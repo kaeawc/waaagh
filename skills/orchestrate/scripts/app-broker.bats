@@ -22,6 +22,9 @@ case "$*" in
   "api -X POST repos/o/r/dispatches --input -")
     [ ! -f "$FX/dispatch-fails" ] || { echo "HTTP 403: Resource not accessible by integration" >&2; exit 1; } ;;
   "api --paginate repos/o/r/commits/"*"/statuses"*) cat "$FX/statuses.json" ;;
+  "api repos/o/r/actions/workflows/post-merge.yml/runs?branch=work/7-auto&event=workflow_dispatch&per_page=1"*)
+    [ ! -f "$FX/runs-fail" ] || { echo "HTTP 502" >&2; exit 1; }
+    cat "$FX/runs.json" ;;
   "api repos/o/r/rulesets?"*) [ ! -f "$FX/rulesets-fail" ] || { echo "HTTP 404" >&2; exit 1; }; cat "$FX/rulesets.json" 2>/dev/null || echo '[]' ;;
   "api repos/o/r/rulesets/"*) cat "$FX/ruleset.json" ;;
   "api -X POST repos/o/r/rulesets --input -") echo '{"id": 77}' ;;
@@ -72,6 +75,55 @@ tg() { "$SCRIPTS/travel-guard.sh" "$@" --repo o/r; }
   run ab rerun --run 4242
   [ "$status" -eq 3 ]
   [[ "$output" == "app-broker.sh: dispatch refused: HTTP 403"* ]]
+}
+
+@test "dispatch asks the App to start a workflow on main or a work/* branch only (#659)" {
+  run ab dispatch --workflow post-merge.yml --ref work/7-auto
+  [ "$status" -eq 0 ]
+  [[ "$output" == "dispatched dispatch workflow=post-merge.yml ref=work/7-auto repo=o/r: read the run on the next pass with app-broker.sh result --repo o/r --workflow post-merge.yml --ref work/7-auto"* ]]
+  [ "$(jq -sc 'last' "$FX/bodies")" = '{"event_type":"app-broker","client_payload":{"op":"dispatch","workflow":"post-merge.yml","ref":"work/7-auto"}}' ]
+  run ab dispatch --workflow release.yaml --ref main
+  [ "$status" -eq 0 ]
+  [ "$(jq -sc 'last.client_payload | [.workflow, .ref]' "$FX/bodies")" = '["release.yaml","main"]' ]
+  # Never the Actions API itself: the caller has no Actions write.
+  [ "$(grep -c 'actions/workflows' "$FX/calls" || true)" -eq 0 ]
+  n=$(wc -l <"$FX/calls")
+  # The allowlist: no other branch, no tag or SHA, no path, never the broker itself.
+  for bad in "--ref feature/x" "--ref develop" "--ref work/" "--ref work/../main" "--ref refs/heads/main" \
+    "--ref $SHA" "--ref work/7;rm" "--ref" "--workflow"; do
+    case "$bad" in --ref*) args=(--workflow post-merge.yml $bad) ;; *) args=(--ref main $bad) ;; esac
+    run ab dispatch "${args[@]}"
+    [ "$status" -eq 2 ] || { echo "accepted: $bad"; false; }
+  done
+  for bad in ../ci.yml .github/workflows/ci.yml ci ci.yml.bak app-broker.yml app-broker.yaml '$(id).yml'; do
+    run ab dispatch --workflow "$bad" --ref main
+    [ "$status" -eq 2 ] || { echo "accepted: $bad"; false; }
+  done
+  [ "$(wc -l <"$FX/calls")" -eq "$n" ]
+  touch "$FX/dispatch-fails"
+  run ab dispatch --workflow post-merge.yml --ref work/7-auto
+  [ "$status" -eq 3 ]
+  [[ "$output" == "app-broker.sh: dispatch refused: HTTP 403"* ]]
+}
+
+@test "result reads the newest workflow_dispatch run of the workflow on the branch (#659)" {
+  echo '{"total_count": 0, "workflow_runs": []}' >"$FX/runs.json"
+  run ab result --workflow post-merge.yml --ref work/7-auto
+  [ "$status" -eq 4 ]
+  [ "$output" = absent ]
+  jq -n --arg s "$SHA" '{workflow_runs: [{id: 99, status: "completed", conclusion: "success", head_sha: $s,
+    created_at: "2026-12-11T08:00:00Z", html_url: "https://github.com/o/r/actions/runs/99"}]}' >"$FX/runs.json"
+  run ab result --workflow post-merge.yml --ref work/7-auto
+  [ "$status" -eq 0 ]
+  [ "$output" = "completed success run=99 head=$SHA at 2026-12-11T08:00:00Z https://github.com/o/r/actions/runs/99" ]
+  jq '.workflow_runs[0] |= (.status = "in_progress" | .conclusion = null)' "$FX/runs.json" >"$FX/r2" && mv "$FX/r2" "$FX/runs.json"
+  run ab result --workflow post-merge.yml --ref work/7-auto
+  [[ "$output" == "in_progress - run=99 "* ]]
+  touch "$FX/runs-fail"
+  run ab result --workflow post-merge.yml --ref work/7-auto
+  [ "$status" -eq 3 ]
+  # Reads only: never a dispatch.
+  [ "$(grep -c dispatches "$FX/calls" || true)" -eq 0 ]
 }
 
 @test "check reads the newest orchestrate/review on the head, and its poster" {
@@ -183,15 +235,22 @@ tg() { "$SCRIPTS/travel-guard.sh" "$@" --repo o/r; }
     inrun && NF && match($0, /[^ ]/) <= ind { inrun = 0 }
     inrun && /\$\{\{/ { print NR ": " $0 }' "$a")
   [ -z "$spliced" ] || { echo "expression in a run block: $spliced"; false; }
-  [ "$(grep -c 'run: |' "$a")" -eq 4 ]
+  [ "$(grep -c 'run: |' "$a")" -eq 5 ]
   grep -qF '[[ "$head" == "$SHA" ]]' "$a"
   grep -qF '"$BOT"' "$a"
-  grep -qF 'case "$OP" in status | merge | rerun)' "$a"
+  grep -qF 'case "$OP" in status | merge | rerun | dispatch)' "$a"
   # rerun (#648): once per run, never a fork's, and the token gets Actions write only for it.
   grep -qF '[[ "$attempt" == 1 ]]' "$a"
   grep -qF '.head_repository.full_name' "$a"
-  grep -qF "permission-actions: \${{ steps.request.outputs.op == 'rerun' && 'write' || '' }}" "$a"
+  grep -qF "permission-actions: \${{ (steps.request.outputs.op == 'rerun' || steps.request.outputs.op == 'dispatch') && 'write' || '' }}" "$a"
   grep -qF 'actions/runs/$RUN/rerun-failed-jobs' "$a"
+  # dispatch (#659): the same allowlist as app-broker.sh, the branch must exist here, and the file
+  # there must declare workflow_dispatch.
+  grep -qF '[[ "$WORKFLOW" != app-broker.yml && "$WORKFLOW" != app-broker.yaml ]]' "$a"
+  grep -qF '[[ "$REF" == main || ( "$REF" =~ ^work/[A-Za-z0-9._/-]+$ && "$REF" != *..* && "$REF" != */ ) ]]' "$a"
+  grep -qF 'repos/$GH_REPO/branches/$REF' "$a"
+  grep -qF 'workflow_dispatch([^A-Za-z0-9_-]|$)' "$a"
+  grep -qF 'actions/workflows/$WORKFLOW/dispatches" -f ref="$REF"' "$a"
   # Every third-party step is pinned to a commit.
   [ -z "$(grep -E '^ +uses: [^.][^@]*@[^0-9a-f]' "$a")" ]
 }

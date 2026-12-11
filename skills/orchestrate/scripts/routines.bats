@@ -52,7 +52,11 @@ ENV=env_0123abc
     [ "$(jq -r .name <<<"$output")" = "travel: worker-$r (o/r)" ]
     [ "$(jq -r 'has("cron_expression")' <<<"$output")" = false ]
     [ "$(jq -r .job_config.ccr.session_context.model <<<"$output")" = claude-opus-5-5 ]
-    [ "$(jq -r '.job_config.ccr.session_context.sources | length' <<<"$output")" -eq 1 ]
+    # waaagh too: a post-merge workflow runs on the branch through the App broker (#659).
+    [ "$(jq -c '[.job_config.ccr.session_context.sources[].git_repository.url]' <<<"$output")" = '["https://github.com/o/r","https://github.com/kaeawc/waaagh"]' ]
+    p=$(jq -r '.job_config.ccr.events[0].data.message.content' <<<"$output")
+    [[ "$p" == *'"$SCRIPTS/app-broker.sh" dispatch --repo o/r --workflow <file> --ref '* && "$p" == *'app-broker.sh" result --repo o/r'* ]]
+    [[ "$p" == *"kaeawc/waaagh checkout"* && "$p" != *"{{"* ]]
   done
   run rt render --role review --repo o/r --env "$ENV"
   [ "$(jq -r '.job_config.ccr.session_context.sources | length' <<<"$output")" -eq 2 ]
