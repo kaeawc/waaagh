@@ -500,7 +500,8 @@ orch_review_covers() {
 
 # orch_update_merge GITDIR BASE COMMIT "PARENTS" COMMITTER-NAME COMMITTER-EMAIL: is COMMIT a merge
 # GitHub made from update-branch (#210)? The test orch_review_covers and orch_last_write share: two
-# parents, committer GitHub <noreply@github.com>, one parent on origin/BASE (already fetched), and
+# parents, committer GitHub <noreply@github.com> (GitHub Enterprise <noreply@GH_HOST> on a GitHub
+# Enterprise Server), one parent on origin/BASE (already fetched), and
 # a tree equal to the clean automatic merge of its parents. Returns 0, or 1 and prints why. The
 # caller passes the fields from its own `git log --format='%H%x09%P%x09%cn%x09%ce'`.
 orch_update_merge() {
@@ -508,7 +509,12 @@ orch_update_merge() {
   # shellcheck disable=SC2086 # the parent list splits on spaces on purpose
   set -- $ps
   (($# == 2)) || { echo "${c:0:9} is not a merge"; return 1; }
-  [[ "$cn" == GitHub && "$ce" == noreply@github.com ]] || { echo "${c:0:9} is a merge made by hand ($cn <$ce>)"; return 1; }
+  # GitHub Enterprise Server commits update-branch merges as "GitHub Enterprise
+  # <noreply@GH_HOST>"; the tree check below still proves such a merge adds nothing.
+  case "$cn <$ce>" in
+    "GitHub <noreply@github.com>" | "GitHub Enterprise <noreply@${GH_HOST:-github.com}>") ;;
+    *) echo "${c:0:9} is a merge made by hand ($cn <$ce>)"; return 1 ;;
+  esac
   ok=no
   for p in "$1" "$2"; do
     ! git -C "$d" merge-base --is-ancestor "$p" "refs/remotes/origin/$base" 2>/dev/null || ok=yes

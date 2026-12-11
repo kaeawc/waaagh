@@ -8,6 +8,10 @@ file path (or a PR number to read with `gh pr diff`), and the worktree holding t
 repo has a code-review skill, follow it. One prompt may name several PRs; write one findings file
 per PR.
 
+Never run `git fetch` or any other network command. Read the diff file your brief names and use
+refs that are already there; if one is missing, say so in the report. A fetch that hangs on
+credentials leaves you waiting on your own background work for hours (seen 2026-11-30).
+
 Read any other ref without moving a checkout: `git -C <worktree> show <ref>:<path>` for a file,
 `git -C <worktree> diff <base>...<head>` for a diff. Never check out, switch, create or delete a
 branch in an existing worktree, the orchestrator's least of all: a reviewer that fetched a PR into

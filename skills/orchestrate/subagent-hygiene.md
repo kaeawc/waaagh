@@ -34,6 +34,12 @@ states them itself:
 | The lane's report is in, and its only later notifications come from stale monitors or background tasks it armed and never stopped | `TaskStop` the task. Do not resume it to clean up: a resume re-sends its whole context to stop a watch. Add "stop all monitors before finishing" to the brief for later lanes. |
 | The lane's PR merged, or its work was invalidated (re-planned, superseded) | Stop message if it is still doing useful work you want reported; otherwise `TaskStop`. |
 | An interim stop while its own gate still runs (`SKILL.md`, "An interim stop is not a result") | Nothing: wait for the final notification. This is not a stale monitor. |
+| An interim stop that has lasted 30 minutes or more, and its background work is a fetch, a push or a wait (no gate is making progress), or its PR has merged since | It is stuck, not working. First save anything it left uncommitted (`git -C WT diff HEAD > <state dir>/saved-patches/<lane>-<date>.patch`, plus `git format-patch` for unpushed commits). Then `TaskStop` it. Relaunch only if its task is still open. Check this in the 20-minute lanes tick, not only when the owner notices. |
+
+**Why lanes get stuck (2026-11-30, a 16-hour campaign):** 259 interim notices came from three causes. Briefs must close them off:
+- **A git network command hangs.** An expired SSH certificate prompt or a credential prompt never returns. Make git fail fast instead (`GIT_SSH_COMMAND='ssh -o BatchMode=yes -o ConnectTimeout=10'`, `GIT_TERMINAL_PROMPT=0`, or route through `gh auth git-credential` over HTTPS).
+- **A reviewer runs `git fetch`.** Hand reviewers the diff as a file and refs they can `git show`. A review never fetches.
+- **A host-wide pre-push or build queue.** Under load, a lane waits 10–60 minutes for a lock. Skip build gates for pushes that only touch data or docs, since CI is the gate. Cap total local lanes, so the queue can't form.
 
 `TaskStop` ends a task without a report, so use a stop message when the lane holds results you
 still want (a partial diff, evidence); use `TaskStop` when it holds nothing but noise. Never stop
