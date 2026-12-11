@@ -25,7 +25,8 @@
 # with exit 7 (the row's verdict and reasons are printed), so the merge never depends on the
 # server's branch protection. Ungated merging is a deliberate mode: ORCHESTRATE_DIRECT_MERGE=1,
 # set only on the user's word, skips this readiness gate (not the identity, head or hold checks).
-#   --main-fix  this PR fixes a red default branch; merge although MAIN_RED is set
+#   --main-fix  accepted and ignored (compatibility): a red default branch (MAIN_RED) never refuses a
+#               merge (forward-fix.md); the PR's own checks and review are the gate
 # Merge-sensitive paths (merge-sensitive.sh; none configured: no reads, no effect): a PR touching
 # one takes a per-pattern lock in <state dir>/locks/ for the merge, so merges over the same path are
 # serialized (another PR holding it: exit 12; a lock older than ORCHESTRATE_SENSITIVE_LOCK_TTL,
@@ -46,9 +47,10 @@
 # head, attempt id, state) and reconciled after it with bounded reads, keeping the merge command's
 # exit code and full output in <state dir>/ops/. A rerun first reconciles an unfinished journal
 # against the PR: already MERGED is reported as merged without merging again.
-# Exit: 0 merged | 3 ineligible or head moved (also during the merge) | 4 default branch is red
-#       (hold) | 5 merge rejected | 6 --admin not allowed | 7 not ready | 8 accepted but queued
-#       on GitHub (merge queue or auto-merge): not merged yet, do not merge again
+# Exit: 0 merged | 3 ineligible or head moved (also during the merge) | 4 unused (was: default
+#       branch red; a red main no longer stops merging, forward-fix.md) | 5 merge rejected
+#       | 6 --admin not allowed | 7 not ready | 8 accepted but queued on GitHub (merge queue or
+#       auto-merge): not merged yet, do not merge again
 #       | 9 outcome unknown (the PR could not be read back): run again later to reconcile; or a
 #       gate could not be verified, one `unverified: ...; nothing was attempted` line (a
 #       merge-sensitive.sh failure that printed nothing is named with its exit, #582)
@@ -74,7 +76,7 @@
 #       changes off the default branch. The message gives `gh pr edit N --base <the base PR's own base>`; retarget
 #       first. Checked in every mode, after the hold check. An open base PR does not refuse.
 # Holds: a PR in <state dir>/holds, or whose latest review-ledger.sh verdict is fix-first, rethink,
-# fixing, repairing or repaired (#212), is never merged, in any mode (--admin, --main-fix and
+# fixing, repairing or repaired (#212), is never merged, in any mode (--admin and
 # ORCHESTRATE_DIRECT_MERGE included); a hold file or review ledger that cannot be read refuses
 # with exit 9.
 # Review policy: when <state dir>/review-policy is set and not off, review-gate.sh check must say
@@ -105,7 +107,7 @@ case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esa
 source "$here/_lib.sh"
 orch_gh_priority high
 
-repo="" pr="" head="" method=squash admin=no evidence="" main_fix=no mwt="" mcheck=""
+repo="" pr="" head="" method=squash admin=no evidence="" mwt="" mcheck=""
 authors=() excepts=() ignores=() advisory=no
 while (($#)); do
   case "$1" in
@@ -119,7 +121,7 @@ while (($#)); do
     --except-check) excepts+=("$2"); shift 2 ;;
     --ignore-check) ignores+=("$2"); shift 2 ;;
     --advisory-file) advisory=yes; shift ;;
-    --main-fix) main_fix=yes; shift ;;
+    --main-fix) shift ;; # no-op since forward-fix.md: MAIN_RED stops nothing
     --worktree) mwt=$2; shift 2 ;;
     --merge-check) mcheck=$2; shift 2 ;;
     -h | --help) orch_usage; exit 0 ;;
@@ -252,10 +254,6 @@ refuse_if_held() {
 }
 refuse_if_held
 
-if [[ -f "$state/MAIN_RED" && "$main_fix" == no ]]; then
-  echo "hold: default branch is red ($(head -1 "$state/MAIN_RED"))"; exit 4
-fi
-
 # Paused while GitHub's Pull Requests component is down: no attempt, no failure line per pass.
 if [[ -f "$state/GITHUB_OUTAGE" ]]; then
   src=0
@@ -307,7 +305,7 @@ fi
 refuse_if_held
 
 # A PR stacked on a finished base would strand its changes off the default branch (#410): refuse
-# it in every mode (--admin, --main-fix and direct mode included) until it is retargeted.
+# it in every mode (--admin and direct mode included) until it is retargeted.
 if [[ -n "$pbase" ]]; then
   dflt=$(orch_read_retry 3 gh api "repos/$repo" | jq -r '.default_branch // empty' 2>/dev/null) || dflt=""
   if [[ -z "$dflt" ]]; then

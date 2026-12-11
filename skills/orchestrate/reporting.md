@@ -10,8 +10,10 @@ Every tick report has the same five parts, in this order, so the owner can scan 
 each time: **main health, merges, dispatches, closes, owner blockers.** A part with nothing new is
 one word ("none") or left out; the order never changes.
 
-1. **Main health** — `ok`, `red` (what is failing and which lane fixes it) or `unknown`, from
-   `main-health.sh` / `campaign.sh status`.
+1. **Main health** — `ok`, `red` (what is failing, its `main-red` issue, and the one lane that
+   fixes it) or `unknown`, from `main-health.sh` / `campaign.sh status`. A red main never explains
+   an empty Merges line: merging goes on (`forward-fix.md`), so report why each READY PR did not
+   merge instead. Name the newest verified-green SHA when a release is due.
 2. **Merges** — PRs merged since the last report (number and title), and any admin merge with its
    evidence.
 3. **Dispatches** — lanes started (issue, route, model) and lanes ended without a PR.

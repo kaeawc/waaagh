@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Is the default branch green? Reads the newest completed push run of each workflow on it and
-# sets or clears <state dir>/MAIN_RED, which pr-merge.sh honours as a merge hold.
+# sets or clears <state dir>/MAIN_RED: information for the one lane that owns the main-red fix and
+# for reports. It holds no merge (forward-fix.md: PRs keep merging on their own green checks).
 #
 # Usage: main-health.sh [--repo OWNER/REPO] [--branch B] [--workflow NAME]...
 #                       [--ignore-workflow NAME]... [--limit N] [--auto-rerun [--classifier CMD]]
@@ -30,7 +31,7 @@
 # counts as red.
 # Output: "green <newest sha> <workflow>@<sha>,... [mixed-heads]"
 #       | "red <sha> <workflow>=<conclusion>(<run id>) ... [auto-rerun=<state> runs=<id>:<what>,...]"
-#         with --auto-rerun: requested (<what> failed-jobs or full: merges stay held until the rerun
+#         with --auto-rerun: requested (<what> failed-jobs or full: MAIN_RED stays until the rerun
 #         is green), held (<what> the verdict that is not rerunnable: investigate, unclassified,
 #         rerun-failed after a rerun failed again, rerun-pending while the requested rerun has not
 #         started; surface it, a fix lane takes it) or error (<what> requested, full, refused,

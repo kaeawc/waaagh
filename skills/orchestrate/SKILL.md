@@ -352,9 +352,9 @@ Everything a campaign must remember lives in one directory per repository:
 | `campaign.json` | `campaign.sh` | start time, last verification time and SHA, wrap-up, `close_policy` (`owner-decisions.md`) |
 | `tick.md`, `owner-settings.md` | `tick.sh` | the tick's steps (short, see "Tick file"); the owner's current standing settings, one line each, replaced in place |
 | `queue.md`, `device-queue.md` | `tick.sh` | next work in order with its gate (`#858 after #857 merges`); post-merge device checks, one line each (`#PR sha platform: check`) |
-| `MAIN_RED` | `main-health.sh` | present while the default branch is red; holds merges |
+| `MAIN_RED` | `main-health.sh` | present while the default branch is red; information for the one fix lane and the report, never a reason to stop merging (`forward-fix.md`) |
 | `GITHUB_OUTAGE` | `pr-merge.sh` | present while githubstatus.com reports Pull Requests down; pauses merges |
-| `FREEZE`, `freeze-disarmed`, `freeze.log` | `freeze.sh` | present during a release freeze: every PR held on every merge path; the auto-merges it disarmed (method, head, who armed it) to re-arm at `end`; every disarm and re-arm (`release-freeze.md`) |
+| `FREEZE`, `freeze-disarmed`, `freeze.log` | `freeze.sh` | only from an older copy (`freeze.sh start` is refused: releases never freeze, `forward-fix.md`); while present every PR is held on every merge path until `freeze.sh end`; the auto-merges it disarmed (method, head, who armed it) to re-arm at `end`; every disarm and re-arm (`release-freeze.md`) |
 | `merges.log` | `pr-merge.sh` | every merge attempt, with admin evidence |
 | `merge-sensitive` | you | merge-sensitive path globs (optional): PRs touching one merge serially and only up to date |
 | `merge-manifests` | you | shared manifests whose drift on main re-validates a merge-sensitive PR or the queue front (optional; replaces the default package.json, lockfiles, schemas) |
@@ -397,6 +397,10 @@ the index plus their role's entries. Rules: `learnings.md`.
 
 ## Campaign loop
 
+**Merging never stops** (`forward-fix.md`): a PR merges on its own green checks and a ship review;
+a red main is one lane's `main-red` issue while every other PR keeps merging, and a release is cut
+from a verified-green SHA, never by freezing merges.
+
 Start by reading memory and `"$SCRIPTS/campaign.sh" status`, then `"$SCRIPTS/loops.sh" status`:
 how long ago each campaign loop last passed. A loop left by an earlier session that is `stale`,
 `dead` or `ended` (exit 3) is restarted in this session from `<state dir>/bin/`; `script=missing`
@@ -416,9 +420,10 @@ whenever an agent reports or a PR changes. Do not tick on a timer unless the own
    or issue the owner names explicitly. When `drained=yes` (no open PR, no active lane), report the
    open owner decisions (`decisions_open`) and stop; `wrap-up off` resumes the normal loop.
 2. **Default branch.** `"$SCRIPTS/main-health.sh"` (memory lists advisory workflows to ignore).
-   Red: the first free lane fixes it, and the merge bot merges only that fix until it is green
-   again. `unknown` (a selected workflow still pending or missing, or the run list unreadable)
-   changes nothing: an existing hold stays until every selected workflow has completed green. Keep going with lanes that do not depend on it; red main is work, not an interrupt.
+   Red: exactly one lane owns the `main-red` issue and fixes it forward; every other READY PR
+   keeps merging (`forward-fix.md`). `unknown` (a selected workflow still pending or missing, or
+   the run list unreadable) changes nothing. Keep going with lanes that do not depend on it; red
+   main is work, not an interrupt.
 3. **Merge.** `"$SCRIPTS/pr-ready.sh"` (advisory checks as `--ignore-check`, or listed once in
    `<state dir>/advisory-checks` and passed as `--advisory-file` to pr-ready.sh and pr-merge.sh; add
    `--delta` on later ticks to see only changed rows, or `no-change`). Any
@@ -486,8 +491,8 @@ Findings feed back: verification and review findings become issues, and the next
 tick reads one compact verdict, not five raw outputs: `"$SCRIPTS/triage-tick.sh" snapshot` gives
 main health with the classifier verdict, the open PR count, merge-loop liveness and last merges,
 the dispatch queue, and free device slots by type. The `triage-tick` role
-(`roles/triage-tick.md`) acts on it: it re-runs a known-flake red once and holds merges until main
-is green, and it documents the session cron (fires only while idle, dies with the session, expires
+(`roles/triage-tick.md`) acts on it: it re-runs a known-flake red once and gives a real red to the
+one fix lane while merges go on (`forward-fix.md`), and it documents the session cron (fires only while idle, dies with the session, expires
 after 7 days) and a merge-loop wrapper that never stops silently.
 
 ### Tick file
@@ -576,7 +581,8 @@ authorized admin merges (`ORCHESTRATE_ADMIN_MERGE=1`, set only on their word, wh
 record), and always needs `--evidence` and an `--except-check` per bypassed check. The exception
 covers those checks only: a fresh readiness row must show no other blocker (review threads,
 unreadable threads or policy, pending checks, conflict, missing required checks). It also refuses a moved head, a draft, a fork-head PR, an
-author you did not list, and any merge while `MAIN_RED` is set (except `--main-fix`).
+author you did not list. A red main (`MAIN_RED`) refuses nothing: the PR's own checks and review
+are the gate (`forward-fix.md`); `--main-fix` is still accepted and does nothing.
 
 `pr-merge.sh` also refuses (exit 7) any non-admin merge whose fresh readiness row is not READY.
 A merge by hand is `gh pr merge N --repo O/R --squash --match-head-commit <sha>`, one PR at a time;
@@ -661,11 +667,11 @@ and MCP docs tables, the `AGENTS.md` map, the `lib.rs` module lists, CLI flag ta
   (`"$SCRIPTS/gh-status.sh"`), re-reads after waits of 60 s or more, and exits 10 if still OPEN.
   While Pull Requests is in an outage it writes `GITHUB_OUTAGE` and every merge pauses (the queue
   stops its pass) until the status is operational, instead of logging a failure each pass.
-- **A release freeze covers every merge source, not only your merge loop** (`release-freeze.md`).
-  Before dispatching a release: `"$SCRIPTS/freeze.sh" start --reason "release X"` holds every PR on
-  every merge path and disarms every armed auto-merge, whoever armed it; `sweep` again before
-  every check of the release run; `end` re-arms the logged PRs and lifts it. Exit 6 means GitHub
-  refused the GraphQL-only mutation: do the listed PRs another way, then rerun.
+- **A release never freezes merging** (`forward-fix.md`, "Releases"; `release-freeze.md`). Cut it
+  from the newest main SHA whose post-merge workflows are all verified green, and let merges go on.
+  `"$SCRIPTS/freeze.sh" start` is refused (exit 4); `freeze.sh end` lifts a freeze an older copy
+  started (re-arming the auto-merges it disarmed; exit 6 means GitHub refused the GraphQL-only
+  mutation: do the listed PRs another way, then rerun).
 - **Merge-sensitive paths: green alone is not green together.** List shared, append-mostly paths
   in `<state dir>/merge-sensitive`, one glob or `dir/` per line (see "Registry hotspots").
   `pr-merge.sh` then serializes merges per path (a lock in `locks/`; exit 12 `busy:`) and refuses a
@@ -788,8 +794,10 @@ their wall caps, and lanes re-run them, which makes it worse.
 A job that only passes on retry, or only from a build-cache hit, hides a red main. The red-main
 fix lane must check whether the greens were real: look for a failed first attempt, a cache restore
 that skipped the work, or a rerun, before declaring the branch healthy. After a burst of merges,
-read main's latest run: a red main becomes an issue and a fix lane (or a fresh Hive worker
-whose PR caused it), and only that fix merges until it is green.
+read main's latest run: a red main becomes one `main-red` issue and one fix lane (or a fresh Hive
+worker whose PR caused it), and every other READY PR keeps merging while that lane iterates
+(`forward-fix.md`: the policy, the per-job manual workflows the fix lane verifies with, CI tiering,
+and releases from a verified-green SHA).
 
 **Known-flake red main reruns itself.** `main-health.sh --auto-rerun` (or
 `ORCHESTRATE_MAIN_AUTO_RERUN=1`, which also reaches the merge queue and the triage tick) classifies
@@ -811,10 +819,10 @@ away are re-run, not debugged.
 
 **Per-test timing budgets.** A test that breaches its own time budget (for example a 100 ms cap)
 on the default branch, and still breaches it when re-run alone, is a real red, not a flake: the
-classifier's INVESTIGATE is right. Handle it like any red main: `main-health.sh` holds merges, the
-first free lane takes it (make the code fast enough, or, as an owner decision recorded in
-`decisions.md`, change the budget with the measured numbers), and the merge bot merges only that
-fix (`pr-merge.sh --main-fix`) until main is green. A breach that passes when re-run alone twice
+classifier's INVESTIGATE is right. Handle it like any red main (`forward-fix.md`): one lane owns
+it (make the code fast enough, or, as an owner decision recorded in `decisions.md`, change the
+budget with the measured numbers) while the merge bot keeps merging every READY PR; the fix
+merges through the same gate as any PR. A breach that passes when re-run alone twice
 is the bounded timeout case under Merge queue lessons, not this one.
 
 **Failing checks are never waved through by assertion.** `pr-merge.sh` refuses to merge past a
