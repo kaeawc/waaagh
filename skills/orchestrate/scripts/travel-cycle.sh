@@ -18,13 +18,16 @@
 #              `would <action> ...` instead
 # Steps, each journaled to the store (journal.tsv) unless --dry-run:
 #   1 lease     MODE must be traveling and the lease must be free, expired or this holder's
-#   2 main      main-health.sh; only green allows merges. Red: file the main-red issue (or comment
-#               on the open one) with cloud-triage, once per set of red runs
+#   2 main      main-health.sh, reported as main=<state>; it never stops merging (forward-fix.md:
+#               a red main is one worklane's job while the rest keep merging). Red: file the
+#               main-red issue (or comment on the open one) with cloud-triage, once per set of red
+#               runs; that issue is the one fix lane's claim
 #   3 settle    review-ledger.sh settle; mirror the App's orchestrate/review statuses into the
 #               ledger; confirm earlier merge requests that GitHub shows merged; remove worker
 #               labels older than --stale-hours with no activity since
-#   4 merge     READY (pr-ready.sh), App status success at the head, latest ledger verdict ship,
-#               no repair in flight, not held: app-broker.sh merge
+#   4 merge     whether main is green, red or unknown: READY (pr-ready.sh: the PR's own checks
+#               green), App status success at the head, latest ledger verdict ship, no repair in
+#               flight, not held: app-broker.sh merge
 #   5 review    READY PRs, and PRs otherwise READY but held until review-ship (a repair's hold),
 #               with no App status at the head and no cloud-review label: add it
 #   6 repair    BLOCK PRs with a failing check or a conflict, and PRs whose App orchestrate/review
@@ -178,26 +181,26 @@ for label in cloud-dispatch cloud-repair cloud-review; do
 done
 
 # --- 4 merge ---------------------------------------------------------------------------------------
-if [[ "$main" == green ]]; then
-  while IFS=$'\t' read -r n verdict head _; do
-    ((merged < merge_cap)) || break
-    # pr-ready.sh prints the head abbreviated (9 characters). The merge takes the full SHA, so read
-    # it from the PR and require it to extend the row's head: a head that moved since is no merge.
-    [[ "$verdict" == READY && "$head" =~ ^[0-9a-f]{7,40}$ ]] || continue
-    grep -qx "$n" <<<"$held" && continue
-    full=$(read_json "repos/$repo/pulls/$n" | jq -r '.head.sha // empty' 2>/dev/null || true)
-    [[ "$full" =~ ^[0-9a-f]{40}$ && "$full" == "$head"* ]] || continue
-    head=$full
-    [[ "$(app_state "$head")" == success ]] || continue
-    [[ "$(orch_run review-ledger.sh latest --repo "$repo" --pr "$n" 2>/dev/null | cut -f3)" == ship ]] || continue
-    [[ -z "$(orch_run review-ledger.sh inflight --repo "$repo" --pr "$n" 2>/dev/null)" ]] || continue
-    if [[ "$dry" == yes ]]; then say "would app-broker.sh merge --pr $n --sha $head"
-    else orch_run app-broker.sh merge --repo "$repo" --pr "$n" --sha "$head" >/dev/null 2>&1 || { say "merge request for #$n refused"; continue; }; fi
-    journal merge-request "pr=$n sha=${head:0:9}"
-    say "merge requested #$n"
-    merged=$((merged + 1))
-  done <<<"$rows"
-fi
+# Main's state never gates this step (forward-fix.md): the PR's own checks (READY) and its review
+# are the merge gate; a red main is fixed forward by the one lane holding the main-red issue.
+while IFS=$'\t' read -r n verdict head _; do
+  ((merged < merge_cap)) || break
+  # pr-ready.sh prints the head abbreviated (9 characters). The merge takes the full SHA, so read
+  # it from the PR and require it to extend the row's head: a head that moved since is no merge.
+  [[ "$verdict" == READY && "$head" =~ ^[0-9a-f]{7,40}$ ]] || continue
+  grep -qx "$n" <<<"$held" && continue
+  full=$(read_json "repos/$repo/pulls/$n" | jq -r '.head.sha // empty' 2>/dev/null || true)
+  [[ "$full" =~ ^[0-9a-f]{40}$ && "$full" == "$head"* ]] || continue
+  head=$full
+  [[ "$(app_state "$head")" == success ]] || continue
+  [[ "$(orch_run review-ledger.sh latest --repo "$repo" --pr "$n" 2>/dev/null | cut -f3)" == ship ]] || continue
+  [[ -z "$(orch_run review-ledger.sh inflight --repo "$repo" --pr "$n" 2>/dev/null)" ]] || continue
+  if [[ "$dry" == yes ]]; then say "would app-broker.sh merge --pr $n --sha $head"
+  else orch_run app-broker.sh merge --repo "$repo" --pr "$n" --sha "$head" >/dev/null 2>&1 || { say "merge request for #$n refused"; continue; }; fi
+  journal merge-request "pr=$n sha=${head:0:9}"
+  say "merge requested #$n"
+  merged=$((merged + 1))
+done <<<"$rows"
 
 # --- 5 review --------------------------------------------------------------------------------------
 # A repair holds its PR until a review says ship (review-ledger.sh repair: hold until review-ship),

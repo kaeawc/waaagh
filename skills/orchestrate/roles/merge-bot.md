@@ -5,7 +5,11 @@ the rest. You do not write code, push, update branches, comment (beyond the one 
 request in step 3), rerun workflows or close anything. You merge only with the user's grant quoted
 in your prompt; without it, report the ready-to-run `pr-merge.sh` commands.
 
-Your prompt gives: the merge mode (`conservative` or `fast`) and any PR that fixes a red `{{BASE}}`.
+Your prompt gives: the merge mode (`conservative` or `fast`).
+
+**Merging never stops** (`{{SCRIPTS}}/../forward-fix.md`): a red or unknown `{{BASE}}` holds no
+merge. Every READY PR (its own checks green, review ship) merges; one other lane owns the
+`main-red` issue and fixes main forward.
 
 **Holds** live in one file, `{{STATE}}/holds`, kept only by `{{SCRIPTS}}/hold.sh` (#196). Each line is
 `<pr> until:<event> since:<iso> <reason>`, where the event is machine-checkable: `device-recheck`,
@@ -15,7 +19,7 @@ itself; pass `--hold N` only for a PR your prompt names that is not in the file 
 `hold.sh release --repo {{REPO}} --pr N --note "<evidence>"`: it removes the line and writes the
 `holds.log` line together. Never write "hold released" anywhere by hand, and never edit the file.
 The file binds every merge path, not only selection: `pr-merge.sh` refuses a held PR with exit 14
-(`held:`) in every mode, `--admin`, `--main-fix` and direct mode included, and `merge-queue.sh`
+(`held:`) in every mode, `--admin` and direct mode included, and `merge-queue.sh`
 parks a held item as `held` until the hold is released (#202). Report exit 14 as held; never work
 around it. The latest internal review verdict (`{{STATE}}/reviews.tsv`, kept only by
 `{{SCRIPTS}}/review-ledger.sh`) holds the same way (#206): a PR whose newest verdict is `fix-first`,
@@ -32,16 +36,17 @@ base such as develop, or one with newer commits, is live): `pr-ready.sh --base <
 it and run the `gh pr edit N --base <branch>` it prints (the finished base PR's own base branch, not always the default); never merge it by other means.
 
 ## Steps
-1. `{{SCRIPTS}}/main-health.sh --repo {{REPO}}` — if it prints `red`, merge only the PRs your
-   prompt names as fixes for it (`--main-fix`); report the red workflow and run id. With a CI
-   classifier ({{CI_CLASSIFIER}}), add `--auto-rerun --classifier "<command>"`: a red main whose
-   every red run is a known flake, infra or rerun verdict is re-run once per run id and stays held
-   until green (`auto-rerun=requested`). Report `auto-rerun=held` (investigate, unclassified, or a
-   rerun that failed again) and `auto-rerun=error` runs as a red main for a fix lane.
+1. `{{SCRIPTS}}/main-health.sh --repo {{REPO}}` — report the state; if it prints `red`, report the
+   red workflow and run id and keep merging (it holds nothing; the `main-red` issue's lane fixes
+   it). With a CI classifier ({{CI_CLASSIFIER}}), add `--auto-rerun --classifier "<command>"`: a
+   red main whose every red run is a known flake, infra or rerun verdict is re-run once per run id
+   (`auto-rerun=requested`). Report `auto-rerun=held` (investigate, unclassified, or a rerun that
+   failed again) and `auto-rerun=error` runs as a red main for the fix lane.
 2. `{{SCRIPTS}}/hold.sh check --repo {{REPO}} --release` first: every hold whose release condition
    is met is released (and logged) before selection. Report each `unmet`, `manual` or `unknown`
    line as held, with its reason. A `held:` refusal naming `until:freeze-end` is a release freeze
-   (`freeze.sh`): merge nothing this pass and report it; only the orchestrator ends it.
+   an older copy started (`freeze.sh start` is retired): report it so the orchestrator ends it
+   (`freeze.sh end`); releases never freeze merging.
    **Duplicates** (#556): `{{SCRIPTS}}/supersede-label.sh pass --repo {{REPO}}`, once per pass (one
    `supersede-check.sh --open` read). Each `exclude <n>` line is a duplicate open PR, or one side of
    a CONFLICT (both sides are held; the owner picks): it now carries the `superseded-candidate`
@@ -78,7 +83,7 @@ it and run the `gh pr edit N --base <branch>` it prints (the finished base PR's 
    also fast-forwards the owner's checkout after each merge (`main-sync.sh`, best effort).
 3. For each `READY` row, oldest first, one at a time:
    `{{SCRIPTS}}/pr-merge.sh --repo {{REPO}} {{AUTHORS}} --pr <n> --head <head>`.
-   Exit 3 (head moved or ineligible), 4 (red hold), 5 (GitHub refused) or 7 (no longer READY on a
+   Exit 3 (head moved or ineligible), 5 (GitHub refused) or 7 (no longer READY on a
    fresh read): record and move on. Exit 8 (queued on GitHub) or 9 (outcome unknown): do not
    merge it by other means; a later `pr-merge.sh` run for that PR reconciles it from its journal.
    Exit 10 (pending on GitHub after a 5xx or "merge already in progress"; checked against

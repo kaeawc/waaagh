@@ -76,11 +76,35 @@ calls() { [ -f "$FX/calls" ] || { echo 0; return; }; grep -cF -- "$1" "$FX/calls
   git -C "$T/store" pull -q --ff-only
   [[ "$(cat "$T/store/o__r/LEASE")" == "holder=none"* ]]
   grep -q $'\tmerge-request\tpr=5 ' "$T/store/o__r/journal.tsv"
-  # A red main merges nothing, and the next pass confirms the earlier request once GitHub shows it merged.
+  # The next pass confirms the earlier request once GitHub shows it merged.
   echo 1 >"$FX/main-rc"; : >"$FX/calls"; echo '{"merged": true, "state": "closed"}' >"$FX/pull-5.json"
   run cyc
   [[ "$output" == *"merged #5 (confirmed)"* && "$output" == *"main=red" ]]
-  [ "$(calls 'app-broker.sh merge')" -eq 0 ]
+}
+
+@test "forward-fix: a red main still merges a READY shipped PR and still files the main-red issue" {
+  echo 1 >"$FX/main-rc"
+  echo 'red abc1234 CI=failure(111)' >"$FX/health"
+  printf '5\tREADY\t%s\tMERGEABLE\t3\t-\n6\tBLOCK\t%s\tMERGEABLE\t2\tfail:build\n' "${H40:0:9}" "${B40:0:9}" >"$FX/rows"
+  for p in 5:$H40 6:$B40; do jq -n --arg s "${p#*:}" '{head: {sha: $s}}' >"$FX/pull-${p%%:*}.json"; done
+  for s in "$H40" "${H40:0:9}" "$B40" "${B40:0:9}"; do app_status "$s" success; done
+  printf 'x\t5\tship\t%s\t-\n' "$H40" >"$FX/ledger-5"; printf 'x\t6\tship\t%s\t-\n' "$B40" >"$FX/ledger-6"
+  pr 5; pr 6
+  run cyc
+  [ "$status" -eq 0 ]
+  grep -qx "app-broker.sh merge --repo o/r --pr 5 --sha $H40" "$FX/calls"
+  [[ "$output" == *"merge requested #5"* ]]
+  [[ "$output" == *"pass merged=1 "*"main=red" ]]
+  # The PR's own checks red: still no merge, main red or not.
+  [ "$(calls 'app-broker.sh merge --repo o/r --pr 6')" -eq 0 ]
+  # The main-red issue is filed as before: the one fix lane's claim.
+  grep -q ' -f labels\[\]=main-red -f labels\[\]=cloud-triage --jq .number$' "$FX/calls"
+  [[ "$output" == *"main-red issue #77 runs=111"* ]]
+  # main unknown merges too.
+  echo 2 >"$FX/main-rc"; : >"$FX/health"; : >"$FX/calls"
+  run cyc
+  [[ "$output" == *"main=unknown" ]]
+  [ "$(calls 'app-broker.sh merge --repo o/r --pr 5')" -eq 1 ]
 }
 
 @test "merge: a PR whose head moved past the READY row's abbreviated head, or is unreadable, is not merged" {

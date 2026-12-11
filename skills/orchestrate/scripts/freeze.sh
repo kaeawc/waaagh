@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
-# Release freeze: stop every merge source, not only the merge loop this session owns (#208). While
+# Release freeze: RETIRED. Merging to the default branch never stops for any reason, a release
+# included (forward-fix.md): a release is cut from the newest verified-green SHA of main, so `start`
+# refuses (exit 4) and writes nothing. `sweep`, `end` and `status` still work, so a freeze started
+# by an older copy can be seen and lifted (`freeze.sh end`).
+# What a freeze did (#208): stop every merge source, not only the merge loop this session owns. While
 # <state dir>/FREEZE exists, every merge path treats every PR as held (orch_hold_of: pr-merge.sh
 # exit 14, merge-queue.sh outcome `held`), and auto-merges armed on GitHub, by any account, are
 # disarmed and logged so they can be re-armed with their own merge method when the freeze ends.
@@ -8,7 +12,7 @@
 #        freeze.sh sweep  [--repo OWNER/REPO]
 #        freeze.sh end    [--no-rearm] [--repo OWNER/REPO]
 #        freeze.sh status [--repo OWNER/REPO]
-#   start   write FREEZE (kept, with its first time and reason, when already frozen), then sweep.
+#   start   refused (exit 4): releases no longer freeze merging (forward-fix.md, "Releases").
 #   sweep   list the open PRs over REST (`auto_merge` on GET pulls), disarm each one whose auto-merge
 #           is armed (`gh pr merge N --disable-auto`), record it, and read it back over REST: a PR
 #           still armed afterwards is an error. Run it again right before dispatching the release
@@ -30,7 +34,8 @@
 # Records: <state dir>/FREEZE (`<iso>\t<reason>`), <state dir>/freeze-disarmed
 # (`pr\tmethod\thead\tarmed_by\tdisarmed_at`, one row per PR, the first disarm wins), and one line
 # per action in <state dir>/freeze.log.
-# Exit: 0 ok | 2 usage | 3 not frozen (sweep, end, status) | 5 a GitHub read or write failed, or a
+# Exit: 0 ok | 2 usage | 3 not frozen (sweep, end, status) | 4 start refused: freezes are retired
+#       (forward-fix.md) | 5 a GitHub read or write failed, or a
 #       PR is still armed after its disarm | 6 GitHub refused the auto-merge mutation (GraphQL):
 #       the owner action is printed
 set -euo pipefail
@@ -47,11 +52,11 @@ case "$cmd" in
   -h | --help) orch_usage; exit 0 ;;
   *) usage ;;
 esac
-repo="" reason="" rearm=yes
+repo="" rearm=yes
 while (($#)); do
   case "$1" in
     --repo) repo=$2; shift 2 ;;
-    --reason) reason=$2; shift 2 ;;
+    --reason) shift 2 ;; # still accepted: start is refused whatever the reason
     --no-rearm) rearm=no; shift ;;
     *) echo "freeze.sh: unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -118,14 +123,11 @@ sweep() {
 
 case "$cmd" in
   start)
-    if [[ -f "$flag" ]]; then
-      echo "already frozen since:$(cut -f1 "$flag")"
-    else
-      printf '%s\t%s\n' "$now_iso" "${reason:--}" >"$flag" || { echo "error: could not write $flag"; exit 5; }
-      log "freeze started reason=${reason:--}"
-      echo "frozen: every merge path holds every PR until freeze.sh end"
-    fi
-    sweep
+    # Never halt merging (forward-fix.md): cut the release from the newest verified-green SHA.
+    echo "refused: release freezes are retired; merging never stops (forward-fix.md, \"Releases\")." \
+      "Cut the release from the newest main SHA whose post-merge workflows are all green (main-health.sh)."
+    if [[ -f "$flag" ]]; then echo "note: a freeze from an older copy is on since:$(cut -f1 "$flag"); freeze.sh end lifts it"; fi
+    exit 4
     ;;
   sweep) frozen_or_exit; sweep ;;
   status)

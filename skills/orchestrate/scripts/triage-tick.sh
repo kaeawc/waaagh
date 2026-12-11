@@ -11,7 +11,7 @@
 #     any case, `_` = `-`; the shared orch_verdict_rerunnable in _lib.sh), and prints:
 #       verdict ok | verdict act <reason>,...
 #       main green ... | main red <sha> runs=<id>:<class>,... action=<rerun|fix-lane>
-#            | main held rerun-pending runs=<id>,... | main unknown <reason>
+#            | main rerun-pending runs=<id>,... | main unknown <reason>
 #       prs open=<n|300+|unknown> [reviews=head:<n>,stale:<n>,none:<n> [changes-requested=#a,...]
 #            [superseded=#a,...] | reviews=unknown]   last review per open PR from
 #            one gh-snapshot.sh call (which also refreshes the per-head cache review-gate.sh check
@@ -128,11 +128,12 @@
 #     could not be read says "unknown"; never a guess.
 #     Device slots: an active lanes.tsv row whose agent column reads "<type>:<agent>" holds one
 #     <type> slot. Types and sizes: --device-slots or ORCHESTRATE_DEVICE_SLOTS (e.g.
-#     android=2,ios=2,xcode=2). A rerun that is still running holds merges (MAIN_RED is rewritten),
-#     even when main-health.sh judged an older completed run green.
+#     android=2,ios=2,xcode=2). A rerun that is still running keeps MAIN_RED (rewritten), even when
+#     main-health.sh judged an older completed run green. MAIN_RED is information for the one fix
+#     lane; it holds no merge (forward-fix.md).
 #   rerun --run ID [--issue N] [--log FILE] [--check NAME] [--needs-only]
 #     Re-runs the failed jobs of red run ID once (`gh run rerun --failed`), notes it on tracking
-#     issue N, writes MAIN_RED (merges stay held until main is green) and logs to reruns.log. A run
+#     issue N, writes MAIN_RED (information; merges continue, forward-fix.md) and logs to reruns.log. A run
 #     already in reruns.log is never re-run again: a known flake that fails twice is a real red.
 #     First it reads the run's failed-job log (FILE, else `gh run view ID --log-failed`) for a needs
 #     dependency that did not succeed (`failure-triage.sh needs`, signatures for NAME, default the
@@ -222,7 +223,7 @@ full_seen() {
       h = substr($i, 6); if (h != "" && (index(h, s) == 1 || index(s, h) == 1)) last = $NF } }
     END { exit !(last != "" && last !~ /^full-failed/) }' "$reruns"
 }
-hold() { [[ -f "$state/MAIN_RED" ]] || printf '%s\n%s\n' "$1" "$(orch_iso "$now")" >"$state/MAIN_RED"; }
+mark_red() { [[ -f "$state/MAIN_RED" ]] || printf '%s\n%s\n' "$1" "$(orch_iso "$now")" >"$state/MAIN_RED"; }
 
 case "$cmd" in
   beat)
@@ -280,13 +281,13 @@ case "$cmd" in
       exit 5
     fi
     rec rerun-requested
-    hold "red - rerun-pending run=$run_id"
+    mark_red "red - rerun-pending run=$run_id"
     what="the failed jobs of run $run_id"
     if [[ -n "$mode" ]]; then
       what="every job of run $run_id (needs=${dep% *} result=${dep#* }: a failed-jobs rerun reads the same dependency result)"
-      echo "rerun requested (full): run $run_id head ${sha:0:9}; needs=${dep% *} result=${dep#* }; merges held until main is green"
+      echo "rerun requested (full): run $run_id head ${sha:0:9}; needs=${dep% *} result=${dep#* }; MAIN_RED kept until main is green (merges continue)"
     else
-      echo "rerun requested: run $run_id; merges held until main is green"
+      echo "rerun requested: run $run_id; MAIN_RED kept until main is green (merges continue)"
     fi
     if [[ -n "$issue" ]]; then
       body="Triage tick: re-ran $what (https://github.com/$repo/actions/runs/$run_id). Merges stay held until the default branch is green; a second failure of this run is treated as a real red."
@@ -311,7 +312,7 @@ mh=$(orch_run main-health.sh "${mh_args[@]}" 2>/dev/null) || true
 mh=$(printf '%s\n' "$mh" | sed -n '$p')
 case "$mh" in green\ *) mh_state=green ;; red\ *) mh_state=red ;; *) mh_state=unknown ;; esac
 
-# Reruns requested in the last day that have not completed yet keep the hold.
+# Reruns requested in the last day that have not completed yet keep MAIN_RED (information only).
 pending=()
 if [[ -f "$reruns" ]]; then
   while IFS= read -r id; do
@@ -341,8 +342,8 @@ case "$mh_state" in
     main_line="main red $sha runs=${runs:--} action=$action${pend_csv:+ rerun-pending=$pend_csv}" ;;
   *)
     if [[ -n "$pend_csv" ]]; then
-      hold "red - rerun-pending run=$pend_csv"
-      main_line="main held rerun-pending runs=$pend_csv"
+      mark_red "red - rerun-pending run=$pend_csv"
+      main_line="main rerun-pending runs=$pend_csv"
       reasons+=("rerun-pending")
     elif [[ "$mh_state" == green ]]; then
       main_line="main $mh"

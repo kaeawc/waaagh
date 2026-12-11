@@ -6,19 +6,21 @@
 
 load merge_queue_setup
 
-@test "main health is refreshed each pass: stale red is cleared by green evidence, fresh red stops the pass" {
+@test "main health is refreshed each pass: fresh red is reported and written, stale red is cleared by green evidence" {
   wt a
   enqueue a
   mkdir -p "$ORCHESTRATE_STATE_DIR/o__r"; echo "red old" >"$ORCHESTRATE_STATE_DIR/o__r/MAIN_RED"
   echo '[{"workflowName":"CI","status":"completed","conclusion":"failure","headSha":"bbbbbbbbbbbb","databaseId":2,"createdAt":"2026-09-27T02:00:00Z"}]' >"$FX/runs.json"
   run mqr run-once
-  [ "$status" -eq 4 ]
-  [ ! -f "$ORCHESTRATE_STATE_DIR/o__r/merge-queue/a.outcome" ]
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"main: red bbbbbbbbb"* ]]
+  [[ "$(head -1 "$ORCHESTRATE_STATE_DIR/o__r/MAIN_RED")" == "red bbbbbbbbb"* ]]
+  [ "$(outcome a)" = merged ]   # a red main stops nothing (forward-fix.md)
   echo '[{"workflowName":"CI","status":"completed","conclusion":"success","headSha":"cccccccccccc","databaseId":3,"createdAt":"2026-09-27T03:00:00Z"}]' >"$FX/runs.json"
   run mqr run-once
   [ "$status" -eq 0 ]
   [[ "$output" == *"main: green ccccccccc"* ]]
-  [ "$(outcome a)" = merged ]
+  [ ! -f "$ORCHESTRATE_STATE_DIR/o__r/MAIN_RED" ]
 }
 
 @test "a PR that does not yet show the pushed head is waiting, then merges at the exact head" {

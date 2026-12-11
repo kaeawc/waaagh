@@ -116,14 +116,23 @@ mp() { run "$SCRIPTS/merge-pass.sh" --repo o/r "$@"; }
   [ "$output" = 0 ]
 }
 
-@test "a red or unknown main holds the whole pass (exit 4); --dry-run merges nothing" {
+@test "a red or unknown main is reported and never holds the pass (forward-fix.md); --dry-run merges nothing" {
   echo "red abc build=failure(1)" >"$FX/main"; echo 1 >"$FX/main-rc"
   mp
-  [ "$status" -eq 4 ]
-  [ "${lines[0]}" = "hold main red abc build=failure(1)" ]
-  run grep -c '^pr-ready' "$FX/calls"
-  [ "$output" = 0 ]
-  rm "$FX/main" "$FX/main-rc"
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "main red abc build=failure(1)" ]
+  [[ "$output" == *"merged 7"* ]]
+  grep -q '^pr-merge .*--pr 7 ' "$FX/calls"
+  [ "$(grep -c '^pr-merge .*--pr 9 ' "$FX/calls" || true)" -eq 0 ]   # its own build check is red: never merged
+  # A PR whose own checks are red (pr-merge.sh refuses it: not ready) still does not merge.
+  : >"$FX/calls"; echo 2 >"$FX/main-rc"; echo "unknown no runs" >"$FX/main"
+  echo 7 >"$FX/merge-7"; echo "not ready: BLOCK fail:build" >"$FX/merge-7.out"
+  mp
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "main unknown no runs" ]
+  [[ "$output" == *"hold 7 exit=7 not ready: BLOCK fail:build"* ]]
+  [[ "$output" != *"merged 7"* ]]
+  rm "$FX/main" "$FX/main-rc" "$FX/merge-7" "$FX/merge-7.out"; : >"$FX/calls"
   mp --dry-run --cap 2
   [ "$status" -eq 0 ]
   [ "${lines[0]}" = "would merge 7" ]

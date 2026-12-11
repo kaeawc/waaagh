@@ -151,8 +151,11 @@ A PR merges only when all of these hold:
 - `pr-ready.sh` says READY, with the campaign's advisory-check list;
 - `orchestrate/review` is `success` at the head, or carried as above;
 - the latest ledger verdict is `ship`, and no repair is in flight;
-- the PR is not held, and main is green (`main-health.sh`);
+- the PR is not held;
 - the pass is still under the merge cap.
+
+Main's state is not part of the rule: a red or unknown main never holds a merge
+(`forward-fix.md`); the `main-red` issue is the one fix lane's claim.
 
 The merge goes in by the head SHA, through REST.
 
@@ -237,9 +240,10 @@ on its next pass (`check`, or a read of the PR): on `absent`, send it again.
 ## The cycle (each pass)
 
 1. **Lease.** Exit unless `MODE=traveling` and the lease can be taken.
-2. **Main health.** Run `main-health.sh`. On red, merge nothing; file one `main-red` issue naming
-   the red runs, labelled `cloud-triage` (worker-triage diagnoses it), or comment on the open one
-   and re-add the label, once per set of red runs (journal `main-red`).
+2. **Main health.** Run `main-health.sh` and report it (`main=<state>`); it holds no merge. On red,
+   file one `main-red` issue naming the red runs, labelled `cloud-triage` (worker-triage diagnoses
+   it), or comment on the open one and re-add the label, once per set of red runs (journal
+   `main-red`).
 3. **Settle.** Run `review-ledger.sh settle` and mirror new statuses into the ledger. A worker
    label older than 3 hours with no PR activity is a stalled run: remove the label, journal it,
    and route the issue again next hour, once.
@@ -266,7 +270,8 @@ These wait for the host and are not rerouted to the cloud:
 - Device rechecks, and the PRs they hold.
 - Self-hosted runners on the host. Turn off the repository variable that routes CI to them.
 - Manual-test rounds and the verification cadence.
-- Releases. Keep a freeze on (`freeze.sh`).
+- Releases. They are cut on the host from a verified-green SHA (`forward-fix.md`, "Releases");
+  merging is never frozen for them.
 - Resolving review threads.
 - Kotlin and Gradle repairs that the campaign routes to the host.
 
@@ -309,7 +314,7 @@ force-pushes.
 | A stale verdict | The status is bound to its SHA, and merging reads the status at the head |
 | A forged verdict | Only a status posted by the App counts. The broker checks the head and the App's status again before it merges |
 | The App key leaks | The key stays in each repository's Actions secret. No session, prompt or store file ever holds the key or a token |
-| Main red | No merges until green |
+| Main red | One `main-red` issue, one fix lane (worker-triage, then a `cloud-ready` fix); merges go on (`forward-fix.md`) |
 | Quota spent | `gh-budget.sh` reserves; skip the step |
 | A secret in state or a prompt | The toggle's scan; prompts carry numbers only |
 | Attribution lines or the skip-CI phrase from a worker | The briefs forbid both. The orchestrator strips attribution, and gives a skip-CI head one empty commit with a normal message |

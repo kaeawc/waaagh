@@ -186,7 +186,7 @@ snap() { "$SCRIPTS/triage-tick.sh" snapshot --repo o/r --branch main "$@"; }
   [ "$(snap_line main)" = "main red bbbbbbbbb runs=11:unclassified action=fix-lane" ]
 }
 
-@test "rerun re-runs once, notes the tracking issue and holds merges until green" {
+@test "rerun re-runs once, notes the tracking issue and keeps MAIN_RED (information) until green" {
   red_runs; echo '[]' >"$FX/issues.json"
   echo "beat=$ORCHESTRATE_NOW deadline=$((ORCHESTRATE_NOW + 60)) pid=0" >"$ST/merge-loop.beat"
   run "$SCRIPTS/triage-tick.sh" rerun --repo o/r --run 11 --issue 42
@@ -204,7 +204,7 @@ snap() { "$SCRIPTS/triage-tick.sh" snapshot --repo o/r --branch main "$@"; }
   echo '{"status":"in_progress"}' >"$FX/run-11.json"
   run snap
   [ "${lines[0]}" = "verdict act rerun-pending" ]
-  [ "$(snap_line main)" = "main held rerun-pending runs=11" ]
+  [ "$(snap_line main)" = "main rerun-pending runs=11" ]
   [ -f "$ST/MAIN_RED" ]
   # rerun green: the hold clears
   echo '{"status":"completed"}' >"$FX/run-11.json"
@@ -465,7 +465,8 @@ host_stub() {
   has "$R/triage-tick.md" "7 days"
   has "$R/triage-tick.md" "only while the REPL is idle"
   has "$R/triage-tick.md" "beat --end bound"
-  has "$R/triage-tick.md" "keeps merges held until"
+  has "$R/triage-tick.md" "keeps \`MAIN_RED\` until"
+  has "$R/triage-tick.md" "forward-fix.md"
   has "$R/triage-tick.md" "host-hold"
   has "$R/triage-tick.md" "host unknown"
   has "$R/README.md" "triage-tick.md"

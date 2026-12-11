@@ -422,8 +422,9 @@ orch_stacked_base_problem() {
 # by parsing <state dir>/holds again. Prints `#N until:<event> since:<iso> <reason>` and returns 0
 # when held, 1 when not, 2 when hold.sh could not read the file. Every merge path asks this before
 # it merges (pr-merge.sh exit 14, merge-queue.sh outcome `held`; #202), so a hold set at any time,
-# by hand or automatically, stops the merge. While a release freeze is on (<state dir>/FREEZE,
-# freeze.sh; #208) every PR is held: `#N until:freeze-end since:<iso> release freeze: <reason>`.
+# by hand or automatically, stops the merge. While a release freeze an older copy started is on
+# (<state dir>/FREEZE; #208. `freeze.sh start` is retired, forward-fix.md, so only `freeze.sh end`
+# touches it now) every PR is held: `#N until:freeze-end since:<iso> release freeze: <reason>`.
 orch_hold_of() {
   local rows since why f
   rows=$(orch_run hold.sh list --repo "$1" 2>/dev/null) || return 2

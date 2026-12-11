@@ -77,13 +77,27 @@ load merge_queue_setup
   ! git -C "$BATS_TEST_TMPDIR/origin.git" rev-parse -q --verify refs/heads/a
 }
 
-@test "a red default branch stops the pass without writing an outcome" {
+@test "a red default branch does not stop the pass: a READY item merges (forward-fix.md)" {
   wt a
   enqueue a
   mkdir -p "$ORCHESTRATE_STATE_DIR/o__r"; echo "red abc" >"$ORCHESTRATE_STATE_DIR/o__r/MAIN_RED"
+  echo '[{"workflowName":"CI","status":"completed","conclusion":"failure","headSha":"bbbbbbbbbbbb","databaseId":2,"createdAt":"2026-09-27T02:00:00Z"}]' >"$FX/runs.json"
   run mqr run-once
-  [ "$status" -eq 4 ]
-  [ ! -f "$ORCHESTRATE_STATE_DIR/o__r/merge-queue/a.outcome" ]
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"main: red"* ]]
+  [ "$(outcome a)" = merged ]
+  [ -f "$ORCHESTRATE_STATE_DIR/o__r/MAIN_RED" ]
+}
+
+@test "with main red, an item whose own check fails is still not merged" {
+  wt a
+  enqueue a
+  mkdir -p "$ORCHESTRATE_STATE_DIR/o__r"; echo "red abc" >"$ORCHESTRATE_STATE_DIR/o__r/MAIN_RED"
+  echo '[{"name":"build","conclusion":"FAILURE"}]' >"$FX/checks.json"
+  run mqr run-once
+  [ "$status" -eq 0 ]
+  [ "$(outcome a)" = blocked ]
+  [ "$(grep -c 'pr merge' "$FX/calls" || true)" -eq 0 ]
 }
 
 @test "pending checks leave the item waiting; the next pass resumes it without redoing the merge, check or push" {
@@ -141,5 +155,5 @@ load merge_queue_setup
   run mqr run-once
   [ "$(outcome a)" = blocked ]
   [[ "$output" == *"fail:build"* ]]
-  ! grep -q 'pr merge' "$FX/calls"
+  [ "$(grep -c 'pr merge' "$FX/calls" || true)" -eq 0 ]
 }

@@ -26,7 +26,8 @@ the routines, follow `../routines.md`, or use the `travel-routines-create`, `-re
     lease only while `MODE=traveling`, checks main's health, settles the ledger, merges, adds the
     review, repair and dispatch labels, cleans up PR bodies, and journals every step.
   - If main is red, the orchestrator files the failure as an issue, or adds it to the open issue
-    that covers it.
+    that covers it, and keeps merging: a red main stops no merge (`../forward-fix.md`). That one
+    `main-red` issue is the one fix lane's claim; a second red cause joins it.
 - **Workers act only on their own label.**
   - Each worker first reads the triggering event, and exits with no changes unless the event added
     its label.
