@@ -15,8 +15,8 @@ Write a learning at once, in the same turn, on either trigger:
    "close only after device evidence". An amendment to an earlier rule is a new learning that
    supersedes the old one (below), not an edit in place.
 2. **A failure whose fix is procedural, not code** (`--trigger procedural`): a tool limit, a rate
-   limit, a delivery gap, a permission the session does not have. Examples: "merge-freeze messages
-   to another session can expire undelivered", "lane drivers report interim 'waiting on background
+   limit, a delivery gap, a permission the session does not have. Examples: "steer messages to
+   another session can expire undelivered", "lane drivers report interim 'waiting on background
    work' stops", "scheduled routines cannot be deleted by the tool". A failure fixed by a code
    change is an issue or a PR, not a learning.
 
@@ -24,11 +24,11 @@ Do not write learnings for one-off events, for anything a script already enforce
 the next session can read from GitHub.
 
 ```bash
-"$SCRIPTS/learning.sh" add --title "Merge-freeze messages can expire undelivered" \
-  --rule "After sending a merge freeze to another session, confirm it arrived before merging." \
-  --why "A queued message expired while the target was busy; it merged into a freeze." \
-  --how "Re-read the target's transcript for the freeze; re-send if absent." \
-  --source "2026-11-07 auto-mobile: PR 412 merged during a freeze" \
+"$SCRIPTS/learning.sh" add --title "Steer messages can expire undelivered" \
+  --rule "After steering another session, confirm it arrived before relying on it." \
+  --why "A queued message expired while the target was busy; the target never saw it." \
+  --how "Re-read the target's transcript for the message; re-send if absent." \
+  --source "2026-11-07 auto-mobile: a queued steer expired unread" \
   --trigger procedural --scope global --roles merge-bot,orchestrator
 ```
 

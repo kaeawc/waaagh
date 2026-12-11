@@ -34,18 +34,26 @@ load selftest_pr_setup
   [ ! -f "$FX/merged" ]
 }
 
-@test "pr-merge refuses a moved head, a foreign author, and a red default branch" {
+@test "pr-merge refuses a moved head and a foreign author; a red default branch does not hold it (forward-fix.md)" {
   merge_fixture
   run "$SCRIPTS/pr-merge.sh" --repo o/r --pr 1 --head 1234567
   [ "$status" -eq 3 ]
   run "$SCRIPTS/pr-merge.sh" --repo o/r --pr 1 --head abcdef0 --author someone
   [ "$status" -eq 3 ]
+  run ! grep -q 'pr merge' "$FX/calls"
   mkdir -p "$ORCHESTRATE_STATE_DIR/o__r"; echo "red abc" >"$ORCHESTRATE_STATE_DIR/o__r/MAIN_RED"
   run "$SCRIPTS/pr-merge.sh" --repo o/r --pr 1 --head abcdef0
-  [ "$status" -eq 4 ]
-  run ! grep -q 'pr merge' "$FX/calls"
-  run "$SCRIPTS/pr-merge.sh" --repo o/r --pr 1 --head abcdef0 --main-fix
   [ "$status" -eq 0 ]
+  grep -q 'pr merge 1' "$FX/calls"
+}
+
+@test "pr-merge: --main-fix is still accepted (a no-op); the PR's own red check still refuses with MAIN_RED set" {
+  merge_fixture
+  sim_fails
+  mkdir -p "$ORCHESTRATE_STATE_DIR/o__r"; echo "red abc" >"$ORCHESTRATE_STATE_DIR/o__r/MAIN_RED"
+  run "$SCRIPTS/pr-merge.sh" --repo o/r --pr 1 --head abcdef0 --main-fix
+  [ "$status" -eq 7 ]
+  run ! grep -q 'pr merge' "$FX/calls"
 }
 
 @test "pr-merge allows --admin only in the fast path and only with evidence" {

@@ -121,17 +121,19 @@ graphql_tries() { [ -f "$FX/rest-calls" ] || { echo 0; return; }; grep -cE '^(pr
   [ "$(puts)" -eq 3 ]
 }
 
-@test "rest: the guards hold on this path: a hold (exit 14) and a red default branch (exit 4) merge nothing" {
+@test "rest: a hold (exit 14) merges nothing on this path; a red default branch (MAIN_RED) stops nothing (forward-fix.md)" {
   "$SCRIPTS/hold.sh" add --repo o/r --pr 1 --until owner --reason "owner wants a look" >/dev/null
+  echo "red abc" >"$ST/MAIN_RED"
   pm
   [ "$status" -eq 14 ]
   [[ "$output" == "held: PR 1 is in the hold file (#1 until:owner "* ]]
-  "$SCRIPTS/hold.sh" release --repo o/r --pr 1 >/dev/null
-  echo "red abc" >"$ST/MAIN_RED"
-  pm
-  [ "$status" -eq 4 ]
   [ "$(puts)" -eq 0 ]
   [ "$(graphql_tries)" -eq 0 ]
+  "$SCRIPTS/hold.sh" release --repo o/r --pr 1 >/dev/null
+  pm
+  [ "$status" -eq 0 ]
+  [ "$(puts)" -eq 1 ]
+  [ -f "$ST/MAIN_RED" ]   # still there, as information
 }
 
 @test "rest: --admin counts the open PRs over REST for the fast-path check" {

@@ -108,7 +108,8 @@ SCRIPTS is the orchestrate skill's scripts directory; the repository is $repo.
 
 1. Stop check: "\$SCRIPTS/campaign.sh" status --repo $repo. paused=yes: launch nothing, report.
    wrap_up=on: no new work; still fix red main and merge ready PRs.
-2. Default branch: "\$SCRIPTS/main-health.sh" --repo $repo. Red: the first free lane fixes it.
+2. Default branch: "\$SCRIPTS/main-health.sh" --repo $repo. Red: one lane owns the main-red
+   issue (forward-fix.md); merging never stops for it.
 3. Merge: "\$SCRIPTS/pr-ready.sh" --repo $repo --delta. READY rows go to the merge bot,
    conflicts to the rebase bot, failing or feedback-blocked PRs to the PR doctor.
 4. Plan: "\$SCRIPTS/issues-ranked.sh" --repo $repo --skip-in-pr when the plan is stale.

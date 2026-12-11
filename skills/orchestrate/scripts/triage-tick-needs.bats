@@ -75,7 +75,7 @@ reruns() { grep -c '^run rerun' "$FX/calls" || true; }
   [ "$status" -eq 3 ]
 }
 
-@test "the snapshot holds merges while a full rerun is pending" {
+@test "the snapshot reports rerun-pending and keeps MAIN_RED while a full rerun is pending" {
   run tick --run 11
   [ "$status" -eq 0 ]
   rm -f "$ST/MAIN_RED"
@@ -87,7 +87,7 @@ reruns() { grep -c '^run rerun' "$FX/calls" || true; }
   gh_route "issue list*" empty.json
   gh_route "api graphql*" empty.json
   run "$SCRIPTS/triage-tick.sh" snapshot --repo o/r --branch main
-  [[ "$output" == *"main held rerun-pending runs=11"* ]]
+  [[ "$output" == *"main rerun-pending runs=11"* ]]
   [ -f "$ST/MAIN_RED" ]
 }
 
@@ -95,7 +95,7 @@ reruns() { grep -c '^run rerun' "$FX/calls" || true; }
   rm "$FX/log11"
   run tick --run 11 --log "$FX/real.log"
   [ "$status" -eq 0 ]
-  [ "$output" = "rerun requested: run 11; merges held until main is green" ]
+  [ "$output" = "rerun requested: run 11; MAIN_RED kept until main is green (merges continue)" ]
   run grep -cx 'run rerun 11 --failed --repo o/r' "$FX/calls"
   [ "$output" = 1 ]
   [ "$(grep -c -- '--log-failed' "$FX/calls" || true)" -eq 0 ]

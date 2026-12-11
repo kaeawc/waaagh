@@ -8,9 +8,9 @@
 #                      [--every SECONDS] [--loop-pid PID] [--advisory-file] [--cancel-every N]
 #                      [--main-sync DIR] [--dry-run]
 #   --cap           merge at most N PRs this pass (default 8)
-#   --max-untested  merge only while fewer than N commits on the default branch are past the
-#                   newest one whose --workflow push run finished green; the cap this pass is
-#                   N minus that count (auto-mobile's "at most 3 merges on top of a green main")
+#   --max-untested  report the commits on the default branch past the newest one whose --workflow
+#                   push run finished green, with a line once N or more; it never caps or holds
+#                   merging (forward-fix.md, #660)
 #   --every         the loop's sleep, recorded with the heartbeat (loops.sh heartbeat merge-pass)
 #   --loop-pid      the loop's PID for the heartbeat (default the parent process: the loop that
 #                   runs this pass), so loops.sh status sees the loop alive between passes
@@ -22,7 +22,9 @@
 #                   ORCHESTRATE_MAIN_SYNC_TIMEOUT seconds (default 120), and a failure never fails the pass.
 #   --dry-run       print what it would merge; merge nothing
 # A pass:
-#   1. main-health.sh (with --workflow when given): red or unknown holds the whole pass.
+#   1. main-health.sh (with --workflow when given); red or unknown is reported as one
+#      `main <main-health line>` line and never holds the pass (forward-fix.md: one worklane fixes main forward while
+#      every PR whose own checks are green keeps merging).
 #   2. hold.sh check --release (met holds are released: hold.sh's `released: PR N ...` lines), then
 #      supersede-label.sh pass (#556): one `supersede-check.sh --open` read; each duplicate open PR
 #      (and both sides of a CONFLICT) is labelled superseded-candidate and held out of pr-ready.sh
@@ -47,14 +49,15 @@
 #      Then pr-merge.sh --pr N --head H. After a merge the rows are read again (mergeability of
 #      the others changes); `outage:` from pr-merge.sh ends the pass.
 # Output, one line each: `merged <n>` | `hold <n> <reason>` | `would merge <n>` (--dry-run)
-#   | `refresh <n> <head> only red check: <name> (approval-refresh.sh ...)` | `hold main <main-health line>`
-#   | `hold untested=<k> since=<sha>` | `stop outage <line>`,
+#   | `refresh <n> <head> only red check: <name> (approval-refresh.sh ...)`
+#   | `main <main-health line>` (main red or unknown: reported, the pass goes on)
+#   | `untested=<k|unknown> since=<sha> ...` (--max-untested: reported, the pass goes on) | `stop outage <line>`,
 #   then `pass merged=<n> held=<n> ready=<n> cap=<n> untested=<k|->`.
 # Env: ORCHESTRATE_SCRIPTS_DIR (tests stub the scripts it runs).
 # Exit: 0 the pass ran (even with nothing to merge) | 2 usage (also an invalid serial-groups REGEX)
 #       | 3 pr-ready.sh failed, the titles serial-groups needs could not be read, or
 #         supersede-label.sh failed other than its read (exit 3) or GraphQL refused (exit 4)
-#       | 4 held: main is red or unknown, or the untested cap is used up | 5 Pull Requests outage
+#       | 5 Pull Requests outage (4 is no longer used: nothing holds the pass)
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
 case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esac
@@ -101,23 +104,26 @@ beat() {
 merged=0 held=0 ready=0 untested=-
 summary() { echo "pass merged=$merged held=$held ready=$ready cap=$cap untested=$untested"; }
 
-# 1. Main must be green.
+# 1. Main's state, reported only: a red or unknown main never holds merging (forward-fix.md).
 mh_args=(--repo "$repo"); [[ -z "$workflow" ]] || mh_args+=(--workflow "$workflow")
 mrc=0; mline=$(orch_run main-health.sh "${mh_args[@]}" 2>/dev/null | tail -1) || mrc=$?
-if ((mrc != 0)); then echo "hold main ${mline:-unreadable}"; beat; summary; exit 4; fi
+((mrc == 0)) || echo "main ${mline:-unknown (main-health.sh exit $mrc)}"
 
-# The untested cap: commits on the default branch past the newest green run of --workflow.
+# Untested commits on the default branch past the newest green run of --workflow: reported only.
+# It never caps or holds merging (forward-fix.md: merging to main never stops; #660).
 if [[ -n "$untested_max" ]]; then
   default=$(orch_default_branch "$repo" 2>/dev/null) || default=""
-  [[ -n "$default" ]] || { echo "hold untested=unknown since=- (the default branch could not be read)"; beat; summary; exit 4; }
-  green=$("$here/gh-read.sh" --tries 3 -- api "repos/$repo/actions/runs?branch=$default&event=push&status=success&per_page=100" 2>/dev/null |
+  green=""
+  [[ -z "$default" ]] || green=$("$here/gh-read.sh" --tries 3 -- api "repos/$repo/actions/runs?branch=$default&event=push&status=success&per_page=100" 2>/dev/null |
     jq -r --arg w "$workflow" '[.workflow_runs[]? | select(.name == $w)] | sort_by(.created_at) | last | .head_sha // empty' 2>/dev/null) || green=""
-  if [[ -z "$green" ]]; then echo "hold untested=unknown since=- (no green $workflow run on $default)"; beat; summary; exit 4; fi
-  untested=$("$here/gh-read.sh" --tries 3 -- api "repos/$repo/compare/$green...$default" --jq .ahead_by 2>/dev/null) || untested=""
-  [[ "$untested" =~ ^[0-9]+$ ]] || { echo "hold untested=unknown since=${green:0:9}"; untested=-; beat; summary; exit 4; }
-  room=$((untested_max - untested))
-  if ((room < cap)); then cap=$((room > 0 ? room : 0)); fi
-  if ((cap == 0)); then echo "hold untested=$untested since=${green:0:9}"; beat; summary; exit 4; fi
+  if [[ -z "$default" ]]; then echo "untested=unknown since=- (the default branch could not be read)"
+  elif [[ -z "$green" ]]; then echo "untested=unknown since=- (no green $workflow run on $default)"
+  else
+    untested=$("$here/gh-read.sh" --tries 3 -- api "repos/$repo/compare/$green...$default" --jq .ahead_by 2>/dev/null) || untested=""
+    if [[ "$untested" =~ ^[0-9]+$ ]]; then
+      ((untested < untested_max)) || echo "untested=$untested since=${green:0:9} (at or past --max-untested $untested_max; merging continues)"
+    else echo "untested=unknown since=${green:0:9}"; untested=-; fi
+  fi
 fi
 
 # 2-3. READY rows, priority first, then oldest first.

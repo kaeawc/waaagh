@@ -1,8 +1,10 @@
 #!/usr/bin/env bats
-# Release freeze (#208): freeze.sh start/sweep/end/status disarms every armed auto-merge (read over
-# REST, disarmed with `gh pr merge --disable-auto`), records it, re-arms it with its own method at
-# the end, and fails loudly (exit 6, owner action) when GitHub refuses the GraphQL-only mutation.
-# While FREEZE exists every merge path holds every PR (orch_hold_of; pr-merge.sh exit 14).
+# Release freeze (#208), retired by forward-fix.md: `freeze.sh start` refuses (exit 4) and writes
+# nothing, since merging never stops, a release included. A freeze an older copy started (FREEZE
+# written by hand here: legacy_freeze) can still be swept, read and lifted: sweep/end/status disarm
+# every armed auto-merge (read over REST, `gh pr merge --disable-auto`), record it, re-arm it with
+# its own method at the end, and fail loudly (exit 6, owner action) when GitHub refuses the
+# GraphQL-only mutation. While FREEZE exists every merge path holds every PR (orch_hold_of).
 # Stubbed gh: open PRs in $FX/pulls/<n>.json. Run: bats scripts/freeze.bats
 
 setup() {
@@ -52,15 +54,32 @@ pr() {
     '{number: $n, state: $st, merged_at: null, head: {sha: "abc\($n)"}, auto_merge: $am}' >"$FX/pulls/$1.json"
 }
 armed() { jq -r '.auto_merge != null' "$FX/pulls/$1.json"; }
+# legacy_freeze [REASON]: the FREEZE file an older freeze.sh start wrote.
+legacy_freeze() { mkdir -p "$ST"; printf '2026-09-27T12:00:00Z\t%s\n' "${1:--}" >"$ST/FREEZE"; }
 calls() { cat "$FX/calls" 2>/dev/null || true; }
 
-@test "start freezes, disarms every armed open PR, records its method, and leaves unarmed ones alone" {
+@test "start is refused (exit 4, forward-fix.md): no FREEZE, no GitHub call, an older freeze is named" {
+  pr 11 open squash
+  run "$SCRIPTS/freeze.sh" start --reason "release 0.0.92" --repo o/r
+  [ "$status" -eq 4 ]
+  [[ "$output" == "refused: release freezes are retired; merging never stops (forward-fix.md"* ]]
+  [[ "$output" == *"newest main SHA whose post-merge workflows are all green"* ]]
+  [ ! -e "$ST/FREEZE" ]
+  [ ! -e "$FX/calls" ]
+  [ "$(armed 11)" = true ]
+  legacy_freeze "release 0.0.91"
+  run "$SCRIPTS/freeze.sh" start --repo o/r
+  [ "$status" -eq 4 ]
+  [[ "$output" == *"note: a freeze from an older copy is on since:2026-09-27T12:00:00Z; freeze.sh end lifts it"* ]]
+}
+
+@test "an older copy's freeze: sweep disarms every armed open PR, records its method, and leaves unarmed ones alone" {
   pr 11 open squash
   pr 12 open -
   pr 13 open rebase owner
-  run "$SCRIPTS/freeze.sh" start --reason "release 0.0.92" --repo o/r
+  legacy_freeze "release 0.0.92"
+  run "$SCRIPTS/freeze.sh" sweep --repo o/r
   [ "$status" -eq 0 ]
-  [[ "$output" == *"frozen: every merge path holds every PR"* ]]
   [[ "$output" == *"disarmed: #11 (method squash, armed by dependabot[bot])"* ]]
   [[ "$output" == *"disarmed: #13 (method rebase, armed by owner)"* ]]
   [ "$(armed 11)" = false ]
@@ -76,7 +95,7 @@ calls() { cat "$FX/calls" 2>/dev/null || true; }
 
 @test "sweep catches a PR armed since the freeze began; a re-armed PR keeps its first record; start again keeps the freeze" {
   pr 11 open squash
-  "$SCRIPTS/freeze.sh" start --repo o/r
+  legacy_freeze; "$SCRIPTS/freeze.sh" sweep --repo o/r
   pr 14 open merge
   pr 11 open rebase someone
   run "$SCRIPTS/freeze.sh" sweep --repo o/r
@@ -90,8 +109,8 @@ calls() { cat "$FX/calls" 2>/dev/null || true; }
   [ "$status" -eq 0 ]
   [ "$output" = "swept: no open PR has auto-merge armed" ]
   run "$SCRIPTS/freeze.sh" start --repo o/r
-  [ "$status" -eq 0 ]
-  [[ "${lines[0]}" == "already frozen since:2026-09-27T12:00:00Z" ]]
+  [ "$status" -eq 4 ]
+  [ -e "$ST/FREEZE" ]
 }
 
 @test "end re-arms each recorded PR with its own method, skips merged or closed ones, and lifts the freeze" {
@@ -99,7 +118,7 @@ calls() { cat "$FX/calls" 2>/dev/null || true; }
   pr 13 open rebase
   pr 15 open merge
   pr 16 open merge
-  "$SCRIPTS/freeze.sh" start --repo o/r
+  legacy_freeze; "$SCRIPTS/freeze.sh" sweep --repo o/r
   jq '.state = "closed" | .merged_at = "2026-09-27T12:30:00Z"' "$FX/pulls/15.json" >"$FX/t" && mv "$FX/t" "$FX/pulls/15.json"
   jq '.state = "closed"' "$FX/pulls/16.json" >"$FX/t" && mv "$FX/t" "$FX/pulls/16.json"
   pr 13 open rebase me
@@ -126,7 +145,8 @@ calls() { cat "$FX/calls" 2>/dev/null || true; }
 @test "a refused disarm (GraphQL 403) is exit 6 with the owner action; a disarm done elsewhere then verifies" {
   pr 11 open squash
   touch "$FX/refuse"
-  run "$SCRIPTS/freeze.sh" start --repo o/r
+  legacy_freeze
+  run "$SCRIPTS/freeze.sh" sweep --repo o/r
   [ "$status" -eq 6 ]
   [[ "$output" == *"refused: still armed: #11"* ]]
   [[ "$output" == *"owner action: GitHub refused the auto-merge disable here (GraphQL-only on GitHub)"* ]]
@@ -142,7 +162,7 @@ calls() { cat "$FX/calls" 2>/dev/null || true; }
 
 @test "a refused re-arm keeps the freeze and the record, exit 6; done elsewhere, end then lifts it" {
   pr 11 open squash
-  "$SCRIPTS/freeze.sh" start --repo o/r
+  legacy_freeze; "$SCRIPTS/freeze.sh" sweep --repo o/r
   touch "$FX/refuse"
   run "$SCRIPTS/freeze.sh" end --repo o/r
   [ "$status" -eq 6 ]
@@ -160,7 +180,7 @@ calls() { cat "$FX/calls" 2>/dev/null || true; }
 
 @test "end --no-rearm lifts the freeze and lists what was not re-armed" {
   pr 11 open squash
-  "$SCRIPTS/freeze.sh" start --repo o/r
+  legacy_freeze; "$SCRIPTS/freeze.sh" sweep --repo o/r
   run "$SCRIPTS/freeze.sh" end --no-rearm --repo o/r
   [ "$status" -eq 0 ]
   [[ "$output" == *"not re-armed: #11 (method squash)"* ]]
@@ -172,7 +192,8 @@ calls() { cat "$FX/calls" 2>/dev/null || true; }
 @test "plain failures are exit 5: a list that cannot be read, a failed disarm, a PR still armed, a failed re-arm, an unreadable PR" {
   pr 11 open squash
   touch "$FX/list-fails"
-  run "$SCRIPTS/freeze.sh" start --repo o/r
+  legacy_freeze
+  run "$SCRIPTS/freeze.sh" sweep --repo o/r
   [ "$status" -eq 5 ]
   [[ "$output" == *"error: could not list the open PRs of o/r over REST"* ]]
   rm "$FX/list-fails"

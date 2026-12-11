@@ -23,7 +23,8 @@
 #   add       --id ID --worktree DIR --branch B --title T --body-file F [--requires ID,ID|-|auto]
 #             Appends a row to <state dir>/merge-queue/queue.tsv. A duplicate id is refused.
 #             `--requires auto` depends on the queued item whose branch is `parent B`.
-#   run-once  Refresh main health, then process eligible items in file order, serially, until the
+#   run-once  Refresh main health (reported as `main: ...`; red or unknown holds nothing,
+#             forward-fix.md), then process eligible items in file order, serially, until the
 #             pass ends. An item runs when it has no outcome (or `waiting` or `held`) and every id
 #             in `requires` has outcome `merged`.
 #   status    One line per item: id, outcome (or `pending` / `blocked:<ids>`), branch.
@@ -102,7 +103,7 @@
 #      MERGE_QUEUE_MAIN_HEALTH_ARGS  extra main-health.sh flags (e.g. --ignore-workflow Badges)
 #      ORCHESTRATE_DIRECT_MERGE=1    deliberate ungated mode (only on the user's word): no readiness
 #                              gate here or in pr-merge.sh
-# Exit (run-once): 0 pass finished | 4 default branch red, pass stopped (hold, no outcome written)
+# Exit (run-once): 0 pass finished (a red default branch no longer stops it: forward-fix.md)
 # The worktree must be clean and on the branch. Never forces a push and never rewrites history.
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
@@ -324,7 +325,8 @@ case "$cmd" in
   run-once)
     base=$(orch_default_branch "$repo")
     if [[ "${ORCHESTRATE_DIRECT_MERGE:-0}" != 1 ]]; then
-      # Fresh main evidence for this pass; red writes the hold, unknown leaves it as it was.
+      # Fresh main evidence for this pass, reported only: red writes MAIN_RED (information for the
+      # one fix lane), unknown leaves it as it was; neither holds an item (forward-fix.md).
       read -r -a mh_args <<<"${MERGE_QUEUE_MAIN_HEALTH_ARGS:-}"
       mh=$(orch_run main-health.sh --repo "$repo" --branch "$base" ${mh_args[@]+"${mh_args[@]}"} 2>&1) || true
       echo "main: $mh"
@@ -521,7 +523,6 @@ case "$cmd" in
       ORCHESTRATE_GIT_DIR=$qwt orch_run pr-merge.sh "${margs[@]}" >>"$log" 2>&1 || rc=$?
       case "$rc" in
         0) set_outcome "$qid" merged "PR $pr" ;;
-        4) echo "hold: default branch is red; pass stopped"; exit 4 ;;
         6) set_outcome "$qid" blocked "admin merge refused, see $log" ;;
         7) set_outcome "$qid" waiting "pr-merge found it not ready, see $log" ;;
         8) set_outcome "$qid" waiting "merge queued on GitHub; will confirm" ;;

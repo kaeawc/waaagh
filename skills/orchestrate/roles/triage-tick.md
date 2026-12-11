@@ -8,6 +8,9 @@ close anything.
 Your prompt gives: the tracking issue for red `{{BASE}}` runs (or "none"), and the snapshot flags
 from memory (advisory workflows, ready label, device slot types).
 
+A red `{{BASE}}` never stops merging (`{{SCRIPTS}}/../forward-fix.md`): the tracking (`main-red`)
+issue is the one fix lane's claim, and every READY PR keeps merging. `MAIN_RED` is information.
+
 ## Steps
 1. `"{{SCRIPTS}}/triage-tick.sh" snapshot --repo {{REPO}} [--ignore-workflow W]...
    [--classifier "<command>"] [--ready-label L] [--device-slots android=2,ios=2,xcode=2]`
@@ -26,19 +29,22 @@ from memory (advisory workflows, ready label, device slot types).
    - `flake-rerun` (main is red only because of runs the classifier calls a known flake or infra):
      for each run in `runs=`, `"{{SCRIPTS}}/triage-tick.sh" rerun --repo {{REPO}} --run <id>
      --issue <tracking issue>`. It re-runs the failed jobs once, notes the re-run on the tracking
-     issue, and keeps merges held until `{{BASE}}` is green. Exit 3 means that run was already
+     issue, and keeps `MAIN_RED` until `{{BASE}}` is green (merges go on). Exit 3 means that run was already
      re-run once: it is a real red now; report it as `main-red`. `rerun` reads the run's
      failed-job log first: when a job it needs was abandoned, cancelled or skipped, it re-runs the
      whole run instead (`gh run rerun ID`, not `--failed`), once per head SHA.
-   - `rerun-pending`: a re-run is still going; merges stay held. Nothing to do.
+   - `rerun-pending` (`main rerun-pending runs=...`): a re-run is still going. Nothing to do;
+     merges go on.
    - `main-red` (unclassified, investigate, or a re-run that failed again): first, for each run,
      `"{{SCRIPTS}}/triage-tick.sh" rerun --repo {{REPO}} --run <id> --issue <tracking issue>
      --needs-only`. Exit 0: the failure was a needs dependency that did not succeed, and the run is
-     re-run in full (merges stay held). Exit 1 (any other failure) or 3 (already re-run in full on
+     re-run in full (merges go on). Exit 1 (any other failure) or 3 (already re-run in full on
      this head: look at the runner pool, `failure-triage.md`): report the runs; the
-     orchestrator gives the first free lane the fix. File the failure on the tracking issue, or
-     append the run and the classifier verdict to it, once per run id.
-   - `main-unknown`: change nothing; an existing hold stays.
+     orchestrator gives exactly one lane the fix: the lane that holds the tracking issue, or the
+     first free lane when none does yet. File the failure on the tracking issue, or append the
+     run and the classifier verdict to it, once per run id: a second red cause joins the same
+     issue and the same lane.
+   - `main-unknown`: change nothing.
    - `merge-loop-<state>` (`absent`, `stale`, `dead`, `expired`, `ended`) while PRs are open: the
      merge loop is not running. Report it first; do not restart it yourself (see below).
    - `dispatch=<n>`: first `"{{SCRIPTS}}/verify-on-main.sh" scan --repo {{REPO}} --apply` from
@@ -215,11 +221,11 @@ still print the `shipped-blocked` lines (pass the rows with `--rows FILE` to avo
 an approved, green PR held back by one unresolved thread is otherwise invisible in its log. A loop that dies without `--end` shows up as `stale` (no beat
 for `--loop-stale` seconds, default 1800) or `dead` (its PID is gone).
 
-**Red main from a known flake.** A known flake on `{{BASE}}` holds every merge until the failed job
-is re-run. The tick re-runs it (`triage-tick.sh rerun`), notes the re-run on the tracking issue, and
-keeps merges held until `{{BASE}}` is green: while the re-run is in progress, `MAIN_RED` stays even
-if an older completed run is green. Each run is re-run at most once; a known flake that fails again
-is a real red.
+**Red main from a known flake.** A known flake on `{{BASE}}` holds no merge (`forward-fix.md`).
+The tick re-runs it (`triage-tick.sh rerun`), notes the re-run on the tracking issue, and keeps
+`MAIN_RED` until `{{BASE}}` is green: while the re-run is in progress, `MAIN_RED` stays even if an
+older completed run is green. Each run is re-run at most once; a known flake that fails again is a
+real red for the one fix lane.
 
 **Device slots.** A device lane records its slot type in `lane-claim.sh add --agent <type>:<agent>`
 (for example `android:sonnet`); the snapshot counts active lanes per type against
