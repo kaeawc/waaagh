@@ -100,7 +100,7 @@ set".
   8 GiB free-memory floor holds a small VM: pass `min_free_gb` / `max_load_per_cpu` sized to the
   VM. `memory`, `system`, `process`, `orphans`, `lineage`, `owner` also work on Linux; the macOS-only
   tools (`inspect_app`, `logs`, `services`, `timemachine`, `updates`) do not.
-- **Upgrade:** change `v=v0.1.3` in `spectra/hive-mcp-arg.txt` by PR, test it in a Linux container
+- **Upgrade:** change `v=v0.3.2` in `spectra/hive-mcp-arg.txt` by PR, test it in a Linux container
   with `env -i` (no HOME) on amd64 and arm64, then paste it as argument 2 under **Edit spectra**,
   save, and click **Test**.
 

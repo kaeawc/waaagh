@@ -230,7 +230,7 @@ old_bash() {
   [ -n "$install" ]
   [ -n "$contract" ]
   [ "$contract" -gt "$install" ]
-  grep -q 'SPECTRA_VERSION: v0.1.2' "$WF"
+  grep -q 'SPECTRA_VERSION: v0.3.2' "$WF"
 }
 
 # --- schema majors in orch_spectra_require ----------------------------------------------------------
