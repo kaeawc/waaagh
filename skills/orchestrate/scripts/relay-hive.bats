@@ -210,6 +210,75 @@ state_of() { awk -F'\t' -v id="$1" '$1 == id { print $3 }' "$STATE/relay.tsv"; }
   [ "$(awk -F'\t' '$8 != "" { print $1 "=" $8 }' "$STATE/relay.tsv" | tr '\n' ' ')" = "r1=#12 r2=0a1b2c3d " ]
 }
 
+@test "a follow digest joins worker messages: DONE or ACK after a sentence end counts, a promise mid-sentence does not (#627)" {
+  for i in 1 2 3; do R send --hive session-w8 --intent steer --text "task $i" >/dev/null; done
+  {
+    printf 'Three tasks — session-w8\nSince message 20:\n'
+    printf '  worker: Tests pass. DONE r1 https://github.com/o/r/pull/9. Next up: docs.\n'
+    printf '  worker: I will reply DONE r2 #12 once merged, and ACK r3 too.\n'
+    printf 'after=22\n'
+  } >"$BATS_TEST_TMPDIR/joined.txt"
+  run R hive-ack --session session-w8 --follow "$BATS_TEST_TMPDIR/joined.txt"
+  [ "$status" -eq 0 ]
+  [ "$output" = $'r1 done\nr2 delivered\nr3 delivered' ]
+  [ "$(awk -F'\t' '$1 == "r1" { print $8 }' "$STATE/relay.tsv")" = "https://github.com/o/r/pull/9" ]
+  printf 'Three tasks — session-w8\nSince message 22:\n  worker: Will do! ACK r3, on it.\nafter=23\n' >"$BATS_TEST_TMPDIR/joined2.txt"
+  run R hive-ack --session session-w8 --follow "$BATS_TEST_TMPDIR/joined2.txt"
+  [ "$output" = $'r2 delivered (no worker reply shows it)\nr3 acked' ]
+  # hive_get_session_messages has real line breaks: no sentence split there.
+  R send --hive session-w8 --intent steer --text "task 4" >/dev/null
+  jq -n '{hasMore: false, messages: [{sequence: 24, role: "assistant", content: "Not yet. DONE r4 #13 is what I will send."}]}' >"$BATS_TEST_TMPDIR/one.json"
+  run R hive-ack --session session-w8 --follow "$BATS_TEST_TMPDIR/one.json"
+  [[ "$output" == *"r4 delivered"* ]]
+}
+
+@test "the gap check counts a notice and a reply joined on one worker line as two messages (#627)" {
+  {
+    printf 'Build — session-w9\nSince message 10:\n'
+    printf '  worker: ⚙ **Disk** Disk grown to 20 GB (1.4 GB was free). Running the tests now.\n'
+    printf '  worker: Reading the log. ⚙ **Memory** Memory raised to 8 GB.\n'
+    printf '  worker: ⚙ **Disk** Disk grown to 20 GB (1.4 GB was free). ⚙ **Memory** Memory raised to 8 GB.\n'
+    printf 'after=16\n'
+  } >"$BATS_TEST_TMPDIR/notices.txt"
+  run R hive-ack --session session-w9 --follow "$BATS_TEST_TMPDIR/notices.txt"
+  [ "$status" -eq 0 ]
+  sed -i 's/^after=16$/after=17/' "$BATS_TEST_TMPDIR/notices.txt"
+  run R hive-ack --session session-w9 --follow "$BATS_TEST_TMPDIR/notices.txt"
+  [ "$status" -eq 6 ]
+  [[ "$output" == *"shown-through=16"* ]]
+}
+
+@test "the cut-short hint counts only as the digest's own line, not quoted by a worker or in the title (#627)" {
+  printf 'Fix the call again loop — session-w3\nSince message 49:\n  worker: The tool said "more activity: call again" so I retried.\nafter=50\n' >"$BATS_TEST_TMPDIR/quoted.txt"
+  run R hive-ack --session session-w3 --follow "$BATS_TEST_TMPDIR/quoted.txt"
+  [ "$status" -eq 0 ]
+  [[ "$output" != *cursor-jump* ]]
+  printf 'CI repair — session-w3\nSince message 49:\n  worker: Reading.\nafter=50 · more activity: call again\n' >"$BATS_TEST_TMPDIR/after-more.txt"
+  run R hive-ack --session session-w3 --follow "$BATS_TEST_TMPDIR/after-more.txt"
+  [ "$status" -eq 6 ]
+  [[ "$output" == *"cut short"* ]]
+}
+
+@test "leading markdown and formatted evidence still ACK or DONE a message (#627)" {
+  for i in 1 2 3 4 5 6 7 8; do R send --hive session-w10 --intent steer --text "task $i" >/dev/null; done
+  {
+    printf 'Eight tasks — session-w10\nSince message 30:\n'
+    printf '  worker: **ACK r1**\n'
+    printf '  worker: > ACK r2\n'
+    printf '  worker: - ACK r3\n'
+    printf '  worker: 1. DONE r4 `0a1b2c3d`\n'
+    printf '  worker: DONE r5 [PR 9](https://github.com/o/r/pull/9)\n'
+    printf '  worker: DONE r6 <https://github.com/o/r/pull/10>.\n'
+    printf '  worker: **DONE r7** **#11**\n'
+    printf '  worker: DONE r8 `see the PR`\n'
+    printf 'after=38\n'
+  } >"$BATS_TEST_TMPDIR/md.txt"
+  run R hive-ack --session session-w10 --follow "$BATS_TEST_TMPDIR/md.txt"
+  [ "$status" -eq 0 ]
+  [ "$output" = $'r1 acked\nr2 acked\nr3 acked\nr4 done\nr5 done\nr6 done\nr7 done\nr8 delivered' ]
+  [ "$(awk -F'\t' '$8 != "" { print $1 "=" $8 }' "$STATE/relay.tsv" | tr '\n' ' ')" = "r4=0a1b2c3d r5=https://github.com/o/r/pull/9 r6=https://github.com/o/r/pull/10 r7=#11 " ]
+}
+
 @test "hive-guard resume allows only an archived session, Hive's one resumable status" {
   run "$SCRIPTS/relay.sh" hive-guard resume --state archived
   [ "$status" -eq 0 ]
