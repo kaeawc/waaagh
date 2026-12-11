@@ -6,8 +6,8 @@ routines while the owner's host is off. Each repository has five routines, and a
 | Role | Trigger | Model | Sources | What it does |
 |---|---|---|---|---|
 | orchestrator | hourly, `M * * * *`, and GitHub events: `cloud-tick` on a PR (ci-tick.yml), a merge, an issue with `cloud-ready`, a review | Haiku | the repo, the state store, waaagh | one `travel-cycle.sh run` pass: lease, main health (files the `main-red` issue), settle, merge through the App broker, label work for the workers, journal |
-| worker-implement | GitHub `issues` events | Opus | the repo | an issue labelled `cloud-dispatch`: implement it per `.claude/briefs/implement.md` |
-| worker-repair | `pull_request` events, label `cloud-repair` | Opus | the repo | repair the PR per `.claude/briefs/repair.md` |
+| worker-implement | GitHub `issues` events | Opus | the repo, waaagh | an issue labelled `cloud-dispatch`: implement it per `.claude/briefs/implement.md`; have the App broker run a post-merge workflow it touches on its branch (`app-broker.sh dispatch`, #659) |
+| worker-repair | `pull_request` events, label `cloud-repair` | Opus | the repo, waaagh | repair the PR per `.claude/briefs/repair.md`; same post-merge workflow run through the broker |
 | worker-review | `pull_request` events, label `cloud-review` | Sonnet | the repo, waaagh | review the head SHA, then have the App broker post `orchestrate/review` |
 | worker-triage | `issues` events, label `cloud-triage` | Sonnet | the repo, waaagh | diagnose the red runs the `main-red` issue names: have the App broker re-run a flake once (`app-broker.sh rerun`, #648), mark a clear fix `cloud-ready`, or leave it for the owner |
 
@@ -63,7 +63,9 @@ Prerequisites, per target repository. Check each one, and fix any that is missin
    - Contents: write
    - Pull requests: write
    - Commit statuses: write
-   - Actions: write (the broker's `rerun`, which worker-triage uses to re-run a flake, #648)
+   - Actions: write (the broker's `rerun`, which worker-triage uses to re-run a flake, #648, and
+     its `dispatch`, which worker-implement and worker-repair use to run a post-merge workflow on
+     their branch, #659)
 
    The repository has the secrets `GH_APP_ID` and `GH_APP_PRIVATE_KEY`.
 2. **The App broker workflow.** Commit the output of `scripts/app-broker.sh workflow` as
