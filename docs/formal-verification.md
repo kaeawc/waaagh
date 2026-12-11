@@ -6,6 +6,10 @@ piece: the directory lock of `skills/orchestrate/scripts/main-sync.sh`, modelled
 them are in [`models/README.md`](../models/README.md). The owner has since chosen TLA+ with TLC
 (#485); this write-up records the evidence.
 
+Prior art from other agent skills (pstack's create and maintain formal verification skills,
+`statechart`, and `agent-formal-verify`), compared with waaagh's own gates, is in
+[`formal-verification-prior-art.md`](formal-verification-prior-art.md) (#484).
+
 ## Tools and versions
 
 | Tool | Version | Source | Size |
