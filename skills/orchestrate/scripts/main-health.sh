@@ -24,6 +24,10 @@
 # judged by its newest attempt. A rerun still going (run_attempt > 1, queued or in progress) that
 # is newer than a workflow's newest completed run makes that workflow pending: no older run of it
 # is evidence, so it can neither turn the branch red nor clear the hold (#115).
+# A workflow whose every push run in the window ended in startup_failure is skipped: it no longer
+# starts on push (its trigger moved, e.g. to workflow_run), so its stale runs would hold the branch
+# red until they aged out of the window (#618). A startup_failure after a run that did start still
+# counts as red.
 # Output: "green <newest sha> <workflow>@<sha>,... [mixed-heads]"
 #       | "red <sha> <workflow>=<conclusion>(<run id>) ... [auto-rerun=<state> runs=<id>:<what>,...]"
 #         with --auto-rerun: requested (<what> failed-jobs or full: merges stay held until the rerun
@@ -32,7 +36,8 @@
 #         started; surface it, a fix lane takes it) or error (<what> requested, full, refused,
 #         failed or unverified per run: `triage-tick.sh rerun`'s answer)
 #       | "unknown <reason>": no completed run yet, the run list could not be read, or a workflow
-#         has no usable evidence: missing=<name>(pending|rerun-in-progress|not-in-window|no-run),...
+#         has no usable evidence: missing=<name>(pending|rerun-in-progress|startup-failure-only|
+#         not-in-window|no-run),...
 # Exit: 0 green (MAIN_RED cleared) | 1 red (MAIN_RED written) | 2 unknown (MAIN_RED left as it was)
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
@@ -79,6 +84,10 @@ verdict=$(jq -r --argjson only "$(json_list ${only[@]+"${only[@]}"})" \
     (length >= $limit) as $full
     | [.[] | select(.workflowName as $w | ($ignore | index($w) | not) and (($only | length) == 0 or ($only | index($w))))] as $sel
     | ($sel | group_by(.databaseId) | map(max_by(.runAttempt))) as $sel
+    # a workflow whose every push run in the window is a startup_failure no longer starts on push:
+    # those runs can never be followed by a newer one, so they are no evidence (#618)
+    | ($sel | group_by(.workflowName) | map(select(all(.[]; .conclusion == "startup_failure")) | .[0].workflowName)) as $dead
+    | [$sel[] | select(.workflowName as $w | $dead | index($w) | not)] as $sel
     | [$sel[] | select(.status == "completed") | select(.conclusion != "cancelled" and .conclusion != "skipped")]
     | group_by(.workflowName) | map(sort_by(.createdAt, .databaseId) | last) as $done
     # a rerun still going, newer than the newest completed run of its workflow: that is no evidence
@@ -93,7 +102,7 @@ verdict=$(jq -r --argjson only "$(json_list ${only[@]+"${only[@]}"})" \
         + ($bad | map("\(.workflowName)=\(.conclusion)(\(.databaseId))") | join(" "))
       elif ($missing | length) > 0 then
         "unknown missing=" + ($missing | map(. as $m | "\($m)("
-          + (if ($rerun | index($m)) then "rerun-in-progress"
+          + (if ($rerun | index($m)) then "rerun-in-progress" elif ($dead | index($m)) then "startup-failure-only"
              elif any($sel[]; .workflowName == $m) then "pending" elif $full then "not-in-window" else "no-run" end)
           + ")") | join(","))
       elif ($latest | length) == 0 then
