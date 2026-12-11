@@ -835,3 +835,22 @@ orch_busy_cores() {
     top -l 2 -n 0 -s "$w" 2>/dev/null | orch_busy_top "$cpus"
   fi
 }
+# orch_pause POINT: a named pause point, test-only (#482). A no-op unless ORCHESTRATE_PAUSE is
+# POINT[,POINT...]:DIR and names POINT. Then it appends this process's pid to DIR/POINT.reached and
+# blocks on the FIFO DIR/POINT.go until one line is written to it (pause_release in
+# pause_helper.bash), so a test chooses the order in which racing processes pass their points.
+# The wait is bounded: after ORCHESTRATE_PAUSE_TIMEOUT seconds (default 10) it appends its pid to
+# DIR/POINT.timeout and goes on. Give each racing process its own DIR. The FIFO is opened read-write
+# before the pid is written, so a release that comes before the read is never lost, and the wait is
+# builtins only: no child process exists to inherit a lock fd while it pauses. Always returns 0.
+orch_pause() {
+  local spec=${ORCHESTRATE_PAUSE:-} go
+  [[ "$spec" == *:* && ",${spec%%:*}," == *",$1,"* ]] || return 0
+  go="${spec#*:}/$1.go"
+  [[ -p "$go" ]] || mkfifo "$go" 8>&- 9>&- 2>/dev/null || [[ -p "$go" ]] || return 0
+  {
+    printf '%s\n' "${BASHPID:-$$}" >>"${spec#*:}/$1.reached"
+    read -r -t "${ORCHESTRATE_PAUSE_TIMEOUT:-10}" _ || printf '%s\n' "${BASHPID:-$$}" >>"${spec#*:}/$1.timeout"
+  } 2>/dev/null <>"$go" || true
+  return 0
+}
