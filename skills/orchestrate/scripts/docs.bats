@@ -100,3 +100,18 @@ has() { grep -qF -- "$2" "$1" || { echo "missing in ${1#"$ROOT"/}: $2"; return 1
   has "$SKILL" "\`traveling-mode.md\`"
   has "$ROLES/README.md" "\`cloud-orchestrator.md\`"
 }
+
+@test "formal verification prior art is linked, pins what it read, and keeps GPL code out (#484)" {
+  FV="$ROOT/docs/formal-verification.md"
+  PA="$ROOT/docs/formal-verification-prior-art.md"
+  has "$FV" "(formal-verification-prior-art.md)"
+  # Every source row names the full commit it was read at.
+  rows=$(grep -c '^| `[a-z-]*/[a-z-]*`' "$PA")
+  pinned=$(grep '^| `[a-z-]*/[a-z-]*`' "$PA" | grep -cE '`[0-9a-f]{40}`|\| same \|')
+  [ "$rows" -ge 5 ] && [ "$rows" -eq "$pinned" ] || { echo "source rows $rows, pinned $pinned"; return 1; }
+  has "$PA" "They are GPL-3.0. Reimplement the small ideas"
+  # Every adopted item names the issue it lands in.
+  awk '/^## Adopt/{a=1;next} /^## /{a=0} a && /^[0-9]+\. \*\*/' "$PA" >"$BATS_TEST_TMPDIR/adopt"
+  [ "$(wc -l <"$BATS_TEST_TMPDIR/adopt")" -ge 5 ]
+  ! grep -vE '#[0-9]+' "$BATS_TEST_TMPDIR/adopt" || { echo "an adopted item names no issue"; return 1; }
+}
