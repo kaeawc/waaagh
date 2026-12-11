@@ -142,7 +142,8 @@ esac
 # rustc leading the CPU table (#450): cargo gave each build every core; name it, whatever the cause.
 lead_cmd=$(awk -F'\t' '$1 == "top-cpu" { print $5; exit }' <<<"$rows")
 lead_cmd=${lead_cmd%% *}
-[[ "${lead_cmd##*/}" != rustc ]] || hint="rustc leads the CPU table: cargo builds are running outside gate-slot.sh or too many at once; run cargo through gate-slot.sh (it caps CARGO_BUILD_JOBS, HEAVY_BUILD_CARGO_JOBS overrides) and start no lane until it falls"
+# It adds to the cause's hint (#621); an ADMIT verdict starts lanes, so it says nothing there.
+[[ "${lead_cmd##*/}" != rustc || "$verdict" == ADMIT ]] || hint="$hint; rustc leads the CPU table: cargo builds are running outside gate-slot.sh or too many at once; run cargo through gate-slot.sh (it caps CARGO_BUILD_JOBS, HEAVY_BUILD_CARGO_JOBS overrides)"
 printf '%s\n' "$cause_line"
 printf 'hint\t%s\n' "$hint"
 sed -n '3,$p' <<<"$rows" | grep -v '^$' || true

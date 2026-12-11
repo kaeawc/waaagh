@@ -26,7 +26,8 @@
 # Cargo (#450): a command with a cargo word gets CARGO_BUILD_JOBS (rustc jobs per cargo, which defaults
 # to every CPU, per process): $HEAVY_BUILD_CARGO_JOBS, else half the CPUs (hw.ncpu, else nproc; 2 when
 # neither reads) and at least 2, because lanes still compile outside the gate. A CARGO_BUILD_JOBS the
-# caller set is kept. Nested in a heavy slot it takes no slot and applies the same rule.
+# caller set is kept, and a lower build.jobs in the working directory's .cargo/config.toml (or .cargo/config)
+# wins over the default (#621). Nested in a heavy slot it takes no slot and applies the same rule.
 # Exit: CMD's exit code | 75 not started within --wait | 2 usage
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
@@ -63,6 +64,13 @@ cargo_jobs_export() {
     if [[ "$n" =~ ^[1-9][0-9]*$ ]]; then n=$((n / 2)); else n=2; fi
     ((n >= 2)) || n=2
   fi
+  local f c
+  for f in .cargo/config.toml .cargo/config; do
+    [[ -f "$f" ]] || continue
+    c=$(awk '/^[ \t]*\[/ { t = ($0 ~ /^[ \t]*\[build\][ \t]*(#.*)?$/) } t && /^[ \t]*jobs[ \t]*=/ { v = $0; sub(/^[^=]*=[ \t]*/, "", v); print v + 0; exit } /^[ \t]*build\.jobs[ \t]*=/ { v = $0; sub(/^[^=]*=[ \t]*/, "", v); print v + 0; exit }' "$f")
+    if [[ "$c" =~ ^[1-9][0-9]*$ ]] && ((c < n)); then n=$c; fi
+    break
+  done
   export CARGO_BUILD_JOBS=$n
 }
 

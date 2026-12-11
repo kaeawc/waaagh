@@ -149,7 +149,7 @@ tests. Such a check names an exclusive class (#396):
   PID still holds the slot. A nested gate that needs a class its ancestor does not hold takes it,
   with the same bounded wait, while its ancestor keeps its gate slot. So name the class on the
   outermost gate, which is also the command `gate_class` sees.
-- **Gradle and Xcode commands** take their classes first, then run through `heavy-build-slot.sh`
+- **Gradle, Xcode and cargo commands** take their classes first, then run through `heavy-build-slot.sh`
   as usual, inside them.
 - The tick's `slot-stalled` line covers class slots too (`slot-stalled class-db pid=...`).
 

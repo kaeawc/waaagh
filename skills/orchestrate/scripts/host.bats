@@ -331,6 +331,38 @@ cargo_stub() {
   [[ "$output" == "heavy|jobs=2|build" ]]
 }
 
+@test "cargo flags that take a separate value are skipped before the subcommand (#621)" {
+  cargo_stub
+  run gate -- cargo -p x test
+  [[ "$output" == "heavy|jobs="*"|-p x test" ]]
+  run gate -- cargo --manifest-path a/Cargo.toml build
+  [[ "$output" == "heavy|jobs="*"|--manifest-path a/Cargo.toml build" ]]
+  run gate -- cargo -C dir check
+  [[ "$output" == "heavy|jobs="*"|-C dir check" ]]
+  run gate -- cargo --config k=v -Z unstable-options --color never test
+  [[ "$output" == "heavy|"* ]]
+  run gate -- cargo --target-dir=t test
+  [[ "$output" == "heavy|"* ]]
+  run gate -- cargo -p x fmt
+  [[ "$output" == "gate|jobs=|-p x fmt" ]]
+}
+
+@test "a lower build.jobs in the working directory's .cargo config wins over the default; the caller's value still wins (#621)" {
+  cargo_stub
+  mkdir -p "$BATS_TEST_TMPDIR/proj/.cargo"
+  printf '[net]\njobs = 1\n\n[build]\njobs = 3 # lanes\n' >"$BATS_TEST_TMPDIR/proj/.cargo/config.toml"
+  cd "$BATS_TEST_TMPDIR/proj"
+  NCPU_STUB=16 run gate -- cargo build
+  [[ "$output" == "heavy|jobs=3|build" ]]
+  NCPU_STUB=4 run gate -- cargo build
+  [[ "$output" == "heavy|jobs=2|build" ]]
+  NCPU_STUB=16 CARGO_BUILD_JOBS=12 run gate -- cargo build
+  [[ "$output" == "heavy|jobs=12|build" ]]
+  printf '[build]\njobs = 30\n' >"$BATS_TEST_TMPDIR/proj/.cargo/config.toml"
+  NCPU_STUB=16 run gate -- cargo build
+  [[ "$output" == "heavy|jobs=8|build" ]]
+}
+
 @test "a gated cargo inside a held heavy slot takes no second slot and does not deadlock" {
   cargo_stub
   NCPU_STUB=16 run "$SCRIPTS/heavy-build-slot.sh" -- "$SCRIPTS/gate-slot.sh" --wait 1 -- cargo test

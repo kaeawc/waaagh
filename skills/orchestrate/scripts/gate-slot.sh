@@ -179,11 +179,13 @@ deadline=$(($(date +%s) + wait_s)) slot="" said=no busy=""
 trap 'classes_release; slot_release "$slot" $$' EXIT
 
 # heavy_cargo WORDS...: succeeds when a word is cargo and its subcommand (the first word after it that
-# is not a +toolchain or a flag) is one that compiles (#450).
+# is not a +toolchain or a flag, nor the value of a flag that takes a separate one) is one that compiles (#450, #621).
 heavy_cargo() {
-  local seen=0 w sub
+  local seen=0 skip=0 w sub
   for w in "$@"; do
     if ((seen)); then
+      if ((skip)); then skip=0; continue; fi
+      case "$w" in -p | --package | --manifest-path | -C | --config | -Z | --target-dir | --color | -j | --jobs | --profile | --features | -F | --target | --message-format) skip=1; continue ;; esac
       case "$w" in +* | -*) continue ;; build | b | test | t | nextest | clippy | doc | check | c | bench | run | r) return 0 ;; *) return 1 ;; esac
     fi
     # A script word (`sh -c 'cargo test'`) is read by its words, as a gradle word is by its first.

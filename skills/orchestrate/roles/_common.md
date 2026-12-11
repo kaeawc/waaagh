@@ -3,7 +3,7 @@
 1. You make ONE pass and report. Do not sleep-loop, schedule anything or start background
    watchers; run every command inline and wait for it. Run gates (tests, lint, builds) inline in
    the foreground, never in the background: stopping while your own background work runs sends
-   an interim notice instead of your report. Before you finish,
+   an interim notice instead of your report. Run cargo build, test, nextest, clippy, doc and check through gate-slot.sh, never bare, so the heavy-build slot and the CARGO_BUILD_JOBS cap apply. Before you finish,
    stop every monitor, watch or background task you armed (`TaskStop`): one left running keeps
    sending stale notifications after your report. If your brief lets a gate run in the
    background, wait on it with one blocking command in one background call (`until grep -q EXIT=
