@@ -242,7 +242,7 @@ state_of() { awk -F'\t' -v id="$1" '$1 == id { print $3 }' "$STATE/relay.tsv"; }
   } >"$BATS_TEST_TMPDIR/notices.txt"
   run R hive-ack --session session-w9 --follow "$BATS_TEST_TMPDIR/notices.txt"
   [ "$status" -eq 0 ]
-  sed -i 's/^after=16$/after=17/' "$BATS_TEST_TMPDIR/notices.txt"
+  sed -i.bak 's/^after=16$/after=17/' "$BATS_TEST_TMPDIR/notices.txt"
   run R hive-ack --session session-w9 --follow "$BATS_TEST_TMPDIR/notices.txt"
   [ "$status" -eq 6 ]
   [[ "$output" == *"shown-through=16"* ]]
