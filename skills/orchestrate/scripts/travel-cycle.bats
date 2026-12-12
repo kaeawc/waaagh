@@ -523,3 +523,26 @@ unrouted() { # N [LABEL]...: an open issue with these labels and no route
   run cyc
   [ "$(calls 'issues/97/comments')" -eq 0 ]
 }
+
+@test "an answered thread needs an App review newer than the answer before the PR merges" {
+  # Ship at head H (01:00); then a reviewer's thread, answered by the author at 02:00 with no push.
+  # pr-ready.sh --answered-threads shows the row READY with the answer's time in column 7.
+  printf '5\tREADY\t%s\tMERGEABLE\t3\t-\tanswered:2026-11-21T02:00:00Z\n' "${H40:0:9}" >"$FX/rows"
+  jq -n --arg s "$H40" '{head: {sha: $s}}' >"$FX/pull-5.json"
+  app_status "$H40" success; app_status "${H40:0:9}" success
+  printf 'x\t5\tship\t%s\t-\n' "$H40" >"$FX/ledger-5"
+  pr 5
+  run cyc
+  [ "$status" -eq 0 ]
+  [ "$(calls 'app-broker.sh merge')" -eq 0 ]
+  grep -qxF 'gh api -X POST repos/o/r/issues/5/labels -f labels[]=cloud-review' "$FX/calls"
+  [[ "$output" == *"pass merged=0 reviews=1 "* ]]
+  # The review routine posts a newer success at the same head: now it merges, and asks no review.
+  for s in "$H40" "${H40:0:9}"; do
+    jq -n '[{context: "orchestrate/review", state: "success", creator: {login: "waaagh-bot[bot]"}, updated_at: "2026-11-21T03:00:00Z"}]' >"$FX/statuses-$s.json"
+  done
+  : >"$FX/calls"
+  run cyc
+  grep -qx "app-broker.sh merge --repo o/r --pr 5 --sha $H40" "$FX/calls"
+  [ "$(calls 'labels[]=cloud-review')" -eq 0 ]
+}

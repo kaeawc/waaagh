@@ -32,10 +32,12 @@
 #               #N" PR leaves the issue open, cloud-ready kept), or that has no open PR on that
 #               branch or naming #N and is --stale-hours idle
 #   4 merge     whether main is green, red or unknown: READY (pr-ready.sh: the PR's own checks
-#               green), App status success at the head, latest ledger verdict ship, no repair in
+#               green), App status success at the head (newer than any answered thread the row
+#               counts: pr-ready.sh answered:<time>), latest ledger verdict ship, no repair in
 #               flight, not held: app-broker.sh merge
 #   5 review    READY PRs, and PRs otherwise READY but held until review-ship (a repair's hold),
-#               with no App status at the head and no cloud-review label: add it
+#               with no App status at the head (or none newer than an answered thread) and no
+#               cloud-review label: add it
 #   6 repair    BLOCK PRs with a failing check or a conflict; PRs SKIP review:stale or
 #               review:fix-first, or held until review-ship (never the hold label or an owner's
 #               hold), whose judged verdict is BLOCK with a failing check or a conflict; BLOCK PRs
@@ -168,9 +170,21 @@ rows=$(orch_run pr-ready.sh --repo "$repo" --ignore-check orchestrate/review --j
 held=$(orch_run hold.sh prs --repo "$repo" 2>/dev/null || true)
 has_label() { jq -e --argjson n "$1" --arg l "$2" '.[] | select(.number == $n) | any(.labels[]?; .name == $l)' <<<"$prs" >/dev/null 2>&1; }
 # app_state SHA: the newest orchestrate/review the App posted on SHA (success, failure, ...), or none.
-app_state() {
+app_state() { local a; a=$(app_status "$1"); printf '%s\n' "${a%%$'\t'*}"; }
+# app_status SHA: that status as "state<TAB>time" (time empty when none).
+app_status() {
   read_json "repos/$repo/commits/$1/statuses?per_page=100" | jq -r --arg a "$app" \
-    '[.[]? | select(.context == "orchestrate/review" and .creator.login == $a)] | sort_by(.updated_at // .created_at) | last | .state // "none"' 2>/dev/null || echo none
+    '[.[]? | select(.context == "orchestrate/review" and .creator.login == $a)] | sort_by(.updated_at // .created_at) | last
+     | "\(.state // "none")\t\(.updated_at // .created_at // "")"' 2>/dev/null || printf 'none\t\n'
+}
+# answered_at JUDGED: the answered:<time> token pr-ready.sh --answered-threads puts in column 7, or
+# empty. A row with one is READY only because the PR's author answered a thread, and that answer
+# has not been reviewed unless the App's status is newer than it.
+answered_at() { [[ " $1 " =~ \ answered:([^ ]+)\  ]] && printf '%s' "${BASH_REMATCH[1]}" || true; }
+review_covers() { # SHA ANSWERED: the App's status at SHA is success and newer than ANSWERED (empty: any)
+  local a; a=$(app_status "$1")
+  [[ "${a%%$'\t'*}" == success ]] || return 1
+  [[ -z "$2" ]] || [[ "$2" != "?" && "${a#*$'\t'}" > "$2" ]]
 }
 
 # --- 3 settle ------------------------------------------------------------------------------------
@@ -257,7 +271,7 @@ done < <(jq -r '.[] | select(any(.labels[]?; .name == "cloud-dispatched")) | "\(
 # --- 4 merge ---------------------------------------------------------------------------------------
 # Main's state never gates this step (forward-fix.md): the PR's own checks (READY) and its review
 # are the merge gate; a red main is fixed forward by the one lane holding the main-red issue.
-while IFS=$'\t' read -r n verdict head _; do
+while IFS=$'\t' read -r n verdict head _ _ _ judged; do
   ((merged < merge_cap)) || break
   # pr-ready.sh prints the head abbreviated (9 characters). The merge takes the full SHA, so read
   # it from the PR and require it to extend the row's head: a head that moved since is no merge.
@@ -266,7 +280,8 @@ while IFS=$'\t' read -r n verdict head _; do
   full=$(read_json "repos/$repo/pulls/$n" | jq -r '.head.sha // empty' 2>/dev/null || true)
   [[ "$full" =~ ^[0-9a-f]{40}$ && "$full" == "$head"* ]] || continue
   head=$full
-  [[ "$(app_state "$head")" == success ]] || continue
+  # Success at the head, and newer than every answering reply the row's readiness counted.
+  review_covers "$head" "$(answered_at "${judged:-}")" || continue
   [[ "$(orch_run review-ledger.sh latest --repo "$repo" --pr "$n" 2>/dev/null | cut -f3)" == ship ]] || continue
   [[ -z "$(orch_run review-ledger.sh inflight --repo "$repo" --pr "$n" 2>/dev/null)" ]] || continue
   if [[ "$dry" == yes ]]; then say "would app-broker.sh merge --pr $n --sha $head"
@@ -281,13 +296,19 @@ done <<<"$rows"
 # and pr-ready.sh shows a held PR as SKIP. Such a PR, otherwise READY, is exactly what this step
 # must review: skipping it would leave the hold waiting on a review that is never asked for.
 review_held=$(orch_run hold.sh list --repo "$repo" 2>/dev/null | awk -F'\t' '$2 == "review-ship" { print $1 }' || true)
-while IFS=$'\t' read -r n verdict head _ _ detail _; do
+while IFS=$'\t' read -r n verdict head _ _ detail judged; do
   ((reviews < review_cap)) || break
   [[ "$head" =~ ^[0-9a-f]{7,40}$ ]] || continue
   if [[ "$verdict" == SKIP && "$detail" == "hold ready-but-skipped"* ]] && grep -qx "$n" <<<"$review_held"; then :
   elif [[ "$verdict" != READY ]]; then continue; fi
   has_label "$n" cloud-review && continue
-  [[ "$(app_state "$head")" == none ]] || continue
+  # No App verdict at the head, or (an answered thread) none newer than the newest answer: a reply
+  # with no push leaves the head's earlier success in place, and that answer still needs a review.
+  at=$(answered_at "${judged:-}")
+  st=$(app_status "$head")
+  if [[ "${st%%$'\t'*}" == none ]]; then :
+  elif [[ -n "$at" ]] && ! review_covers "$head" "$at"; then :
+  else continue; fi
   add_label "$n" cloud-review
   journal label "item=$n label=cloud-review head=${head:0:9}"
   say "review #$n"
