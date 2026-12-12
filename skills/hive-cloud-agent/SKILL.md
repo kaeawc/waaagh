@@ -61,6 +61,14 @@ the sign-in expired or was revoked under Settings → Developer → Connected ap
   Snapshots below). Launch without `environmentSnapshotId` so it applies; `"default"` (the plain
   base) skips it and the worker reinstalls everything. A repository with no Snapshot gets one
   built before its workers are launched in numbers.
+- **Evidence commands need a rule in the brief.** Hive runs `attach_evidence` outside the worker's
+  shell: no `HOME` (last seen 2026-12-04), and it stops the command after about 5 minutes whatever
+  `timeout_ms` says (last seen 2026-12-12). One failed run keeps `hive/evidence` red on that
+  commit for good. So every brief that asks for evidence says: "Run the command in your own shell
+  first, so the build is warm and it passes. Then attach one narrow command that takes under 4
+  minutes and starts with `export HOME=/root PATH=/root/.cargo/bin:$PATH;` (use this VM's real
+  toolchain paths). With a pipe, wrap it in `bash -o pipefail -c '...'`, or a failure is recorded as
+  a pass. Never attach a probe or the full suite."
 - **New issues go to GitHub.** Every brief says: "File new issues and follow-ups with
   `gh issue create` on the GitHub repository." The same holds for anything you file yourself.
 - **Answers come from the owner.** Answer a worker's question with `hive_answer_question` only from
