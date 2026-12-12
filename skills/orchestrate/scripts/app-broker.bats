@@ -254,3 +254,42 @@ tg() { "$SCRIPTS/travel-guard.sh" "$@" --repo o/r; }
   # Every third-party step is pinned to a commit.
   [ -z "$(grep -E '^ +uses: [^.][^@]*@[^0-9a-f]' "$a")" ]
 }
+
+@test "a merge asks for Workflows write only when the PR changes a workflow file" {
+  a="$ROOT/actions/app-broker/action.yml"
+  grep -qF "permission-workflows: \${{ steps.request.outputs.workflows == 'true' && 'write' || '' }}" "$a"
+  # Run the action's own request step against a fake gh.
+  awk '/^      run: \|/ { on = 1; next } on && /^    - name:/ { exit } on { sub(/^        /, ""); print }' "$a" >"$FX/request.sh"
+  mkdir -p "$FX/rbin"
+  cat >"$FX/rbin/gh" <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+  *"/files?"*) [[ ! -e "$FX/files-fail" ]] || exit 1; jq -r "${@: -1}" "$FX/files.json" ;;
+  *) cat "$FX/pr.json" ;;
+esac
+EOF
+  chmod +x "$FX/rbin/gh"
+  export FX
+  request() { # op changed_files files-json
+    jq -n --arg s "$SHA" --argjson n "$2" '{state: "open", changed_files: $n, head: {sha: $s, repo: {full_name: "o/r"}}}' >"$FX/pr.json"
+    echo "$3" >"$FX/files.json"; : >"$FX/out"
+    run env PATH="$FX/rbin:$PATH" GH_REPO=o/r ACTOR=o OWNER=o ALLOWED="" OP="$1" PR=5 SHA="$SHA" STATE=success \
+      DESCRIPTION="" METHOD="" RUN="" FULL="" WORKFLOW="" REF="" GITHUB_OUTPUT="$FX/out" RUNNER_TEMP="$FX" bash "$FX/request.sh"
+  }
+  request merge 1 '[{"filename": "src/a.sh"}, {"filename": "docs/.github/workflows/x.yml"}, {"filename": ".github/dependabot.yml"}]'
+  [ "$status" -eq 0 ]; grep -qx workflows=false "$FX/out"
+  request merge 2 '[{"filename": "src/a.sh"}, {"filename": ".github/workflows/ci.yml"}]'
+  [ "$status" -eq 0 ]; grep -qx workflows=true "$FX/out"
+  request merge 1 '[{"filename": "old/ci.yml", "previous_filename": ".github/workflows/ci.yml"}]'
+  [ "$status" -eq 0 ]; grep -qx workflows=true "$FX/out"
+  request merge 3001 '[{"filename": "src/a.sh"}]'
+  [ "$status" -eq 0 ]; grep -qx workflows=true "$FX/out"
+  # A status never asks for it, and never lists the files.
+  touch "$FX/files-fail"
+  request status 1 '[]'
+  [ "$status" -eq 0 ]; grep -qx workflows=false "$FX/out"
+  request merge 1 '[]'
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"cannot list the files of PR 5"* ]]
+  [ ! -s "$FX/out" ]
+}
