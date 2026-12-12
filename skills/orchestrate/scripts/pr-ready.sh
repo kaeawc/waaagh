@@ -4,8 +4,8 @@
 # Usage: pr-ready.sh [--repo OWNER/REPO] [--author LOGIN]... [--base BRANCH]
 #                    [--ignore-check NAME]... [--hold PR]... [--hold-label LABEL]
 #                    [--exclude-label LABEL]... [--head-match REGEX]
-#                    [--min-pass N] [--no-threads] [--delta] [--pr N] [--advisory-file]
-# Output (TSV): number  verdict  head  mergeable  passed  detail
+#                    [--min-pass N] [--no-threads] [--delta] [--pr N] [--advisory-file] [--judged]
+# Output (TSV): number  verdict  head  mergeable  passed  detail  [judged]
 #   READY  mergeable, no pending check, no failed check, every required check passed, and no
 #          unresolved review thread
 #   BEHIND would be READY, but the base branch requires branches to be up to date (strict
@@ -32,6 +32,10 @@
 #   SKIP   draft | fork | hold | review:<verdict> | label:<label> | branch, then
 #          " ready-but-skipped" when the PR would otherwise be READY (checks, review threads and
 #          policy are judged for it too)
+#   --judged adds a 7th column: for a SKIP row other than draft or fork, the verdict it would have
+#          had without its exclusion, and for BLOCK its reasons too (`BLOCK conflict fail:build`;
+#          review threads are judged only for an otherwise READY one); `-` for every other row.
+#          Without it the output keeps six columns, so consumers that read six are unchanged.
 # Selection is by author and base, never by branch name: a lane that names its branches
 # differently is still judged. Exclusions are explicit and visible as SKIP rows: --hold PR, every
 # PR in the campaign's hold file (<state dir>/holds, kept by hold.sh: its holds need no --hold),
@@ -88,7 +92,7 @@ case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esa
 source "$here/_lib.sh"
 orch_gh_priority normal
 
-repo="" base="" hold_label="hold" head_match="" min_pass=1 threads=yes delta=no only_pr="" advisory=no
+repo="" base="" hold_label="hold" head_match="" min_pass=1 threads=yes delta=no only_pr="" advisory=no judged=no
 all_args=("$@")
 authors=() ignores=() holds=() excludes=()
 while (($#)); do
@@ -106,6 +110,7 @@ while (($#)); do
     --no-threads) threads=no; shift ;;
     --delta) delta=yes; shift ;;
     --pr) only_pr=$2; shift 2 ;;
+    --judged) judged=yes; shift ;;
     -h | --help) orch_usage; exit 0 ;;
     *) echo "pr-ready.sh: unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -354,9 +359,10 @@ rows=$(jq -r --argjson authors "$authors_json" --argjson ignore "$ignores_json" 
            else ["READY", "-"] end) as $judged
     | (if .isDraft then ["SKIP", "draft", "-"]
        elif .isCrossRepository then ["SKIP", "fork", "-"]
-       elif $skip != null then ["SKIP", $skip, $judged[0]]
+       elif $skip != null then ["SKIP", $skip, ($judged[0] + (if $judged[0] == "BLOCK" then " " + $judged[1] else "" end))]
        else $judged + ["-"] end) as $v
-    # Column 7 (internal): the verdict a SKIP row would have had without its exclusion.
+    # Column 7 (internal): the verdict a SKIP row would have had without its exclusion, with the
+    # reasons of a BLOCK (printed only with --judged).
     | [.number, $v[0], .headRefOid[0:9], .mergeable, ($pass | length), $v[1], $v[2]] | @tsv' <<<"$prs" | sort -n)
 if [[ -n "$unread" ]]; then
   rows=$(awk -F'\t' -v OFS='\t' -v bad=" $unread" 'index(bad, " " $1 " ") {
@@ -502,6 +508,9 @@ while IFS=$'\t' read -r num verdict head mergeable passed detail inner tcount; d
   [[ "$verdict" == READY ]] && ready=$((ready + 1))
   [[ "$verdict" != BEHIND ]] || behind=$((behind + 1))
   printf -v line '%s\t%s\t%s\t%s\t%s\t%s' "$num" "$verdict" "$head" "$mergeable" "$passed" "$detail"
+  if [[ "$judged" == yes ]]; then
+    if [[ "$verdict" == SKIP && -n "$inner" ]]; then line+=$'\t'$inner; else line+=$'\t-'; fi
+  fi
   out+=$line$'\n'
 done <<<"$rows"
 

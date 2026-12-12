@@ -148,7 +148,9 @@ The rule from `roles/review.md` and `review-ledger.sh` still applies: the latest
 
 A PR merges only when all of these hold:
 
-- `pr-ready.sh` says READY, with the campaign's advisory-check list;
+- `pr-ready.sh` says READY, with the campaign's advisory-check list; the pass judges the owner's
+  PRs and Dependabot's (`--author <owner> --author app/dependabot`), by the same rule, with no
+  shortcut for either;
 - `orchestrate/review` is `success` at the head, or carried as above;
 - the latest ledger verdict is `ship`, and no repair is in flight;
 - the PR is not held;
@@ -253,14 +255,26 @@ on its next pass (`check`, or a read of the PR): on `absent`, send it again.
    `main-red`).
 3. **Settle.** Run `review-ledger.sh settle` and mirror new statuses into the ledger. A worker
    label older than 3 hours with no PR activity is a stalled run: remove the label, journal it,
-   and route the issue again next hour, once.
+   and route the issue again next hour, once. `cloud-dispatched` (worker-implement's swap for
+   `cloud-dispatch`) is settled by the issue's `work/<N>-auto` PR: while it is open the label
+   stays; once it has merged the label is removed and journaled (`label-cleared`), so a "Part of
+   #N" PR that leaves the issue open makes it a dispatch candidate again, `cloud-ready` kept; with
+   no open PR the label goes once the issue is idle 3 hours.
 4. **Merge.** Ask the App broker to merge each PR that meets the rule above. Journal each request,
    and journal the merge once the next read confirms it.
 5. **Review.** Add `cloud-review` to READY PRs that have no verdict at their head, with a cap per
    pass.
 6. **Repair.** Add `cloud-repair` to PRs with a failing required check or a conflict, at most once
    an hour per PR and at most 2 per stack. A fix-first verdict (the App's `orchestrate/review` is
-   `failure` at the head) counts too, even with every check green: once per head (#647).
+   `failure` at the head) counts too, even with every check green: once per head (#647). So do,
+   once per head:
+   - a PR review-flagged (`pr-ready.sh` SKIP `review:stale`, `review:<verdict>`) or held until
+     review-ship by a repair (SKIP `hold`), that would be BLOCK with a failing check or a
+     conflict without that exclusion (`pr-ready.sh --judged`, column 7). Without this, its hold
+     or stale verdict hides the failure, and a review never sees it READY. A hold the owner set
+     by hand is never repaired;
+   - a PR whose only blocker is unresolved review threads (`threads=<n>`): the repair worker
+     addresses them.
 7. **Dispatch.** Add `cloud-dispatch` to `cloud-ready` issues that have no PR, branch, ledger row
    or open blocker (`open-blockers.sh`), up to the campaign's busy-worker target.
 8. **Hygiene.** Strip attribution lines from PR bodies the workers opened.
@@ -279,7 +293,8 @@ These wait for the host and are not rerouted to the cloud:
 - Manual-test rounds and the verification cadence.
 - Releases. They are cut on the host from a verified-green SHA (`forward-fix.md`, "Releases");
   merging is never frozen for them.
-- Resolving review threads.
+- Resolving review threads, except on a PR whose only blocker they are: that PR gets
+  `cloud-repair` (step 6).
 - Kotlin and Gradle repairs that the campaign routes to the host.
 
 Owner questions are queued in `decisions.md` and never block. The stated defaults apply

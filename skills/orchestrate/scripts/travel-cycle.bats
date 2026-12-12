@@ -13,7 +13,7 @@ setup() {
   git clone -q "$T/store.git" "$T/store" 2>/dev/null
   git -C "$T/store" commit -q --allow-empty -m init && git -C "$T/store" push -q origin HEAD:main
   "$SCRIPTS/travel-store.sh" set-mode traveling --store "$T/store" --repo o/r >/dev/null
-  export FX ORCHESTRATE_SCRIPTS_DIR="$S" PATH="$T/bin:$PATH" ORCHESTRATE_NOW=1795200000
+  export FX ORCHESTRATE_SCRIPTS_DIR="$S" PATH="$T/bin:$PATH" ORCHESTRATE_NOW=1795200000 ORCHESTRATE_AUTHOR=me
   H40=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa B40=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb C40=cccccccccccccccccccccccccccccccccccccccc
   stub() { printf '#!/usr/bin/env bash\necho "%s $*" >>"$FX/calls"\n%s\n' "$1" "$2" >"$S/$1"; chmod +x "$S/$1"; }
   stub main-health.sh 'cat "$FX/health" 2>/dev/null || true; exit "$(cat "$FX/main-rc" 2>/dev/null || echo 0)"'
@@ -24,10 +24,14 @@ setup() {
   # review-ledger: latest from $FX/ledger-<pr> (a ledger row), inflight from $FX/inflight-<pr>.
   stub review-ledger.sh 'op=$1; shift; pr=""; while (($#)); do [ "$1" = --pr ] && pr=$2; shift; done
 case "$op" in latest) cat "$FX/ledger-$pr" 2>/dev/null || exit 3 ;; inflight) cat "$FX/inflight-$pr" 2>/dev/null || true ;; *) ;; esac'
-  stub gh-issues.sh 'case "$1" in prs-open) cat "$FX/prs.json" ;; issues) cat "$FX/issues.json" 2>/dev/null || echo "[]" ;; esac'
+  # gh-issues: issues filtered by --label, as GitHub does.
+  stub gh-issues.sh 'l=""; a=("$@"); for ((i = 0; i < ${#a[@]}; i++)); do [ "${a[i]}" != --label ] || l=${a[i+1]}; done
+case "$1" in prs-open) cat "$FX/prs.json" ;; issues) { cat "$FX/issues.json" 2>/dev/null || echo "[]"; } |
+  jq -c --arg l "$l" "map(select(\$l == \"\" or any(.labels[]?; .name == \$l)))" ;; esac'
   # gh-read: statuses at a head from $FX/statuses-<sha>.json, a PR from $FX/pull-<n>.json.
   stub gh-read.sh 'r=${@: -1}; case "$r" in *"/statuses"*) s=${r#*commits/}; s=${s%%/*}; cat "$FX/statuses-$s.json" 2>/dev/null || echo "[]" ;;
-  *"/pulls/"*) cat "$FX/pull-${r##*/}.json" 2>/dev/null || echo "{}" ;; *) echo "[]" ;; esac'
+  *"/pulls/"*) cat "$FX/pull-${r##*/}.json" 2>/dev/null || echo "{}" ;;
+  *"/pulls?state=closed&head=o:work/"*) h=${r#*head=o:work/}; cat "$FX/closed-${h%%-auto*}.json" 2>/dev/null || echo "[]" ;; *) echo "[]" ;; esac'
   # gh: logs every call; creating an issue answers its number (--jq .number).
   printf '#!/usr/bin/env bash\necho "gh $*" >>"$FX/calls"\ncase "$*" in *"repos/o/r/issues -f title="*) echo 77 ;; esac\n' >"$T/bin/gh"; chmod +x "$T/bin/gh"
   echo '[]' >"$FX/prs.json"
@@ -130,14 +134,16 @@ calls() { [ -f "$FX/calls" ] || { echo 0; return; }; grep -cF -- "$1" "$FX/calls
   grep -qxF 'gh api -X POST repos/o/r/issues/10/labels -f labels[]=cloud-review' "$FX/calls"
   grep -qxF 'gh api -X POST repos/o/r/issues/11/labels -f labels[]=cloud-repair' "$FX/calls"
   grep -qxF 'gh api -X POST repos/o/r/issues/12/labels -f labels[]=cloud-repair' "$FX/calls"
-  [ "$(calls 'issues/13/labels')" -eq 0 ]          # blocked only on threads: waits for the host
+  grep -qxF 'gh api -X POST repos/o/r/issues/13/labels -f labels[]=cloud-repair' "$FX/calls"   # threads only
   grep -qxF 'gh api -X POST repos/o/r/issues/20/labels -f labels[]=cloud-dispatch' "$FX/calls"
   [ "$(calls 'issues/21/labels')" -eq 0 ]          # open blocker
   [ "$(calls 'issues/22/labels')" -eq 0 ]          # already dispatched
   [ "$(calls 'issues/23/labels')" -eq 0 ]          # not cloud-ready
-  [[ "$output" == *"pass merged=0 reviews=1 repairs=2 dispatched=1 main=green" ]]
+  [[ "$output" == *"pass merged=0 reviews=1 repairs=3 dispatched=1 main=green" ]]
   grep -q 'review-ledger.sh repair --repo o/r --pr 11 --session label:cloud-repair' "$FX/calls"
   # Busy: 1 review + 2 repairs + 1 dispatched issue already live = 4 >= --busy 4: no more dispatch.
+  # (22's cloud-dispatched stays: its work/22-auto PR is open.)
+  pr 50 "" work/22-auto
   : >"$FX/calls"
   pr 30 cloud-review; pr 31 cloud-repair; pr 32 cloud-repair
   jq '. + [{number: 24, labels: [{name: "cloud-ready"}]}]' "$FX/issues.json" >"$FX/i" && mv "$FX/i" "$FX/issues.json"
@@ -184,7 +190,7 @@ calls() { [ -f "$FX/calls" ] || { echo 0; return; }; grep -cF -- "$1" "$FX/calls
 @test "readiness ignores orchestrate/review, the status this pass requests and checks itself (#610)" {
   run cyc
   [ "$status" -eq 0 ]
-  grep -q -- '^pr-ready.sh --repo o/r --ignore-check orchestrate/review$' "$FX/calls"
+  grep -q -- '^pr-ready.sh --repo o/r --ignore-check orchestrate/review --judged --author me --author app/dependabot$' "$FX/calls"
 }
 
 @test "a repaired PR held until review-ship is labelled for review; other holds are not" {
@@ -269,4 +275,104 @@ calls() { [ -f "$FX/calls" ] || { echo 0; return; }; grep -cF -- "$1" "$FX/calls
   run cyc
   grep -qxF 'gh api -X POST repos/o/r/issues/50/labels -f labels[]=cloud-repair' "$FX/calls"
   [[ "$output" == *"repairs=1 "* ]]
+}
+
+@test "cloud-dispatched: a merged Part-of PR clears it, an open PR keeps it, a stale one with no PR is cleared" {
+  # 60: its work/60-auto PR merged ("Part of #60"), the issue still open. 61: its PR is open.
+  # 62: no PR and idle past --stale-hours. 63: no PR, updated within the hour.
+  jq -n '[{number: 60, labels: [{name: "cloud-ready"}, {name: "cloud-dispatched"}], updatedAt: "2026-11-21T00:00:00Z"},
+          {number: 61, labels: [{name: "cloud-ready"}, {name: "cloud-dispatched"}], updatedAt: "2026-11-20T00:00:00Z"},
+          {number: 62, labels: [{name: "cloud-ready"}, {name: "cloud-dispatched"}], updatedAt: "2026-11-20T00:00:00Z"},
+          {number: 63, labels: [{name: "cloud-ready"}, {name: "cloud-dispatched"}], updatedAt: "2026-11-21T00:00:00Z"}]' >"$FX/issues.json"
+  echo '[{"number": 70, "merged_at": "2026-11-20T23:00:00Z"}]' >"$FX/closed-60.json"
+  echo '[{"number": 72, "merged_at": null}]' >"$FX/closed-62.json"   # closed unmerged: no PR left
+  pr 71 "" work/61-auto
+  export ORCHESTRATE_NOW=1795222800   # 2026-11-21T01:00:00Z
+  run cyc
+  [ "$status" -eq 0 ]
+  grep -qxF 'gh api -X DELETE repos/o/r/issues/60/labels/cloud-dispatched' "$FX/calls"
+  [[ "$output" == *"cloud-dispatched on #60: PR #70 merged, removed"* ]]
+  [ "$(calls 'issues/61/labels')" -eq 0 ]          # its PR is open
+  grep -qxF 'gh api -X DELETE repos/o/r/issues/62/labels/cloud-dispatched' "$FX/calls"
+  [[ "$output" == *"stale cloud-dispatched on #62"* ]]
+  [ "$(calls 'issues/63/labels')" -eq 0 ]          # no PR yet, but not stale
+  [ "$(calls 'labels/cloud-ready')" -eq 0 ]        # cloud-ready is kept
+  # Both cleared issues are candidates again in the same pass.
+  grep -qxF 'gh api -X POST repos/o/r/issues/60/labels -f labels[]=cloud-dispatch' "$FX/calls"
+  grep -qxF 'gh api -X POST repos/o/r/issues/62/labels -f labels[]=cloud-dispatch' "$FX/calls"
+  [[ "$output" == *" dispatched=2 "* ]]
+  git -C "$T/store" pull -q --ff-only
+  grep -q $'\tlabel-cleared\titem=60 label=cloud-dispatched pr=70 merged' "$T/store/o__r/journal.tsv"
+  grep -q $'\tlabel-stale\titem=62 label=cloud-dispatched' "$T/store/o__r/journal.tsv"
+}
+
+@test "a held or review-flagged PR that conflicts or fails is labelled for repair, once per head" {
+  # pr-ready.sh --judged column 7 keeps the BLOCK a SKIP row hides. 80 held and conflicting; 81
+  # review:stale and failing; 82 held and only pending; 83 a label exclusion that conflicts; 84
+  # held by the owner's hand and conflicting: never repaired.
+  printf '80\tSKIP\t%s\tCONFLICTING\t3\thold\tBLOCK conflict\n81\tSKIP\t%s\tMERGEABLE\t2\treview:stale\tBLOCK fail:build\n' "${H40:0:9}" "${B40:0:9}" >"$FX/rows"
+  printf '82\tSKIP\t%s\tMERGEABLE\t2\thold\tWAIT\n83\tSKIP\tddddddddd\tCONFLICTING\t3\tlabel:deps\tBLOCK conflict\n' "${C40:0:9}" >>"$FX/rows"
+  printf '84\tSKIP\teeeeeeeee\tCONFLICTING\t3\thold\tBLOCK conflict\n' >>"$FX/rows"
+  pr 80; pr 81; pr 82; pr 83; pr 84
+  printf '80\n82\n84\n' >"$FX/held"
+  printf '80\treview-ship\t2026-11-21T00:00:00Z\t0\treview repairing\n82\treview-ship\t2026-11-21T00:00:00Z\t0\treview repairing\n84\towner\t2026-11-21T00:00:00Z\t0\tby hand\n' >"$FX/holds"
+  run cyc
+  [ "$status" -eq 0 ]
+  grep -qxF 'gh api -X POST repos/o/r/issues/80/labels -f labels[]=cloud-repair' "$FX/calls"
+  grep -qxF 'gh api -X POST repos/o/r/issues/81/labels -f labels[]=cloud-repair' "$FX/calls"
+  [ "$(calls 'issues/82/labels')" -eq 0 ]
+  [ "$(calls 'issues/83/labels')" -eq 0 ]
+  [ "$(calls 'issues/84/labels')" -eq 0 ]          # the owner's hold: never repaired
+  grep -q 'review-ledger.sh repair --repo o/r --pr 80 --session label:cloud-repair' "$FX/calls"
+  [[ "$output" == *"repairs=2 "* ]]
+  [ "$(calls 'app-broker.sh merge')" -eq 0 ]
+  # The same head two hours later: not labelled again.
+  : >"$FX/calls"; export ORCHESTRATE_NOW=$((ORCHESTRATE_NOW + 7200))
+  run cyc
+  [ "$(calls 'labels[]=cloud-repair')" -eq 0 ]
+}
+
+@test "a BLOCK row held up only by unresolved review threads is labelled for repair, once per head" {
+  printf '90\tBLOCK\t%s\tMERGEABLE\t3\tthreads=2\n91\tBLOCK\t%s\tMERGEABLE\t3\tthreads=unknown\n92\tBLOCK\t%s\tMERGEABLE\t3\tpolicy=unknown threads=1\n' "${H40:0:9}" "${B40:0:9}" "${C40:0:9}" >"$FX/rows"
+  pr 90; pr 91; pr 92
+  run cyc
+  [ "$status" -eq 0 ]
+  grep -qxF 'gh api -X POST repos/o/r/issues/90/labels -f labels[]=cloud-repair' "$FX/calls"
+  [ "$(calls 'issues/91/labels')" -eq 0 ]          # unreadable threads are no repair
+  [ "$(calls 'issues/92/labels')" -eq 0 ]          # not threads only
+  [[ "$output" == *"repairs=1 "* ]]
+  : >"$FX/calls"; export ORCHESTRATE_NOW=$((ORCHESTRATE_NOW + 7200))
+  run cyc
+  [ "$(calls 'labels[]=cloud-repair')" -eq 0 ]
+}
+
+@test "Dependabot PRs get rows and go through the same review and merge rules" {
+  # pr-ready.sh answers Dependabot's PRs only when asked for that author.
+  stub pr-ready.sh 'case "$*" in *"--author app/dependabot"*) cat "$FX/rows" ;; esac'
+  printf '95\tREADY\t%s\tMERGEABLE\t3\t-\n96\tREADY\t%s\tMERGEABLE\t3\t-\n' "${H40:0:9}" "${B40:0:9}" >"$FX/rows"
+  pr 95 "" dependabot/npm/x; pr 96 "" dependabot/npm/y
+  for p in 95:$H40 96:$B40; do jq -n --arg s "${p#*:}" '{head: {sha: $s}}' >"$FX/pull-${p%%:*}.json"; done
+  app_status "$H40" success; app_status "${H40:0:9}" success
+  run cyc
+  [ "$status" -eq 0 ]
+  grep -qxF 'gh api -X POST repos/o/r/issues/96/labels -f labels[]=cloud-review' "$FX/calls"
+  # App success at the head but no ship in the ledger: no merge shortcut.
+  [ "$(calls 'app-broker.sh merge')" -eq 0 ]
+  printf 'x\t95\tship\t%s\t-\n' "$H40" >"$FX/ledger-95"
+  run cyc
+  grep -qx "app-broker.sh merge --repo o/r --pr 95 --sha $H40" "$FX/calls"
+}
+
+@test "pin: a READY PR with App success and a ship verdict merges exactly as before" {
+  printf '5\tREADY\t%s\tMERGEABLE\t3\t-\t-\n' "${H40:0:9}" >"$FX/rows"
+  jq -n --arg s "$H40" '{head: {sha: $s}}' >"$FX/pull-5.json"
+  app_status "$H40" success; app_status "${H40:0:9}" success
+  printf 'x\t5\tship\t%s\t-\n' "$H40" >"$FX/ledger-5"
+  pr 5
+  run cyc
+  [ "$status" -eq 0 ]
+  [ "$(grep -c '^app-broker.sh ' "$FX/calls")" -eq 1 ]
+  grep -qx "app-broker.sh merge --repo o/r --pr 5 --sha $H40" "$FX/calls"
+  [ "$(calls 'labels[]=')" -eq 0 ]
+  [[ "$output" == *"pass merged=1 reviews=0 repairs=0 dispatched=0 main=green" ]]
 }
