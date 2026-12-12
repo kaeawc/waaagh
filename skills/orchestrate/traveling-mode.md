@@ -285,7 +285,8 @@ on its next pass (`check`, or a read of the PR): on `absent`, send it again.
      worker-review, which judges each answer: an inadequate one is fix-first. Such a PR merges
      only on an App `orchestrate/review` success newer than the newest answer (pr-ready.sh's
      `answered:<time>`, column 7); an older verdict, say from before a reply that pushed nothing,
-     sends it to review again, and a newer failure is a fix-first like any other. No threads
+     sends it to review again, and a newer failure is a fix-first like any other, with its own
+     repair at that head. No threads
      repair starts while `cloud-review` is on the PR, and the reviewer reads the threads again
      just before it posts, so a status newer than an answer has judged that answer.
 

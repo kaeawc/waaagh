@@ -327,9 +327,12 @@ recent_repair() { # N: a cloud-repair label added in the last hour, per the jour
   [[ -f "$sdir/journal.tsv" ]] || return 1
   awk -F'\t' -v n="item=$1 " -v since="$(orch_iso $((now - 3600)))" '$1 >= since && $3 == "label" && index($4 " ", n) == 1 && $4 ~ /label=cloud-repair/ { f = 1 } END { exit !f }' "$sdir/journal.tsv"
 }
-head_repaired() { # N HEAD: a cloud-repair label was ever journaled for N at HEAD (its first 9 characters)
+# head_repaired N HEAD [threads]: a cloud-repair label was ever journaled for N at HEAD (its first 9
+# characters). A threads repair only answers threads, so it counts for another threads repair alone:
+# a review that finds the answer inadequate still gets its own fix-first repair at that head.
+head_repaired() {
   [[ -f "$sdir/journal.tsv" ]] || return 1
-  awk -F'\t' -v n="item=$1 " -v h="head=${2:0:9}" '$3 == "label" && index($4 " ", n) == 1 && $4 ~ /label=cloud-repair/ && index($4 " ", h " ") { f = 1 } END { exit !f }' "$sdir/journal.tsv"
+  awk -F'\t' -v n="item=$1 " -v h="head=${2:0:9}" -v t="${3:-}" '(t != "" || $4 !~ / kind=threads$/) && $3 == "label" && index($4 " ", n) == 1 && $4 ~ /label=cloud-repair/ && index($4 " ", h " ") { f = 1 } END { exit !f }' "$sdir/journal.tsv"
 }
 # A fix-first verdict is a failing commit status, not a failing check run, and readiness ignores
 # orchestrate/review (#610), so the row alone never shows it: read the App's status at the head
@@ -388,7 +391,7 @@ while IFS=$'\t' read -r n verdict head mergeable _ detail judged; do
     continue
   fi
   if [[ "$kind" == judged || "$kind" == threads ]]; then
-    if [[ ! "$head" =~ ^[0-9a-f]{7,40}$ ]] || head_repaired "$n" "$head"; then continue; fi
+    if [[ ! "$head" =~ ^[0-9a-f]{7,40}$ ]] || head_repaired "$n" "$head" "${kind#judged}"; then continue; fi
   fi
   [[ -z "$(orch_run review-ledger.sh inflight --repo "$repo" --pr "$n" 2>/dev/null)" ]] || continue
   recent_repair "$n" && continue

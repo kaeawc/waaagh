@@ -621,3 +621,23 @@ set_issue() { jq "(.[] | select(.number == $1)) |= ($2)" "$FX/issues.json" >"$FX
   git -C "$T/store" pull -q --ff-only
   ! grep -q route-request "$T/store/o__r/journal.tsv"
 }
+
+@test "an answer the review finds inadequate gets one fix-first repair at the head its threads repair used" {
+  pr 5
+  printf '5\tBLOCK\t%s\tMERGEABLE\t3\tthreads=1\t-\n' "${H40:0:9}" >"$FX/rows"
+  run cyc --stale-hours 999999
+  [[ "$output" == *"repairs=1 "* ]]
+  # The worker replied and pushed nothing; the review then judged the answer: failure.
+  printf '5\tREADY\t%s\tMERGEABLE\t3\t-\tanswered:2026-11-21T02:00:00Z\n' "${H40:0:9}" >"$FX/rows"
+  jq -n '[{context: "orchestrate/review", state: "failure", creator: {login: "waaagh-bot[bot]"}, updated_at: "2026-11-21T03:00:00Z"}]' >"$FX/statuses-${H40:0:9}.json"
+  export ORCHESTRATE_NOW=$((ORCHESTRATE_NOW + 7200))
+  run cyc --stale-hours 999999
+  [[ "$output" == *"reviews=0 repairs=1 "* ]]
+  export ORCHESTRATE_NOW=$((ORCHESTRATE_NOW + 7200))
+  run cyc --stale-hours 999999
+  [[ "$output" == *"reviews=0 repairs=0 "* ]]
+  # Nor does a new thread at that head start another threads repair.
+  printf '5\tBLOCK\t%s\tMERGEABLE\t3\tthreads=1\t-\n' "${H40:0:9}" >"$FX/rows"
+  run cyc --stale-hours 999999
+  [[ "$output" == *"repairs=0 "* ]]
+}
