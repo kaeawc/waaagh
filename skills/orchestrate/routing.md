@@ -23,6 +23,11 @@ without that file the five above are the schema.
 `"$SCRIPTS/issue-route.sh" labels --dry-run`, then without `--dry-run`. It runs `gh label create`
 only for schema labels the repository lacks and never edits an existing label.
 
+**The owner's exclusion.** An issue labelled `route:parked`, or carrying a label listed in
+`<state dir>/route-exclude` (one per line, `#` comments), is never routed: `issue-route.sh` counts it
+as skipped and `set` refuses it, whatever `--skip-label` says. Traveling mode honours the same file
+in the store (`traveling-mode.md`, "Routing while traveling").
+
 ## The invariant
 
 Every open, actionable issue carries **exactly one** route label. An issue labelled
@@ -46,9 +51,9 @@ rate limit.
   `"$SCRIPTS/issues-ranked.sh" --route 'needs-local:*' --skip-in-pr --drop-blocked`, and only
   types this host can serve (`--route needs-local:android-emulator`).
 - **Blocked issues are dropped before ranking.** `--drop-blocked` runs `open-blockers.sh` (native
-  `blocked by` links plus "Blocked by #N" body lines, each blocker's state looked up) and ranks a
-  routable blocker in the place of the issues it gates; a planner never ranks around it by reading
-  comments, where blockers rarely appear.
+  `blocked by` links plus "Blocked by #N" lines in the body and in comments by the owner or
+  waaagh-bot, each blocker's state looked up) and ranks a routable blocker in the place of the
+  issues it gates; a planner never ranks around it by reading other comments.
 - **Sweep before local lanes.** Device time is scarce, and many `needs-local:*` issues are already
   fixed on the default branch. Before the first local lane, and again about every 16 merges, run
   the local sweep (`roles/local-sweep.md`), built on `"$SCRIPTS/issue-candidates.sh" sweep`. It
@@ -65,5 +70,8 @@ rate limit.
   platform (`roles/verification.md`). A main-SHA PASS already on the issue makes it `closable`,
   reported with the link for the owner; a FAIL takes the label off. The label is configurable
   (`ORCHESTRATE_VERIFY_ON_MAIN_LABEL`); nothing here closes an issue.
+- **While traveling** no router runs: when the `cloud-ready` queue runs low, `travel-cycle.sh`
+  hands worker-triage a capped batch of unrouted issues to route by these rules
+  (`traveling-mode.md`, "Routing while traveling").
 - An unrouted issue is dispatched nowhere until it is routed. An issue whose route turns out wrong
   is re-routed with `issue-route.sh set`, never worked from both sides.
