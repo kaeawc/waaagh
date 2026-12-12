@@ -24,16 +24,25 @@
 #               runs; that issue is the one fix lane's claim
 #   3 settle    review-ledger.sh settle; mirror the App's orchestrate/review statuses into the
 #               ledger; confirm earlier merge requests that GitHub shows merged; remove worker
-#               labels older than --stale-hours with no activity since
+#               labels older than --stale-hours with no activity since; remove cloud-dispatched
+#               from an issue whose work/<N>-auto PR merged after its latest dispatch (a "Part of
+#               #N" PR leaves the issue open, cloud-ready kept), or that has no open PR on that
+#               branch or naming #N and is --stale-hours idle
 #   4 merge     whether main is green, red or unknown: READY (pr-ready.sh: the PR's own checks
-#               green), App status success at the head, latest ledger verdict ship, no repair in
+#               green), App status success at the head (newer than any answered thread the row
+#               counts: pr-ready.sh answered:<time>), latest ledger verdict ship, no repair in
 #               flight, not held: app-broker.sh merge
 #   5 review    READY PRs, and PRs otherwise READY but held until review-ship (a repair's hold),
-#               with no App status at the head and no cloud-review label: add it
-#   6 repair    BLOCK PRs with a failing check or a conflict, and PRs whose App orchestrate/review
-#               at the head is failure (fix-first), with no cloud-repair label and none added in
-#               the last hour (fix-first: none ever at that head): add it and record the repair
-#               (review-ledger.sh repair)
+#               with no App status at the head (or none newer than an answered thread) and no
+#               cloud-review label: add it
+#   6 repair    BLOCK PRs with a failing check or a conflict; PRs SKIP review:stale or
+#               review:fix-first, or held until review-ship (never the hold label or an owner's
+#               hold), whose judged verdict is BLOCK with a failing check or a conflict; BLOCK PRs
+#               whose only blocker is unresolved review threads (no review-ship hold); and PRs whose
+#               App orchestrate/review at the head is failure (fix-first); with no cloud-repair
+#               label, no repair in flight and none added in the last hour (all but the first kind:
+#               none ever at that head): add it and record the repair (review-ledger.sh repair).
+#               A Dependabot PR is never labelled: a conflict gets `@dependabot rebase` once per head
 #   7 dispatch  open --ready-label issues with no worker label, no open PR closing them and no
 #               open blocker (open-blockers.sh): add cloud-dispatch until --busy labels are live
 #   8 hygiene   strip Co-Authored-By and "Generated with" lines from bodies of PRs on work/*-auto
@@ -130,19 +139,38 @@ if [[ "$main" == red ]]; then
 fi
 
 # --- reads shared by every step ------------------------------------------------------------------
+# The owner's PRs and Dependabot's: both pass the same readiness, review and merge rules.
+authors=(--author app/dependabot)
+if me=$(orch_author 2>/dev/null) && [[ -n "$me" ]]; then authors=(--author "$me" "${authors[@]}"); fi
 prs=$(orch_run gh-issues.sh prs-open --repo "$repo" --limit 300 \
   --fields number,headRefName,labels,updatedAt,body,closingIssuesReferences,isDraft 2>/dev/null) ||
   { echo "travel-cycle.sh: open PRs unreadable" >&2; exit 3; }
 # orchestrate/review is what this pass asks for (step 5) and checks itself (step 4: App success at
 # the head), so it is no gate on readiness here: with the travel guard on it is a required check,
 # and counting it would leave every PR BLOCK, never labelled for review, never merged (#610).
-rows=$(orch_run pr-ready.sh --repo "$repo" --ignore-check orchestrate/review 2>/dev/null) || rows=""
+# --judged adds column 7: what a SKIP row (held, review-flagged) would be without its exclusion,
+# with a BLOCK's reasons, so the repair step sees a held PR's conflict or failing check.
+# --answered-threads: a thread the PR's author answered (the repair worker cannot resolve it over
+# REST) no longer blocks; the review that follows judges each answer.
+rows=$(orch_run pr-ready.sh --repo "$repo" --ignore-check orchestrate/review --judged --answered-threads "${authors[@]}" 2>/dev/null) || rows=""
 held=$(orch_run hold.sh prs --repo "$repo" 2>/dev/null || true)
 has_label() { jq -e --argjson n "$1" --arg l "$2" '.[] | select(.number == $n) | any(.labels[]?; .name == $l)' <<<"$prs" >/dev/null 2>&1; }
 # app_state SHA: the newest orchestrate/review the App posted on SHA (success, failure, ...), or none.
-app_state() {
+app_state() { local a; a=$(app_status "$1"); printf '%s\n' "${a%%$'\t'*}"; }
+# app_status SHA: that status as "state<TAB>time" (time empty when none).
+app_status() {
   read_json "repos/$repo/commits/$1/statuses?per_page=100" | jq -r --arg a "$app" \
-    '[.[]? | select(.context == "orchestrate/review" and .creator.login == $a)] | sort_by(.updated_at // .created_at) | last | .state // "none"' 2>/dev/null || echo none
+    '[.[]? | select(.context == "orchestrate/review" and .creator.login == $a)] | sort_by(.updated_at // .created_at) | last
+     | "\(.state // "none")\t\(.updated_at // .created_at // "")"' 2>/dev/null || printf 'none\t\n'
+}
+# answered_at JUDGED: the answered:<time> token pr-ready.sh --answered-threads puts in column 7, or
+# empty. A row with one is READY only because the PR's author answered a thread, and that answer
+# has not been reviewed unless the App's status is newer than it.
+answered_at() { [[ " $1 " =~ \ answered:([^ ]+)\  ]] && printf '%s' "${BASH_REMATCH[1]}" || true; }
+review_covers() { # SHA ANSWERED: the App's status at SHA is success and newer than ANSWERED (empty: any)
+  local a; a=$(app_status "$1")
+  [[ "${a%%$'\t'*}" == success ]] || return 1
+  [[ -z "$2" ]] || [[ "$2" != "?" && "${a#*$'\t'}" > "$2" ]]
 }
 
 # --- 3 settle ------------------------------------------------------------------------------------
@@ -179,11 +207,57 @@ for label in cloud-dispatch cloud-repair cloud-review; do
     journal label-stale "item=$n label=$label idle_h=$age"
   done < <(jq -r '.[] | "\(.number)\t\(.updatedAt)"' <<<"$items" 2>/dev/null)
 done
+# cloud-dispatched: worker-implement swaps cloud-dispatch for it, and a "Part of #N" PR leaves the
+# issue open when it merges, so nothing else ever removes it and the issue is never dispatched
+# again. Its PR is on work/<N>-auto (the implement brief's branch). An open PR keeps the label. A
+# PR there that merged after the issue's latest dispatch clears it (cloud-ready stays: what is left
+# is still to do); one merged before it is the previous round's, and the worker of this round may
+# still be running. With neither, and no open PR naming #N in its body, the label is cleared once
+# the issue is --stale-hours idle (its last update is no earlier than the label).
+dispatched_at() { # N: the latest dispatch of N (the journal, else the label's timeline event), or empty
+  local t=""
+  [[ ! -f "$sdir/journal.tsv" ]] ||
+    t=$(awk -F'\t' -v d="item=$1 label=cloud-dispatch" '$3 == "label" && $4 == d { t = $1 } END { print t }' "$sdir/journal.tsv")
+  [[ -n "$t" ]] || t=$(read_json "repos/$repo/issues/$1/events?per_page=100" | jq -r '[.[]? | select(.event == "labeled"
+    and ((.label.name // "") | IN("cloud-dispatch", "cloud-dispatched"))) | .created_at] | last // empty' 2>/dev/null || true)
+  printf '%s' "$t"
+}
+named_by_open_pr() { # N: an open PR's body names #N (Part of, Closes, Fixes, Refs ...)
+  jq -e --argjson n "$1" 'any(.[]; any(.closingIssuesReferences[]?; .number == $n)
+    or ((.body // "") | test("(^|[^0-9A-Za-z_&])#\($n)([^0-9]|$)")))' <<<"$prs" >/dev/null 2>&1
+}
+cleared=""
+items=$(orch_run gh-issues.sh issues --repo "$repo" --label cloud-dispatched --fields number,labels,updatedAt --limit 100 2>/dev/null || echo '[]')
+while IFS=$'\t' read -r n upd; do
+  [[ "$n" =~ ^[0-9]+$ ]] || continue
+  jq -e --arg b "work/$n-auto" 'any(.[]; .headRefName == $b)' <<<"$prs" >/dev/null 2>&1 && continue
+  merged_prs=$(read_json "repos/$repo/pulls?state=closed&head=${repo%%/*}:work/$n-auto&per_page=10" |
+    jq -c '[.[]? | select(.merged_at != null) | {number, merged_at}]' 2>/dev/null || echo '[]')
+  mp=""
+  if [[ "$merged_prs" != "[]" && -n "$merged_prs" ]]; then
+    since=$(dispatched_at "$n")
+    # The dispatch time unknown: no merge counts (the stale rule below still applies).
+    [[ -z "$since" ]] || mp=$(jq -r --arg t "$since" '[.[] | select(.merged_at > $t) | .number] | first // empty' <<<"$merged_prs" 2>/dev/null || true)
+  fi
+  if [[ "$mp" =~ ^[0-9]+$ ]]; then
+    say "cloud-dispatched on #$n: PR #$mp merged, removed"
+    remove_label "$n" cloud-dispatched
+    journal label-cleared "item=$n label=cloud-dispatched pr=$mp merged"
+  else
+    age=$(( (now - $(jq -rn --arg t "$upd" '$t | fromdateiso8601' 2>/dev/null || echo "$now")) / 3600 ))
+    ((age >= stale_h)) || continue
+    named_by_open_pr "$n" && continue
+    say "stale cloud-dispatched on #$n (${age}h idle, no open PR): removed"
+    remove_label "$n" cloud-dispatched
+    journal label-stale "item=$n label=cloud-dispatched idle_h=$age"
+  fi
+  cleared+="$n "
+done < <(jq -r '.[] | select(any(.labels[]?; .name == "cloud-dispatched")) | "\(.number)\t\(.updatedAt)"' <<<"$items" 2>/dev/null)
 
 # --- 4 merge ---------------------------------------------------------------------------------------
 # Main's state never gates this step (forward-fix.md): the PR's own checks (READY) and its review
 # are the merge gate; a red main is fixed forward by the one lane holding the main-red issue.
-while IFS=$'\t' read -r n verdict head _; do
+while IFS=$'\t' read -r n verdict head _ _ _ judged; do
   ((merged < merge_cap)) || break
   # pr-ready.sh prints the head abbreviated (9 characters). The merge takes the full SHA, so read
   # it from the PR and require it to extend the row's head: a head that moved since is no merge.
@@ -192,7 +266,8 @@ while IFS=$'\t' read -r n verdict head _; do
   full=$(read_json "repos/$repo/pulls/$n" | jq -r '.head.sha // empty' 2>/dev/null || true)
   [[ "$full" =~ ^[0-9a-f]{40}$ && "$full" == "$head"* ]] || continue
   head=$full
-  [[ "$(app_state "$head")" == success ]] || continue
+  # Success at the head, and newer than every answering reply the row's readiness counted.
+  review_covers "$head" "$(answered_at "${judged:-}")" || continue
   [[ "$(orch_run review-ledger.sh latest --repo "$repo" --pr "$n" 2>/dev/null | cut -f3)" == ship ]] || continue
   [[ -z "$(orch_run review-ledger.sh inflight --repo "$repo" --pr "$n" 2>/dev/null)" ]] || continue
   if [[ "$dry" == yes ]]; then say "would app-broker.sh merge --pr $n --sha $head"
@@ -207,13 +282,21 @@ done <<<"$rows"
 # and pr-ready.sh shows a held PR as SKIP. Such a PR, otherwise READY, is exactly what this step
 # must review: skipping it would leave the hold waiting on a review that is never asked for.
 review_held=$(orch_run hold.sh list --repo "$repo" 2>/dev/null | awk -F'\t' '$2 == "review-ship" { print $1 }' || true)
-while IFS=$'\t' read -r n verdict head _ _ detail; do
+while IFS=$'\t' read -r n verdict head _ _ detail judged; do
   ((reviews < review_cap)) || break
   [[ "$head" =~ ^[0-9a-f]{7,40}$ ]] || continue
   if [[ "$verdict" == SKIP && "$detail" == "hold ready-but-skipped"* ]] && grep -qx "$n" <<<"$review_held"; then :
   elif [[ "$verdict" != READY ]]; then continue; fi
   has_label "$n" cloud-review && continue
-  [[ "$(app_state "$head")" == none ]] || continue
+  # No App verdict at the head, or (an answered thread) none newer than the newest answer: a reply
+  # with no push leaves the head's earlier verdict in place, and that answer still needs a review.
+  # A verdict of any kind posted after the answer has judged it: a failure goes to step 6, not to
+  # another review of the same head. An answer with no time (`?`) waits for the host.
+  at=$(answered_at "${judged:-}")
+  st=$(app_status "$head")
+  if [[ "${st%%$'\t'*}" == none ]]; then :
+  elif [[ -n "$at" && "$at" != "?" && ! "${st#*$'\t'}" > "$at" ]]; then :
+  else continue; fi
   add_label "$n" cloud-review
   journal label "item=$n label=cloud-review head=${head:0:9}"
   say "review #$n"
@@ -225,9 +308,12 @@ recent_repair() { # N: a cloud-repair label added in the last hour, per the jour
   [[ -f "$sdir/journal.tsv" ]] || return 1
   awk -F'\t' -v n="item=$1 " -v since="$(orch_iso $((now - 3600)))" '$1 >= since && $3 == "label" && index($4 " ", n) == 1 && $4 ~ /label=cloud-repair/ { f = 1 } END { exit !f }' "$sdir/journal.tsv"
 }
-head_repaired() { # N HEAD: a cloud-repair label was ever journaled for N at HEAD (its first 9 characters)
+# head_repaired N HEAD [threads]: a cloud-repair label was ever journaled for N at HEAD (its first 9
+# characters). A threads repair only answers threads, so it counts for another threads repair alone:
+# a review that finds the answer inadequate still gets its own fix-first repair at that head.
+head_repaired() {
   [[ -f "$sdir/journal.tsv" ]] || return 1
-  awk -F'\t' -v n="item=$1 " -v h="head=${2:0:9}" '$3 == "label" && index($4 " ", n) == 1 && $4 ~ /label=cloud-repair/ && index($4 " ", h " ") { f = 1 } END { exit !f }' "$sdir/journal.tsv"
+  awk -F'\t' -v n="item=$1 " -v h="head=${2:0:9}" -v t="${3:-}" '(t != "" || $4 !~ / kind=threads$/) && $3 == "label" && index($4 " ", n) == 1 && $4 ~ /label=cloud-repair/ && index($4 " ", h " ") { f = 1 } END { exit !f }' "$sdir/journal.tsv"
 }
 # A fix-first verdict is a failing commit status, not a failing check run, and readiness ignores
 # orchestrate/review (#610), so the row alone never shows it: read the App's status at the head
@@ -237,22 +323,64 @@ head_repaired() { # N HEAD: a cloud-repair label was ever journaled for N at HEA
 fix_first_candidate() { # N VERDICT DETAIL
   case "$2" in
     READY | BEHIND | WAIT | BLOCK) return 0 ;;
-    SKIP) [[ "$3" == review:* || "$3" == draft* ]] || { [[ "$3" == hold* ]] && grep -qx "$1" <<<"$review_held"; } ;;
+    SKIP) [[ "${3%% *}" == review:stale || "${3%% *}" == review:fix-first || "$3" == draft* ]] ||
+      { [[ "$3" == hold* ]] && grep -qx "$1" <<<"$review_held"; } ;;
     *) return 1 ;;
   esac
 }
-while IFS=$'\t' read -r n verdict head mergeable _ detail; do
+# A review-flagged PR (SKIP review:stale, review:fix-first) or one held until review-ship by a
+# repair (SKIP hold) shows its exclusion, not its checks: column 7 (pr-ready.sh --judged) keeps
+# what it would be without it. Conflicting or failing there, it needs the repair as much as a BLOCK
+# row does, and a review would never see it READY; it is repaired once per head. A hold the owner
+# set (the hold label, or any other hold-file entry) and the verdicts rethink and fixing are never
+# repaired. A BLOCK row whose only blocker is unresolved review threads is repaired once per head
+# with no review-ship hold: the worker answers the threads, pr-ready.sh --answered-threads then
+# lets the PR go READY, and the review routine judges the answers. A repair in flight
+# (review-ledger.sh inflight) is never doubled. A Dependabot PR is never pushed to: on a conflict
+# it is asked to rebase itself (@dependabot rebase, once per head); anything else waits for the host.
+judged_broken() { # JUDGED: a judged BLOCK with a failing check or a conflict
+  [[ "$1" == "BLOCK "* && " $1 " == *" fail:"* ]] || [[ "$1" == "BLOCK "* && " $1 " == *" conflict "* ]]
+}
+is_dependabot() { jq -e --argjson n "$1" 'any(.[]; .number == $n and ((.headRefName // "") | startswith("dependabot/")))' <<<"$prs" >/dev/null 2>&1; }
+rebase_asked() { # N HEAD: @dependabot rebase was journaled for N at HEAD
+  [[ -f "$sdir/journal.tsv" ]] || return 1
+  awk -F'\t' -v d="item=$1 head=${2:0:9}" '$3 == "dependabot-rebase" && $4 == d { f = 1 } END { exit !f }' "$sdir/journal.tsv"
+}
+while IFS=$'\t' read -r n verdict head mergeable _ detail judged; do
   ((repairs < repair_cap)) || break
   [[ "$n" =~ ^[0-9]+$ ]] || continue
   has_label "$n" cloud-repair && continue
-  if [[ "$verdict" == BLOCK && ("$detail" == *fail:* || "$mergeable" == CONFLICTING) ]]; then :
+  has_label "$n" hold && continue
+  kind=""
+  if [[ "$verdict" == BLOCK && ("$detail" == *fail:* || "$mergeable" == CONFLICTING) ]]; then kind=check
+  elif [[ "$verdict" == SKIP ]] && judged_broken "${judged:-}" &&
+    { [[ "${detail%% *}" == review:stale || "${detail%% *}" == review:fix-first ]] ||
+      { [[ "${detail%% *}" == hold ]] && grep -qx "$n" <<<"$review_held"; }; }; then kind=judged
+  elif [[ "$verdict" == BLOCK && "$detail" =~ ^threads=[1-9][0-9]*$ ]]; then
+    # Not while a review runs: its verdict could be posted after a reply it never read.
+    has_label "$n" cloud-review && continue
+    kind=threads
   elif fix_first_candidate "$n" "$verdict" "$detail" && [[ "$head" =~ ^[0-9a-f]{7,40}$ ]] && ! head_repaired "$n" "$head" &&
-    [[ "$(app_state "$head")" == failure ]]; then :
+    [[ "$(app_state "$head")" == failure ]]; then kind=fix-first
   else continue; fi
+  if is_dependabot "$n"; then
+    if [[ ("$mergeable" == CONFLICTING || " ${judged:-} " == *" conflict "*) && "$head" =~ ^[0-9a-f]{7,40}$ ]] && ! rebase_asked "$n" "$head"; then
+      write api -X POST "repos/$repo/issues/$n/comments" -f body="@dependabot rebase"
+      journal dependabot-rebase "item=$n head=${head:0:9}"
+      say "dependabot rebase #$n"
+    fi
+    continue
+  fi
+  if [[ "$kind" == judged || "$kind" == threads ]]; then
+    if [[ ! "$head" =~ ^[0-9a-f]{7,40}$ ]] || head_repaired "$n" "$head" "${kind#judged}"; then continue; fi
+  fi
+  [[ -z "$(orch_run review-ledger.sh inflight --repo "$repo" --pr "$n" 2>/dev/null)" ]] || continue
   recent_repair "$n" && continue
   add_label "$n" cloud-repair
-  [[ "$dry" == yes ]] || orch_run review-ledger.sh repair --repo "$repo" --pr "$n" --session "label:cloud-repair" >/dev/null 2>&1 || true
-  journal label "item=$n label=cloud-repair head=${head:0:9}"
+  if [[ "$kind" != threads && "$dry" == no ]]; then
+    orch_run review-ledger.sh repair --repo "$repo" --pr "$n" --session "label:cloud-repair" >/dev/null 2>&1 || true
+  fi
+  journal label "item=$n label=cloud-repair head=${head:0:9}${kind:+ kind=$kind}"
   say "repair #$n"
   repairs=$((repairs + 1))
 done <<<"$rows"
@@ -260,6 +388,9 @@ done <<<"$rows"
 # --- 7 dispatch ------------------------------------------------------------------------------------
 live=$(jq '[.[] | select(any(.labels[]?; .name == "cloud-repair" or .name == "cloud-review"))] | length' <<<"$prs")
 issues=$(orch_run gh-issues.sh issues --repo "$repo" --limit 300 --fields number,labels 2>/dev/null) || issues='[]'
+# The cloud-dispatched labels step 3 removed count as gone, even where the list still shows them.
+issues=$(jq -c --arg c "$cleared" '($c | split(" ") | map(select(. != "") | tonumber)) as $c
+  | map(if (.number as $n | $c | index($n)) then .labels |= map(select(.name != "cloud-dispatched")) else . end)' <<<"$issues" 2>/dev/null) || issues='[]'
 live=$((live + $(jq '[.[] | select(any(.labels[]?; .name == "cloud-dispatch" or .name == "cloud-dispatched"))] | length' <<<"$issues")))
 closed_by=$(jq -r '[.[] | .closingIssuesReferences[]?.number] | unique | .[]' <<<"$prs")
 while read -r n; do
