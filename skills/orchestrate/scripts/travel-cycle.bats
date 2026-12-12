@@ -546,3 +546,30 @@ unrouted() { # N [LABEL]...: an open issue with these labels and no route
   grep -qx "app-broker.sh merge --repo o/r --pr 5 --sha $H40" "$FX/calls"
   [ "$(calls 'labels[]=cloud-review')" -eq 0 ]
 }
+
+@test "a failure newer than the answer is a fix-first, not another review; an answer with no time asks none" {
+  printf '5\tREADY\t%s\tMERGEABLE\t3\t-\tanswered:2026-11-21T02:00:00Z\n6\tSKIP\t%s\tMERGEABLE\t3\thold ready-but-skipped\tREADY answered:2026-11-21T02:00:00Z\n7\tREADY\t%s\tMERGEABLE\t3\t-\tanswered:?\n' \
+    "${H40:0:9}" "${B40:0:9}" "${C40:0:9}" >"$FX/rows"
+  printf '6\treview-ship\n' >"$FX/holds"
+  for s in "${H40:0:9}" "${B40:0:9}"; do
+    jq -n '[{context: "orchestrate/review", state: "failure", creator: {login: "waaagh-bot[bot]"}, updated_at: "2026-11-21T03:00:00Z"}]' >"$FX/statuses-$s.json"
+  done
+  jq -n --arg s "$C40" '{head: {sha: $s}}' >"$FX/pull-7.json"
+  app_status "$C40" success; app_status "${C40:0:9}" success
+  printf 'x\t7\tship\t%s\t-\n' "$C40" >"$FX/ledger-7"
+  pr 5; pr 6; pr 7
+  run cyc
+  [ "$status" -eq 0 ]
+  [ "$(calls 'labels[]=cloud-review')" -eq 0 ]
+  grep -qxF 'gh api -X POST repos/o/r/issues/5/labels -f labels[]=cloud-repair' "$FX/calls"
+  [ "$(calls 'app-broker.sh merge')" -eq 0 ]
+}
+
+@test "no threads repair while a review is running on the PR" {
+  printf '90\tBLOCK\t%s\tMERGEABLE\t3\tthreads=1\n' "${H40:0:9}" >"$FX/rows"
+  pr 90 cloud-review
+  jq '.[0].updatedAt = "2026-11-20T23:50:00Z"' "$FX/prs.json" >"$FX/p" && mv "$FX/p" "$FX/prs.json"
+  run cyc --stale-hours 999999
+  [ "$status" -eq 0 ]
+  [ "$(calls 'labels[]=cloud-repair')" -eq 0 ]
+}

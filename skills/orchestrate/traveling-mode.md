@@ -284,8 +284,10 @@ on its next pass (`check`, or a read of the PR): on `absent`, send it again.
      thread the author's account started never counts, whoever replies. The PR goes READY and to
      worker-review, which judges each answer: an inadequate one is fix-first. Such a PR merges
      only on an App `orchestrate/review` success newer than the newest answer (pr-ready.sh's
-     `answered:<time>`, column 7); an older success, say from before a reply that pushed nothing,
-     sends it to review again.
+     `answered:<time>`, column 7); an older verdict, say from before a reply that pushed nothing,
+     sends it to review again, and a newer failure is a fix-first like any other. No threads
+     repair starts while `cloud-review` is on the PR, and the reviewer reads the threads again
+     just before it posts, so a status newer than an answer has judged that answer.
 
    A PR with a repair in flight (`review-ledger.sh inflight`) gets no second one. A Dependabot
    PR is never pushed to: on a conflict the pass comments `@dependabot rebase`, once per head; a

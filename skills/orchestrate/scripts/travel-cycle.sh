@@ -303,11 +303,13 @@ while IFS=$'\t' read -r n verdict head _ _ detail judged; do
   elif [[ "$verdict" != READY ]]; then continue; fi
   has_label "$n" cloud-review && continue
   # No App verdict at the head, or (an answered thread) none newer than the newest answer: a reply
-  # with no push leaves the head's earlier success in place, and that answer still needs a review.
+  # with no push leaves the head's earlier verdict in place, and that answer still needs a review.
+  # A verdict of any kind posted after the answer has judged it: a failure goes to step 6, not to
+  # another review of the same head. An answer with no time (`?`) waits for the host.
   at=$(answered_at "${judged:-}")
   st=$(app_status "$head")
   if [[ "${st%%$'\t'*}" == none ]]; then :
-  elif [[ -n "$at" ]] && ! review_covers "$head" "$at"; then :
+  elif [[ -n "$at" && "$at" != "?" && ! "${st#*$'\t'}" > "$at" ]]; then :
   else continue; fi
   add_label "$n" cloud-review
   journal label "item=$n label=cloud-review head=${head:0:9}"
@@ -365,7 +367,10 @@ while IFS=$'\t' read -r n verdict head mergeable _ detail judged; do
   elif [[ "$verdict" == SKIP ]] && judged_broken "${judged:-}" &&
     { [[ "${detail%% *}" == review:stale || "${detail%% *}" == review:fix-first ]] ||
       { [[ "${detail%% *}" == hold ]] && grep -qx "$n" <<<"$review_held"; }; }; then kind=judged
-  elif [[ "$verdict" == BLOCK && "$detail" =~ ^threads=[1-9][0-9]*$ ]]; then kind=threads
+  elif [[ "$verdict" == BLOCK && "$detail" =~ ^threads=[1-9][0-9]*$ ]]; then
+    # Not while a review runs: its verdict could be posted after a reply it never read.
+    has_label "$n" cloud-review && continue
+    kind=threads
   elif fix_first_candidate "$n" "$verdict" "$detail" && [[ "$head" =~ ^[0-9a-f]{7,40}$ ]] && ! head_repaired "$n" "$head" &&
     [[ "$(app_state "$head")" == failure ]]; then kind=fix-first
   else continue; fi
