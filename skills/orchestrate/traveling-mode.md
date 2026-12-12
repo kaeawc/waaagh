@@ -312,10 +312,15 @@ unrouted backlog (#672). The orchestrator notices; worker-triage, where judgment
   a need.
 - **Request.** It lists the oldest unrouted open issues, at most `--route-cap` (10): no route label
   (`cloud-ready`, `needs-local:*`, `hive-ready`), no skip label (`issue-route.sh`'s defaults), not
-  excluded by the owner, not `main-red`. One open `route-request` issue carries the batch: filed
+  excluded by the owner, not `main-red`, not claimed (assigned, a worker label, `hold`, or named by
+  an open PR), and opened by the owner, the App or `github-actions[bot]`: a stranger's issue on a
+  public repository waits for the host. An issue in a request of the last `--route-again-hours`
+  (72) is left out too, so issues triage leaves unrouted cannot fill every batch. One open `route-request` issue carries the batch: filed
   with `cloud-triage` the first time, then a comment with the next batch and `cloud-triage` again.
-  No new request while it still carries `cloud-triage`, or within `--route-hours` (6) of the last
-  (journal `route-request`). Nothing unrouted: no request.
+  No new request within `--route-hours` (6) of the last (journal `route-request`). If
+  `cloud-triage` is still on it after that, the run failed: the pass takes the label off and adds
+  it again with the next batch. A request GitHub refused is not journaled, so the next pass tries
+  again. Nothing unrouted: no request.
 - **Routing.** worker-triage routes each listed issue with `issue-route.sh set` by the router's
   rules: `cloud-ready` for code-only work, `needs-local:<type>` with the local-work comment
   otherwise; done or needs-decision issues stay unrouted. It comments the outcome on the request
@@ -323,7 +328,9 @@ unrouted backlog (#672). The orchestrator notices; worker-triage, where judgment
 - **The owner's exclusion.** An issue labelled `route:parked`, or carrying any label listed in the
   state directory's `route-exclude` file (one label per line, `#` comments; in the store,
   `<owner>__<repo>/route-exclude`), is never routed: the request leaves it out, worker-triage
-  skips it, and `issue-route.sh` (status and `set`) treats it as skipped, locally too. Park a p3
+  skips it, and `issue-route.sh` (status and `set`) treats it as skipped. worker-triage's session
+  has no store, so there `issue-route.sh` knows only `route:parked` and the request's text carries
+  the file's labels. Label case does not matter. Park a p3
   backlog with one line, `p3`.
 
 Pace every call with `gh-budget.sh`, using the cloud identity's own quota. On exit 75, skip the

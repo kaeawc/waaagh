@@ -67,7 +67,8 @@ skip+=(route:parked)
 if [[ -s "$state/route-exclude" ]]; then
   while IFS= read -r l; do skip+=("$l"); done < <(sed -E 's/#.*//; s/^[[:space:]]+//; s/[[:space:]]+$//' "$state/route-exclude" | awk 'NF')
 fi
-skip_json=$(printf '%s\n' "${skip[@]}" | jq -R . | jq -sc .)
+# GitHub label names ignore case, so skip labels are compared in lower case.
+skip_json=$(printf '%s\n' "${skip[@]}" | jq -R ascii_downcase | jq -sc .)
 log_action() { printf '%s\t%s\n' "$(orch_iso "$(orch_now)")" "$*" >>"$state/route-actions.log"; }
 is_route='def is_route: . == "cloud-ready" or startswith("needs-local:");'
 
@@ -93,7 +94,7 @@ case "$cmd" in
     known=$(schema | cut -f1 | jq -R . | jq -sc .)
     jq -r --argjson skip "$skip_json" --argjson known "$known" --argjson limit "$limit" "$is_route"'
       [.[] | {number, title, l: [.labels[].name]} | .r = [.l[] | select(is_route)]
-       | .skipped = (any(.l[]; . as $x | $skip | index($x)))] as $all
+       | .skipped = (any(.l[]; ascii_downcase as $x | $skip | index($x)))] as $all
       | ($all | map(select(.skipped | not))) as $act
       | ([$known[], ($act[].r[])] | reduce .[] as $x ([]; if index([$x]) then . else . + [$x] end)) as $routes
       | ($routes[] as $r | ["count", $r, ([$act[] | select(.r | index([$r]))] | length)]),
@@ -138,13 +139,14 @@ case "$cmd" in
       *) refuse "route must be cloud-ready or needs-local:<type>, not $route" ;;
     esac
     api=$(orch_gh_api issue-route.sh) || exit 2
-    # rest_view: the same shape as `gh issue view --json state,labels,comments`, over REST (the
-    # first 100 comments; the route marker is posted once, early).
+    # rest_view: the same shape as `gh issue view --json state,labels,comments`, over REST (every
+    # page of comments: a marker just posted is on the last one).
     rest_view() {
       local i c
       i=$(orch_read_retry 3 gh api "repos/$repo/issues/$issue") || return 1
-      c=$(orch_read_retry 3 gh api "repos/$repo/issues/$issue/comments?per_page=100") || return 1
-      jq -c --argjson c "$c" '{state: (.state | ascii_upcase), labels: [.labels[]? | {name}], comments: [$c[]? | {body}]}' <<<"$i"
+      c=$(orch_read_retry 3 gh api "repos/$repo/issues/$issue/comments?per_page=100" --paginate) || return 1
+      # One array per page, through a file: a long discussion does not fit in an argument.
+      jq -c --slurpfile c <(printf '%s\n' "$c") '{state: (.state | ascii_upcase), labels: [.labels[]? | {name}], comments: [$c[][]? | {body}]}' <<<"$i"
     }
     view() {
       if [[ "$api" == rest ]]; then rest_view; return; fi
@@ -153,7 +155,7 @@ case "$cmd" in
     marker="<!-- waaagh:route issue=$issue route=$route -->"
     info=$(view) || { echo "unverified: issue $issue could not be read"; exit 9; }
     [[ "$(jq -r .state <<<"$info")" == OPEN ]] || refuse "issue $issue is not open"
-    hit=$(jq -r --argjson skip "$skip_json" '[.labels[].name | select(. as $x | $skip | index($x))] | first // ""' <<<"$info")
+    hit=$(jq -r --argjson skip "$skip_json" '[.labels[].name | select(ascii_downcase as $x | $skip | index($x))] | first // ""' <<<"$info")
     [[ -z "$hit" ]] || refuse "issue $issue is labelled $hit"
     others=()
     while IFS= read -r l; do if [[ -n "$l" ]]; then others+=("$l"); fi; done < <(jq -r --arg r "$route" "$is_route"'

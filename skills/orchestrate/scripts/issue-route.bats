@@ -45,7 +45,8 @@ case "$1 $2" in
   "api repos/o/r/issues/"*)
     # REST reads (issue-route.sh set with ORCHESTRATE_GH_API=rest): the issue, then its comments.
     case "$2" in
-      */comments*) view | jq -c '[.comments[] | {body, user: {login: "o"}}]' ;;
+      */comments*) [ ! -f "$FX/page1" ] || cat "$FX/page1"   # --paginate: one array per page
+        view | jq -c '[.comments[] | {body, user: {login: "o"}}]' ;;
       *) view | jq -c '{state: (.state | ascii_downcase), labels: [.labels[] | . + {color: "ededed"}]}' ;;
     esac ;;
   *) echo "unexpected gh call: $*" >&2; exit 9 ;;
@@ -228,4 +229,23 @@ JSON
   grep -qF 'the question, the options, and your recommendation' "$R/roles/router.md"
   grep -qF '`router.md`' "$R/roles/README.md"
   grep -qF '`issue-route.sh`' "$ROOT/README.md"
+}
+
+@test "set over REST reads every comment page, so a marker past the first is found and posted once" {
+  export ORCHESTRATE_GH_API=rest
+  jq -n '[range(100) | {body: "c\(.)", user: {login: "o"}}]' >"$FX/page1"
+  run ir set --issue 7 --route needs-local:research --what "measure startup" --requires "a quiet host"
+  [ "$status" -eq 0 ]
+  run ir set --issue 7 --route needs-local:research --what "measure startup" --requires "a quiet host"
+  [ "$status" -eq 0 ]
+  [ "$output" = "unchanged 7 needs-local:research" ]
+  grep -q 'comments?per_page=100 --paginate' "$FX/calls"
+  [ "$(grep -c -- '-X POST repos/o/r/issues/7/comments' "$FX/calls")" -eq 1 ]
+}
+
+@test "skip labels ignore case, as GitHub label names do" {
+  echo 'Route:Parked' >"$FX/labels"
+  run ir set --issue 7 --route cloud-ready
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"labelled Route:Parked"* ]]
 }

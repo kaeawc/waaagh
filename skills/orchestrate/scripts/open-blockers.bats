@@ -117,7 +117,7 @@ comment() { # login body
   [ "${lines[1]}" = "61 BLOCKED by #71" ]
   [ "${lines[2]}" = "62 clear" ]
   [ "${lines[3]}" = "63 clear" ]
-  ! grep -q '^api repos/o/r/issues/72$' "$FX/calls"
+  run ! grep -q '^api repos/o/r/issues/72$' "$FX/calls"
   # The owner match ignores case; an unreadable comment list is unreadable, not clear.
   comment O 'blocked by #70' | jq -s . >"$FX/comments-62.json"
   echo 500 >"$FX/comments-63.json"
@@ -191,4 +191,14 @@ JSON
   grep -qF 'open-blockers.sh' "$R/SKILL.md"
   grep -qF -- '--drop-blocked' "$R/roles/hygiene-bot.md"
   grep -qF '`open-blockers.sh`' "$ROOT/README.md"
+}
+
+@test "a quoted blocker, or one the text says is gone, does not block" {
+  issue 80 open $'No longer blocked by #85\n> Blocked by #85\nNot blocked by #85'
+  issue 81 open 'Was blocked by #85, now blocked by #86'
+  issue 85 open; issue 86 open
+  run ob 80 81
+  [ "$status" -eq 3 ]
+  [ "${lines[0]}" = "80 clear" ]
+  [ "${lines[1]}" = "81 BLOCKED by #86" ]
 }

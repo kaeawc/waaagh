@@ -395,7 +395,7 @@ ready_issues() { # FIRST LAST: cloud-ready issues FIRST..LAST, appended to the i
 unrouted() { # N [LABEL]...: an open issue with these labels and no route
   local n=$1; shift
   [ -f "$FX/issues.json" ] || echo '[]' >"$FX/issues.json"
-  jq --argjson n "$n" '. + [{number: $n, labels: ($ARGS.positional | map({name: .}))}]' --args "$@" <"$FX/issues.json" >"$FX/i" && mv "$FX/i" "$FX/issues.json"
+  jq --argjson n "$n" '. + [{number: $n, author: {login: "me"}, assignees: [], labels: ($ARGS.positional | map({name: .}))}]' --args "$@" <"$FX/issues.json" >"$FX/i" && mv "$FX/i" "$FX/issues.json"
 }
 
 @test "route: low cloud-ready supply files one route-request for worker-triage with the oldest unrouted issues (#672)" {
@@ -434,15 +434,16 @@ unrouted() { # N [LABEL]...: an open issue with these labels and no route
 }
 
 @test "route: an issue the owner excluded (route:parked, <state dir>/route-exclude) is never in a request" {
-  unrouted 40 route:parked; unrouted 41 lint-parity p3; unrouted 42 P3; unrouted 43 lint-parity
+  unrouted 40 route:parked; unrouted 41 lint-parity p3; unrouted 42 P3; unrouted 44; unrouted 43 lint-parity
   mkdir -p "$T/store/o__r"
   printf '# the parked p3 backlog\np3\n' >"$T/store/o__r/route-exclude"
   run cyc --route-cap 5
   [ "$status" -eq 0 ]
-  [[ "$output" == *"route-request issue #77 supply=0 batch=42,43"* ]]
-  grep -q 'never route an issue carrying one): .*route:parked, main-red, route-request, p3\.' "$FX/calls"
+  [[ "$output" == *"route-request issue #77 supply=0 batch=43,44"* ]]
+  grep -q 'never route an issue carrying one): .*route:parked, main-red, route-request, .*, p3\.' "$FX/calls"
   # Everything excluded or routed: no request at all.
-  printf 'p3\nP3\nlint-parity\n' >"$T/store/o__r/route-exclude"; : >"$FX/calls"
+  unrouted 45 p3; jq 'map(select(.number != 44))' "$FX/issues.json" >"$FX/i" && mv "$FX/i" "$FX/issues.json"
+  printf 'p3\nlint-parity\n' >"$T/store/o__r/route-exclude"; : >"$FX/calls"
   run cyc
   [[ "$output" == *"route supply=0: nothing unrouted to route"* ]]
   [ "$(calls 'issues -f title=')" -eq 0 ]
@@ -572,4 +573,48 @@ unrouted() { # N [LABEL]...: an open issue with these labels and no route
   run cyc --stale-hours 999999
   [ "$status" -eq 0 ]
   [ "$(calls 'labels[]=cloud-repair')" -eq 0 ]
+}
+
+set_issue() { jq "(.[] | select(.number == $1)) |= ($2)" "$FX/issues.json" >"$FX/i" && mv "$FX/i" "$FX/issues.json"; }
+
+@test "route: a request whose triage run failed is started again with the next batch, never the same one" {
+  for n in 40 41 42; do unrouted "$n"; done
+  run cyc --route-cap 2
+  [[ "$output" == *"route-request issue #77 supply=0 batch=40,41"* ]]
+  unrouted 77 route-request cloud-triage   # the label never came off
+  export ORCHESTRATE_NOW=$((ORCHESTRATE_NOW + 7 * 3600)); : >"$FX/calls"
+  run cyc --route-cap 2
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"route-request issue #77 supply=0 batch=42"* ]]
+  del=$(grep -nF 'gh api -X DELETE repos/o/r/issues/77/labels/cloud-triage' "$FX/calls" | cut -d: -f1)
+  add=$(grep -nF 'gh api -X POST repos/o/r/issues/77/labels -f labels[]=cloud-triage' "$FX/calls" | cut -d: -f1)
+  [ "$del" -lt "$add" ]
+  # Past --route-again-hours the first ones, still unrouted, are asked for again.
+  export ORCHESTRATE_NOW=$((ORCHESTRATE_NOW + 73 * 3600))
+  run cyc --route-cap 2
+  [[ "$output" == *"batch=40,41"* ]]
+}
+
+@test "route: strangers' issues and claimed ones are never in a request" {
+  for n in 40 41 42 43 44 45 46 47; do unrouted "$n"; done
+  set_issue 40 '.author.login = "stranger"'
+  set_issue 41 '.assignees = [{login: "me"}]'
+  set_issue 42 '.labels = [{name: "hold"}]'
+  set_issue 43 '.labels = [{name: "cloud-dispatched"}]'
+  set_issue 44 'del(.author)'
+  set_issue 47 '.author.login = "app/github-actions"'
+  pr 90 "" work/90-x "Part of #45"
+  run cyc
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"route-request issue #77 supply=0 batch=46,47"* ]]
+}
+
+@test "route: a request GitHub refuses is not journaled, so the next pass asks again" {
+  unrouted 40
+  printf '#!/usr/bin/env bash\necho "gh $*" >>"$FX/calls"\nexit 1\n' >"$T/bin/gh"
+  run cyc
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"the request could not be posted"* ]]
+  git -C "$T/store" pull -q --ff-only
+  ! grep -q route-request "$T/store/o__r/journal.tsv"
 }

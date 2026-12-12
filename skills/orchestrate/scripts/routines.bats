@@ -174,7 +174,7 @@ ENV=env_0123abc
   [[ "$output" == *"have cloud-ready"*"would create cloud-dispatch"*"have cloud-review"* ]]
   [ -z "$(grep -- "-X POST" "$FX/calls" 2>/dev/null)" ]
   run rt labels --repo o/r --apply
-  [ "$(grep -c -- '-X POST' "$FX/calls")" -eq 6 ]
+  [ "$(grep -c -- '-X POST' "$FX/calls")" -eq 8 ]
   grep -q 'api -X POST repos/o/r/labels -f name=cloud-dispatched' "$FX/calls"
   grep -vq 'label list' "$FX/calls"
   touch "$FX/labels-two-pages"
