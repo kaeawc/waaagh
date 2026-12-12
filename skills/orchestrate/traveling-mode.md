@@ -98,7 +98,14 @@ How the lease works:
 
 - A run takes it when the holder is `none` or the lease has expired. It commits that change and
   pushes it, and the push must fast-forward.
-- If the push is rejected, another writer exists. Stop without acting.
+- Every repository's runs push to the same branch, so a rejected push is usually another
+  repository's. `travel-store.sh` then takes the new history and redoes its command from the start,
+  a few times with a random wait between. If another run took this repository's lease meanwhile,
+  that is `skipped=lease-held`. If the retries run out, or the push fails for another reason, the
+  pass stops without acting (`skipped=store-unwritable`).
+- A pass commits its journal rows locally and pushes them with the release. If another repository
+  pushed meanwhile, those unpushed commits are rebased first; pushed history never changes.
+- The summary line ends in `store=…` when a write was lost, such as `store=lease-not-released`.
 - A run renews the lease before any step that might outlast it, and releases it (`holder=none`)
   as its last push.
 - The expiry is longer than one run (90 minutes for an hourly routine), so a crashed run frees

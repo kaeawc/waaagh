@@ -60,6 +60,26 @@ calls() { [ -f "$FX/calls" ] || { echo 0; return; }; grep -cF -- "$1" "$FX/calls
   [ "$(calls main-health)" -eq 0 ]
 }
 
+@test "another repository's push during the pass costs nothing; a lease that stays held is reported" {
+  git clone -q "$T/store.git" "$T/other" 2>/dev/null
+  # The push lands in the middle of the pass, after the lease is taken.
+  stub main-health.sh '"$REAL/travel-store.sh" journal --actor x --action n --push --store "$OTHER" --repo o/other >/dev/null'
+  REAL="$SCRIPTS" OTHER="$T/other" run cyc
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"pass merged=0 "*"main=green" ]]
+  [[ "$(git -C "$T/store.git" show main:o__r/LEASE)" == "holder=none "* ]]
+  [[ "$(git -C "$T/store.git" show main:o__r/journal.tsv)" == *$'\tpass\t'* ]]
+  # The store stops taking pushes after the lease: the summary says the lease is still held.
+  git -C "$T/store.git" config core.hooksPath "$T/store.git/hooks"   # test_helper turns hooks off
+  stub main-health.sh 'printf "#!/bin/sh\nexit 1\n" >"$BARE/hooks/pre-receive"; chmod +x "$BARE/hooks/pre-receive"'
+  BARE="$T/store.git" run cyc
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"pass merged=0 "*"main=green store=lease-not-released" ]]
+  # And a lease that cannot be taken says why.
+  run cyc --holder cloud-run:1
+  [[ "$output" == *"push failed"*"skipped=store-unwritable" ]]
+}
+
 @test "merge: only READY, App success at the head, ledger ship, no repair, not held; then the lease is released" {
   # pr-ready.sh prints heads abbreviated to 9 characters; the merge reads the full SHA from the PR.
   printf '5\tREADY\t%s\tMERGEABLE\t3\t-\n6\tREADY\t%s\tMERGEABLE\t3\t-\n7\tREADY\t%s\tMERGEABLE\t3\t-\n' "${H40:0:9}" "${B40:0:9}" "${C40:0:9}" >"$FX/rows"

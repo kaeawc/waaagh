@@ -12,8 +12,7 @@
 #                            take the lease when it is free (holder=none), expired, or already H's:
 #                            write `holder=H expires=<now+ttl> since=<iso>` (ttl default 5400),
 #                            journal it, commit and push. Exit 4 when another holder's lease is
-#                            unexpired; exit 3 when the push is rejected (another writer pushed
-#                            first: the local commit is dropped and nothing was taken)
+#                            unexpired; exit 3 when it could not be pushed (nothing was taken)
 #   lease renew --holder H [--ttl SECONDS]   extend H's own lease (exit 4 if H does not hold it)
 #   lease release --holder H                 write holder=none if H holds it, journal, push
 #   journal --actor A --action X [--detail TEXT] [--push]
@@ -21,10 +20,13 @@
 #   push                     commit any pending change under the repository's folder and push
 #   scan [DIR]               look for anything that resembles a credential under DIR (default the
 #                            repository's folder); print each hit as `path:line: <kind>`, exit 3 on any
-# Every command first fast-forwards the checkout from its remote (`git pull --ff-only`); a checkout
-# that cannot fast-forward is exit 3. --store defaults to $ORCHESTRATE_STATE_DIR; the remote is
+# Every command first brings the checkout up to its remote: a fast-forward, or, when it has commits
+# not pushed yet (journal rows of a pass under way) and another repository's run pushed meanwhile,
+# a rebase of those commits. Only a real conflict is exit 3. A push another writer beat is tried
+# again on the new history, up to ORCHESTRATE_STORE_TRIES times (default 8): the command is redone
+# from the start, so a lease another holder took meanwhile is exit 4, never overwritten. --store defaults to $ORCHESTRATE_STATE_DIR; the remote is
 # origin, the branch the checkout's current one. Times: ORCHESTRATE_NOW (tests), else the clock.
-# Exit: 0 | 3 the store could not be synced, the push was rejected, or scan found a secret |
+# Exit: 0 | 3 the store could not be synced, the push failed or kept losing the race, or scan found a secret |
 #   4 the lease is held by another holder (take) or not by this one (renew, release) | 2 usage
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
@@ -69,8 +71,21 @@ g() { git -C "$store" "$@"; }
 now=$(orch_now)
 iso=$(orch_iso "$now")
 branch=$(g rev-parse --abbrev-ref HEAD)
+tries=${ORCHESTRATE_STORE_TRIES:-8} out="" push_err=""
+[[ "$tries" =~ ^[1-9][0-9]*$ ]] || { echo "travel-store.sh: bad ORCHESTRATE_STORE_TRIES: $tries" >&2; exit 2; }
+
+# local_rules: this checkout's own git rules, never committed. Both sides' rows are kept when two
+# writers append to a journal, and _lib.sh's .author cache is not an untracked file (a cloud
+# session's stop hook asks the agent to commit those).
+local_rules() {
+  local info="$store/.git/info"
+  mkdir -p "$info"
+  grep -qxF '*/journal.tsv merge=union' "$info/attributes" 2>/dev/null || echo '*/journal.tsv merge=union' >>"$info/attributes"
+  grep -qxF '/.author*' "$info/exclude" 2>/dev/null || echo '/.author*' >>"$info/exclude"
+}
 
 sync() {
+  local_rules
   if g remote get-url origin >/dev/null 2>&1; then
     orch_git_net -C "$store" fetch -q origin "$branch" || { echo "travel-store.sh: cannot fetch the store" >&2; exit 3; }
     if g rev-parse -q --verify "origin/$branch" >/dev/null; then
@@ -80,7 +95,11 @@ sync() {
         if [[ "$(g rev-parse --is-shallow-repository 2>/dev/null)" != true ]] \
           || ! orch_git_net -C "$store" fetch -q --unshallow origin "$branch" 2>/dev/null \
           || ! g merge -q --ff-only "origin/$branch" 2>/dev/null; then
-          echo "travel-store.sh: the store checkout cannot fast-forward to origin/$branch; fix it by hand" >&2; exit 3
+          commit "state for $repo"
+          if ! g rebase -q "origin/$branch" >/dev/null 2>&1; then
+            g rebase --abort >/dev/null 2>&1 || true
+            echo "travel-store.sh: the store checkout cannot fast-forward to origin/$branch, and its unpushed commits conflict; fix it by hand" >&2; exit 3
+          fi
         fi
       fi
     fi
@@ -88,17 +107,22 @@ sync() {
   mkdir -p "$dir"
 }
 # commit MSG: commit the repository's folder if it changed.
-commit() { g add -A -- "$ns"; g diff --cached --quiet || g commit -q -m "$1" -- "$ns"; }
-# publish: push without force. A rejected push drops this run's commits and is exit 3.
+commit() { [[ -d "$dir" ]] || return 0; g add -A -- "$ns"; g diff --cached --quiet || g commit -q -m "$1" -- "$ns"; }
+# publish: push without force. 0 landed | 1 another writer pushed first | 2 any other failure
+# (push_err says which). Nothing is undone here.
 publish() {
   g remote get-url origin >/dev/null 2>&1 || return 0
-  if ! orch_git_net -C "$store" push -q origin "HEAD:$branch" 2>/dev/null; then
-    orch_git_net -C "$store" fetch -q origin "$branch" 2>/dev/null || true
-    g reset -q --hard "origin/$branch" 2>/dev/null || true
-    echo "travel-store.sh: push rejected: another writer pushed first; nothing was changed" >&2
-    exit 3
-  fi
+  push_err=$(orch_git_net -C "$store" push -q origin "HEAD:$branch" 2>&1 >/dev/null) && return 0
+  orch_git_net -C "$store" fetch -q origin "$branch" 2>/dev/null || return 2
+  # The remote may have taken the push and the answer been lost.
+  ! g merge-base --is-ancestor HEAD "origin/$branch" 2>/dev/null || return 0
+  g merge-base --is-ancestor "origin/$branch" HEAD 2>/dev/null || return 1
+  # Two pushes at the same instant: the loser can fail on the ref lock before the winner shows.
+  ! grep -qE 'cannot lock ref|failed to update ref|fetch first|non-fast-forward' <<<"$push_err" || return 1
+  return 2
 }
+# backoff N: a random wait after the Nth lost race, up to 0.4 s, 0.8 s, 1.6 s ... so racing writers spread out.
+backoff() { local ms=$((RANDOM % (400 << ($1 < 6 ? $1 - 1 : 5)))); sleep "$((ms / 1000)).$(printf '%03d' $((ms % 1000)))"; }
 journal_row() { printf '%s\t%s\t%s\t%s\n' "$iso" "$1" "$2" "$3" >>"$dir/journal.tsv"; }
 read_lease() { # sets cur_holder cur_expires
   local line
@@ -121,46 +145,76 @@ if [[ "$cmd" == scan ]]; then
   exit 3
 fi
 
-sync
-case "$cmd" in
-  mode) m=$(cat "$dir/MODE" 2>/dev/null || true); [[ "$m" == traveling ]] && echo traveling || echo local ;;
-  set-mode)
-    echo "$mode_arg" >"$dir/MODE"
-    journal_row host mode "$mode_arg"
-    commit "MODE=$mode_arg for $repo"
-    publish
-    echo "mode $mode_arg" ;;
-  journal)
-    journal_row "$actor" "$action" "$detail"
-    commit "journal: $actor $action"
-    [[ "$push" == no ]] || publish
-    echo "journaled" ;;
-  push) commit "state for $repo"; publish; echo "pushed" ;;
-  lease)
-    read_lease
-    case "$sub" in
-      show) echo "holder=$cur_holder expires=$cur_expires since=$(sed -nE 's/.*since=([^ ]*).*/\1/p' "$dir/LEASE" 2>/dev/null || echo -)" ;;
-      take)
+# apply: make this command's change on the checkout as it is now and commit it. Run again from the
+# start after a lost race, so a lease is always judged on the LEASE the other writer left.
+apply() {
+  case "$cmd" in
+    push) commit "state for $repo"; out=pushed ;;
+    set-mode)
+      echo "$mode_arg" >"$dir/MODE"
+      journal_row host mode "$mode_arg"
+      commit "MODE=$mode_arg for $repo"
+      out="mode $mode_arg" ;;
+    journal)
+      journal_row "$actor" "$action" "$detail"
+      commit "journal: $actor $action"
+      out=journaled ;;
+    lease)
+      read_lease
+      if [[ "$sub" == take ]]; then
         if [[ "$cur_holder" != none && "$cur_holder" != "$holder" ]] && ((cur_expires > now)); then
           echo "held by $cur_holder until $(orch_iso "$cur_expires")" >&2; exit 4
         fi
-        write_lease "$holder" $((now + ttl))
-        journal_row "$holder" lease-take "from=$cur_holder expired=$((cur_expires <= now ? 1 : 0))"
-        commit "lease: $holder takes $repo"
-        publish
-        echo "taken by $holder until $(orch_iso $((now + ttl)))" ;;
-      renew)
-        [[ "$cur_holder" == "$holder" ]] || { echo "not held by $holder (holder=$cur_holder)" >&2; exit 4; }
-        write_lease "$holder" $((now + ttl))
-        commit "lease: $holder renews $repo"
-        publish
-        echo "renewed by $holder until $(orch_iso $((now + ttl)))" ;;
-      release)
-        [[ "$cur_holder" == "$holder" ]] || { echo "not held by $holder (holder=$cur_holder)" >&2; exit 4; }
-        write_lease none 0
-        journal_row "$holder" lease-release ""
-        commit "lease: $holder releases $repo"
-        publish
-        echo "released" ;;
-    esac ;;
+      elif [[ "$cur_holder" != "$holder" ]]; then
+        echo "not held by $holder (holder=$cur_holder)" >&2; exit 4
+      fi
+      case "$sub" in
+        take)
+          write_lease "$holder" $((now + ttl))
+          journal_row "$holder" lease-take "from=$cur_holder expired=$((cur_expires <= now ? 1 : 0))"
+          commit "lease: $holder takes $repo"
+          out="taken by $holder until $(orch_iso $((now + ttl)))" ;;
+        renew)
+          write_lease "$holder" $((now + ttl))
+          commit "lease: $holder renews $repo"
+          out="renewed by $holder until $(orch_iso $((now + ttl)))" ;;
+        release)
+          write_lease none 0
+          journal_row "$holder" lease-release ""
+          commit "lease: $holder releases $repo"
+          out=released ;;
+      esac ;;
+  esac
+}
+# store_write: apply and publish, again on the newest history each time another writer wins. A
+# command that fails takes back its own commit; earlier unpushed commits stay for the next one.
+store_write() {
+  local base rc try=1
+  commit "state for $repo"
+  while :; do
+    base=$(g rev-parse HEAD)
+    apply
+    rc=0; publish || rc=$?
+    ((rc != 0)) || return 0
+    g reset -q --keep "$base" || { echo "travel-store.sh: cannot undo the unpushed commit in $store; fix it by hand" >&2; exit 3; }
+    if ((rc != 1)); then echo "travel-store.sh: push failed; nothing was changed: ${push_err:-no message}" >&2; exit 3; fi
+    if ((try >= tries)); then
+      echo "travel-store.sh: push rejected $try times: other writers pushed first; nothing was changed" >&2; exit 3
+    fi
+    backoff "$try"
+    try=$((try + 1))
+    sync
+  done
+}
+
+sync
+case "$cmd" in
+  mode) m=$(cat "$dir/MODE" 2>/dev/null || true); [[ "$m" == traveling ]] && echo traveling || echo local ;;
+  lease)
+    if [[ "$sub" == show ]]; then
+      read_lease
+      echo "holder=$cur_holder expires=$cur_expires since=$(sed -nE 's/.*since=([^ ]*).*/\1/p' "$dir/LEASE" 2>/dev/null || echo -)"
+    else store_write; echo "$out"; fi ;;
+  journal) if [[ "$push" == yes ]]; then store_write; else apply; fi; echo "$out" ;;
+  *) store_write; echo "$out" ;;
 esac

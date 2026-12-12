@@ -61,7 +61,9 @@
 #   8 hygiene   strip Co-Authored-By and "Generated with" lines from bodies of PRs on work/*-auto
 #   9 release   journal the pass and release the lease
 # Output: progress lines, then one summary line:
-#   pass merged=<n> reviews=<n> repairs=<n> dispatched=<n> main=<green|red|unknown> [skipped=<why>]
+#   pass merged=<n> reviews=<n> repairs=<n> dispatched=<n> main=<green|red|unknown> [skipped=<why>] [store=<what>]
+#   store= appears only when the store missed a write: lease-not-released (it stays held until it
+#   expires), lease-lost (it expired and another run took it), journal-rows-lost:<n>
 # Exit: 0 the pass ran, or was skipped (mode local, lease held) | 3 the store or GitHub could not be
 #   read where the pass cannot go on | 2 usage
 set -euo pipefail
@@ -105,14 +107,27 @@ route_low=${route_low:-$((busy * 2))}
 export ORCHESTRATE_STATE_DIR=$store ORCHESTRATE_GH_API=${ORCHESTRATE_GH_API:-rest}
 ns=${repo//\//__} sdir="$store/$ns"
 now=$(orch_now)
-merged=0 reviews=0 repairs=0 dispatched=0 main=unknown
+merged=0 reviews=0 repairs=0 dispatched=0 main=unknown leased=no lost_rows=0
 
 ts() { orch_run travel-store.sh "$@" --store "$store" --repo "$repo"; }
 say() { printf '%s\n' "$*"; }
 journal() { # ACTION DETAIL
-  [[ "$dry" == yes ]] || ts journal --actor "$holder" --action "$1" --detail "$2" >/dev/null || true
+  [[ "$dry" == yes ]] || ts journal --actor "$holder" --action "$1" --detail "$2" >/dev/null || lost_rows=$((lost_rows + 1))
 }
-finish() { say "pass merged=$merged reviews=$reviews repairs=$repairs dispatched=$dispatched main=$main${1:+ skipped=$1}"; exit 0; }
+# release: give the lease back, once; what went wrong, if anything, goes in $store_note.
+store_note=""
+release() {
+  [[ "$leased" == yes ]] || return 0
+  leased=no
+  local rc=0; ts lease release --holder "$holder" >/dev/null || rc=$?
+  case "$rc" in 0) ;; 4) store_note=lease-lost ;; *) store_note=lease-not-released ;; esac
+}
+finish() {
+  release
+  ((lost_rows == 0)) || store_note="${store_note:+$store_note,}journal-rows-lost:$lost_rows"
+  say "pass merged=$merged reviews=$reviews repairs=$repairs dispatched=$dispatched main=$main${1:+ skipped=$1}${store_note:+ store=$store_note}"
+  exit 0
+}
 read_json() { orch_run gh-read.sh --json -- api "$1" 2>/dev/null; }
 # write ARGS...: a GitHub write (gh api ...), or its `would` line under --dry-run.
 write() { if [[ "$dry" == yes ]]; then say "would gh $*"; else gh "$@" >/dev/null; fi; }
@@ -123,9 +138,10 @@ remove_label() { write api -X DELETE "repos/$repo/issues/$1/labels/$2"; }
 mode=$(ts mode) || { echo "travel-cycle.sh: the store could not be read" >&2; exit 3; }
 [[ "$mode" == traveling ]] || finish mode-local
 if [[ "$dry" == no ]]; then
-  rc=0; ts lease take --holder "$holder" >/dev/null 2>&1 || rc=$?
-  case "$rc" in 0) ;; 4) finish lease-held ;; *) finish store-unwritable ;; esac
-  trap 'ts lease release --holder "$holder" >/dev/null 2>&1 || true' EXIT
+  rc=0; err=$(ts lease take --holder "$holder" 2>&1 >/dev/null) || rc=$?
+  case "$rc" in 0) ;; 4) finish lease-held ;; *) printf '%s\n' "$err" >&2; finish store-unwritable ;; esac
+  leased=yes
+  trap release EXIT   # a pass that dies before finish
 fi
 
 # --- 2 main health -------------------------------------------------------------------------------
