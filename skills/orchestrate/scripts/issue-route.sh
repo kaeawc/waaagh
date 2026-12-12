@@ -142,11 +142,17 @@ case "$cmd" in
     # rest_view: the same shape as `gh issue view --json state,labels,comments`, over REST (every
     # page of comments: a marker just posted is on the last one).
     rest_view() {
-      local i c
+      local i c all="" page=1
       i=$(orch_read_retry 3 gh api "repos/$repo/issues/$issue") || return 1
-      c=$(orch_read_retry 3 gh api "repos/$repo/issues/$issue/comments?per_page=100" --paginate) || return 1
+      # Page by page: --paginate can stop after page one in a cloud session (routines.sh labels).
+      while :; do
+        c=$(orch_read_retry 3 gh api "repos/$repo/issues/$issue/comments?per_page=100&page=$page") || return 1
+        all+=$c$'\n'
+        if (($(jq length <<<"$c") < 100)); then break; fi
+        page=$((page + 1))
+      done
       # One array per page, through a file: a long discussion does not fit in an argument.
-      jq -c --slurpfile c <(printf '%s\n' "$c") '{state: (.state | ascii_upcase), labels: [.labels[]? | {name}], comments: [$c[][]? | {body}]}' <<<"$i"
+      jq -c --slurpfile c <(printf '%s' "$all") '{state: (.state | ascii_upcase), labels: [.labels[]? | {name}], comments: [$c[][]? | {body}]}' <<<"$i"
     }
     view() {
       if [[ "$api" == rest ]]; then rest_view; return; fi

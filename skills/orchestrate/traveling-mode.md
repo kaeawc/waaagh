@@ -319,7 +319,7 @@ unrouted backlog (#672). The orchestrator notices; worker-triage, where judgment
   with `cloud-triage` the first time, then a comment with the next batch and `cloud-triage` again.
   No new request within `--route-hours` (6) of the last (journal `route-request`). If
   `cloud-triage` is still on it after that, the run failed: the pass takes the label off and adds
-  it again with the next batch. A request GitHub refused is not journaled, so the next pass tries
+  it again, with the failed batch after any issue not asked for yet. A request GitHub refused is not journaled, so the next pass tries
   again. Nothing unrouted: no request.
 - **Routing.** worker-triage routes each listed issue with `issue-route.sh set` by the router's
   rules: `cloud-ready` for code-only work, `needs-local:<type>` with the local-work comment

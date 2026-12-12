@@ -45,8 +45,8 @@ case "$1 $2" in
   "api repos/o/r/issues/"*)
     # REST reads (issue-route.sh set with ORCHESTRATE_GH_API=rest): the issue, then its comments.
     case "$2" in
-      */comments*) [ ! -f "$FX/page1" ] || cat "$FX/page1"   # --paginate: one array per page
-        view | jq -c '[.comments[] | {body, user: {login: "o"}}]' ;;
+      */comments*"&page=1") if [ -f "$FX/page1" ]; then cat "$FX/page1"; else view | jq -c '[.comments[] | {body, user: {login: "o"}}]'; fi ;;
+      */comments*) view | jq -c '[.comments[] | {body, user: {login: "o"}}]' ;;
       *) view | jq -c '{state: (.state | ascii_downcase), labels: [.labels[] | . + {color: "ededed"}]}' ;;
     esac ;;
   *) echo "unexpected gh call: $*" >&2; exit 9 ;;
@@ -239,7 +239,7 @@ JSON
   run ir set --issue 7 --route needs-local:research --what "measure startup" --requires "a quiet host"
   [ "$status" -eq 0 ]
   [ "$output" = "unchanged 7 needs-local:research" ]
-  grep -q 'comments?per_page=100 --paginate' "$FX/calls"
+  grep -q 'comments?per_page=100&page=2' "$FX/calls"
   [ "$(grep -c -- '-X POST repos/o/r/issues/7/comments' "$FX/calls")" -eq 1 ]
 }
 

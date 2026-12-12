@@ -91,9 +91,9 @@ for n in "${issues[@]}"; do
   # Body and comment references not already answered by the dependency list.
   refs=$(jq -r --arg repo "$repo" --argjson self "$n" '
     ($repo | gsub("\\."; "\\.")) as $re
-    # A quoted line, and a blocker the text says is gone ("no longer blocked by #N"), state none.
-    | [.[] | split("\n")[] | select(test("^\\s*>") | not)
-       | gsub("\\b(no longer|not|was|previously|formerly)\\s+blocked\\s+by\\b"; ""; "i")
+    # "no longer blocked by #N" (or "not", or the contraction) states no blocker; anything less clear blocks.
+    | [.[] | split("\n")[]
+       | gsub("\\b(no longer|not|isn.t)\\s+blocked\\s+by\\b[:\\s]*\\S*"; ""; "i")
        | select(test("\\bblocked\\s+by\\b"; "i"))
        | sub("^.*?\\bblocked\\s+by\\b"; ""; "i") as $rest
        | ([$rest | scan("(?:^|[^\\w/])#(\\d+)\\b") | .[0]]

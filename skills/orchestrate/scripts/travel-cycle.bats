@@ -577,7 +577,7 @@ unrouted() { # N [LABEL]...: an open issue with these labels and no route
 
 set_issue() { jq "(.[] | select(.number == $1)) |= ($2)" "$FX/issues.json" >"$FX/i" && mv "$FX/i" "$FX/issues.json"; }
 
-@test "route: a request whose triage run failed is started again with the next batch, never the same one" {
+@test "route: a request whose triage run failed is started again, with issues not asked for yet first" {
   for n in 40 41 42; do unrouted "$n"; done
   run cyc --route-cap 2
   [[ "$output" == *"route-request issue #77 supply=0 batch=40,41"* ]]
@@ -585,18 +585,21 @@ set_issue() { jq "(.[] | select(.number == $1)) |= ($2)" "$FX/issues.json" >"$FX
   export ORCHESTRATE_NOW=$((ORCHESTRATE_NOW + 7 * 3600)); : >"$FX/calls"
   run cyc --route-cap 2
   [ "$status" -eq 0 ]
-  [[ "$output" == *"route-request issue #77 supply=0 batch=42"* ]]
+  [[ "$output" == *"route-request issue #77 supply=0 batch=42,40"* ]]
   del=$(grep -nF 'gh api -X DELETE repos/o/r/issues/77/labels/cloud-triage' "$FX/calls" | cut -d: -f1)
   add=$(grep -nF 'gh api -X POST repos/o/r/issues/77/labels -f labels[]=cloud-triage' "$FX/calls" | cut -d: -f1)
   [ "$del" -lt "$add" ]
   # Past --route-again-hours the first ones, still unrouted, are asked for again.
+  set_issue 77 '.labels = [{name: "route-request"}]'
   export ORCHESTRATE_NOW=$((ORCHESTRATE_NOW + 73 * 3600))
   run cyc --route-cap 2
   [[ "$output" == *"batch=40,41"* ]]
 }
 
 @test "route: strangers' issues and claimed ones are never in a request" {
-  for n in 40 41 42 43 44 45 46 47; do unrouted "$n"; done
+  for n in 40 41 42 43 44 45 46 47 48; do unrouted "$n"; done
+  set_issue 48 '.author.login = "github-actions"'   # a user's login, not the App's
+  pr 91 "" dependabot/npm/x 'Bumps x. <a href="u">#46</a>'   # an upstream number
   set_issue 40 '.author.login = "stranger"'
   set_issue 41 '.assignees = [{login: "me"}]'
   set_issue 42 '.labels = [{name: "hold"}]'

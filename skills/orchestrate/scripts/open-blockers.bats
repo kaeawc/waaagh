@@ -193,12 +193,16 @@ JSON
   grep -qF '`open-blockers.sh`' "$ROOT/README.md"
 }
 
-@test "a quoted blocker, or one the text says is gone, does not block" {
-  issue 80 open $'No longer blocked by #85\n> Blocked by #85\nNot blocked by #85'
-  issue 81 open 'Was blocked by #85, now blocked by #86'
+@test "a blocker the text says is gone does not block; a quoted or past-tense one still does" {
+  issue 80 open $'No longer blocked by #85\nNot blocked by: #85\nIt isn\'t blocked by #85'
+  issue 81 open 'Blocked by #86, no longer blocked by #85'
+  issue 82 open $'> [!WARNING]\n> Blocked by #85'
+  issue 83 open 'Was blocked by #85 and still is'
   issue 85 open; issue 86 open
-  run ob 80 81
+  run ob 80 81 82 83
   [ "$status" -eq 3 ]
   [ "${lines[0]}" = "80 clear" ]
   [ "${lines[1]}" = "81 BLOCKED by #86" ]
+  [ "${lines[2]}" = "82 BLOCKED by #85" ]
+  [ "${lines[3]}" = "83 BLOCKED by #85" ]
 }

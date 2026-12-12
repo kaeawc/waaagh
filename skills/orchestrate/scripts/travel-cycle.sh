@@ -7,7 +7,7 @@
 # Usage: travel-cycle.sh run --repo OWNER/REPO --store DIR --holder ID [--app LOGIN]
 #                            [--merge-cap N] [--review-cap N] [--repair-cap N] [--busy N]
 #                            [--ready-label L] [--stale-hours H] [--route-low N] [--route-cap N]
-#                            [--route-hours H] [--dry-run]
+#                            [--route-hours H] [--route-again-hours H] [--dry-run]
 #   --store   a checkout of the state store; its <owner>__<repo>/ folder is the state dir
 #   --holder  this run's lease holder id, e.g. cloud-run:<session id>
 #   --app     the App's login, whose orchestrate/review statuses count (default waaagh-bot[bot])
@@ -16,7 +16,8 @@
 #   --ready-label  issues a cloud worker may take (default cloud-ready)
 #   --stale-hours  a worker label this old with no activity on its item is removed (default 3)
 #   --route-low    fewer dispatchable --ready-label issues than this asks for routing (default twice
-#                  --busy); --route-cap issues per request (10); --route-hours between requests (6)
+#                  --busy); --route-cap issues per request (10); --route-hours between requests (6);
+#                  --route-again-hours before an issue still unrouted is asked for again (72)
 #   --dry-run  read everything, take no lease and write nothing: each write is printed as
 #              `would <action> ...` instead
 # Steps, each journaled to the store (journal.tsv) unless --dry-run:
@@ -438,22 +439,27 @@ if ((supply < route_low)); then
   # GitHub label names ignore case, so the comparison does too.
   ex_json=$(printf '%s\n' "${exclude[@]}" | jq -R ascii_downcase | jq -sc .)
   # Numbers asked for lately: an issue triage leaves unrouted (done, needs a decision) gets no mark,
-  # and would otherwise stay the oldest and fill every batch.
-  asked=$(awk -F'\t' -v t="$(orch_iso $((now - route_again_h * 3600)))" '$3 == "route-request" && $1 > t {
-      sub(/.*batch=/, "", $4); gsub(/,/, "\n", $4); print $4 }' "$sdir/journal.tsv" 2>/dev/null | jq -R 'tonumber? // empty' | jq -sc . || echo '[]')
-  # Only issues we opened: on a public repository a stranger's issue must not reach a worker unattended.
-  ours=$(printf '%s\n' "$me" "${repo%%/*}" "$app" 'github-actions[bot]' | jq -R . | jq -sc .)
-  batch=$(jq -r --argjson ex "$ex_json" --argjson asked "${asked:-[]}" --argjson ours "$ours" --slurpfile p <(printf '%s\n' "$prs") '
-      def who: (. // "") | sub("^app/"; "") | sub("\\[bot\\]$"; "") | ascii_downcase;
-      ($ours | map(who) | map(select(. != ""))) as $ours
-      | ([$p[0][].closingIssuesReferences[]?.number] + [$p[0][].body // "" | scan("(?:^|[^0-9A-Za-z_&])#([0-9]+)") | .[0] | tonumber]) as $claimed
-      | [.[] | select(.number as $n | ($asked + $claimed) | index([$n]) | not)
-        | select((.author.login | who) as $a | $ours | index([$a])) | select((.assignees // []) == [])
-        | select(all(.labels[]?.name | ascii_downcase; . != "cloud-ready" and . != "hive-ready"
-      and (startswith("needs-local:") | not) and (. as $x | $ex | index([$x]) | not))) | .number] | sort | .[]' <<<"$issues" |
-    head -n "$route_cap" | paste -sd, - || true)
+  # and would otherwise stay the oldest and fill every batch. cloud-triage still on the request means
+  # its run failed, so that last batch may go again, after everything not asked for yet.
   req=$(jq -r '[.[] | select(any(.labels[]?; .name == "route-request"))] | sort_by(.number) | first // empty
     | "\(.number) \(any(.labels[]?; .name == "cloud-triage"))"' <<<"$issues" 2>/dev/null || true)
+  retry='[]'
+  [[ "$req" != *" true" ]] || retry=$(awk -F'\t' '$3 == "route-request" { d = $4 } END { sub(/.*batch=/, "", d); gsub(/,/, "\n", d); print d }' \
+    "$sdir/journal.tsv" 2>/dev/null | jq -R 'tonumber? // empty' | jq -sc .) || retry='[]'
+  asked=$(awk -F'\t' -v t="$(orch_iso $((now - route_again_h * 3600)))" '$3 == "route-request" && $1 > t {
+      sub(/.*batch=/, "", $4); gsub(/,/, "\n", $4); print $4 }' "$sdir/journal.tsv" 2>/dev/null | jq -R 'tonumber? // empty' | jq -sc .) || asked='[]'
+  # Only issues we opened: on a public repository a stranger's issue must not reach a worker unattended.
+  ours=$(printf '%s\n' "$me" "${repo%%/*}" "$app" 'github-actions[bot]' | jq -R . | jq -sc .)
+  batch=$(jq -r --argjson ex "$ex_json" --argjson asked "$asked" --argjson retry "$retry" --argjson ours "$ours" --slurpfile p <(printf '%s\n' "$prs") '
+      # gh names an App `app/X` over GraphQL and `X[bot]` over REST; a plain user X is neither.
+      def who: (. // "") | ascii_downcase | if startswith("app/") then .[4:] + "[bot]" else . end;
+      ($ours | map(who) | map(select(. != ""))) as $ours
+      | ([$p[0][].closingIssuesReferences[]?.number] + [$p[0][] | select((.headRefName // "") | startswith("dependabot/") | not) | .body // "" | scan("(?:^|[^0-9A-Za-z_&])#([0-9]+)") | .[0] | tonumber]) as $claimed
+      | [.[] | select(.number as $n | (($asked - $retry) + $claimed) | index([$n]) | not)
+        | select((.author.login | who) as $a | $ours | index([$a])) | select((.assignees // []) == [])
+        | select(all(.labels[]?.name | ascii_downcase; . != "cloud-ready" and . != "hive-ready"
+      and (startswith("needs-local:") | not) and (. as $x | $ex | index([$x]) | not))) | .number] | sort_by([(. as $n | $retry | index([$n]) != null), .]) | .[]' <<<"$issues" |
+    head -n "$route_cap" | paste -sd, - || true)
   last=$(awk -F'\t' '$3 == "route-request" { t = $1 } END { print t }' "$sdir/journal.tsv" 2>/dev/null || true)
   if [[ -z "$batch" ]]; then say "route supply=$supply: nothing unrouted to route"
   elif [[ -n "$last" && "$last" > "$(orch_iso $((now - route_h * 3600)))" ]]; then
@@ -468,8 +474,10 @@ if ((supply < route_low)); then
     elif [[ -n "$issue" ]]; then
       # Still labelled after --route-hours: that run failed. Only adding the label starts another.
       if [[ "$req" == *" true" ]]; then remove_label "$issue" cloud-triage 2>/dev/null || true; fi
-      { gh api -X POST "repos/$repo/issues/$issue/comments" -f body="$text" >/dev/null 2>&1 &&
-        add_label "$issue" cloud-triage 2>/dev/null; } || issue=""
+      if gh api -X POST "repos/$repo/issues/$issue/comments" -f body="$text" >/dev/null 2>&1; then
+        # Journaled either way, so a label GitHub refuses does not bring a comment every pass.
+        add_label "$issue" cloud-triage 2>/dev/null || say "route: cloud-triage could not be added to #$issue"
+      else issue=""; fi
     else
       issue=$(gh api -X POST "repos/$repo/issues" -f title="Route unrouted issues (traveling mode)" \
         -f body="$text" -f "labels[]=route-request" -f "labels[]=cloud-triage" --jq .number 2>/dev/null || true)
