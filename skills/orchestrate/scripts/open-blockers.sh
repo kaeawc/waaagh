@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Mechanical blocker check before any lane or cloud dispatch: is an issue blocked by an open issue?
-# Reads GitHub's native "blocked by" dependencies and "Blocked by #N" lines in the issue body, and
-# looks up each referenced issue's state. Read-only; every read goes through gh-read.sh.
+# Reads GitHub's native "blocked by" dependencies and "Blocked by #N" lines in the issue body and in
+# comments by the repository owner or waaagh-bot, and looks up each referenced issue's state.
+# Read-only; every read goes through gh-read.sh.
 #
 # Usage: open-blockers.sh [--repo OWNER/REPO] <issue>...
 #   <issue>  an issue number (a leading # is accepted)
@@ -10,10 +11,14 @@
 #   body lines containing "blocked by" (any case, "Blocked by: #12, #13" too): each #N, or
 #   https://github.com/OWNER/REPO/issues/N of this repository, after the phrase on that line;
 #   each one's state is looked up (a reference that does not exist is not a blocker)
+#   the same lines in comments by the owner (OWNER of --repo) or waaagh-bot[bot] (#672); a comment
+#   by anyone else is ignored. GET repos/{o}/{r}/issues/{n}/comments, read only when the issue has
+#   comments (its first 100)
 # Output, one line per issue, in argument order:
 #   <n> BLOCKED by #a #b       open blockers (OWNER/REPO#c for another repository)
 #   <n> clear                  no open blocker
-#   <n> unreadable <what>      the issue, its dependencies or a referenced issue could not be read
+#   <n> unreadable <what>      the issue, its dependencies, its comments or a referenced issue
+#                              could not be read
 # Exit: 0 all clear | 2 usage | 3 at least one blocked (none unreadable) | 4 at least one unreadable
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
@@ -40,6 +45,7 @@ done
 repo=$(orch_repo "$repo")
 
 ghr() { "$here/gh-read.sh" --json -- "$@"; }   # bounded, typed, read-only
+blocker_app="waaagh-bot[bot]"   # besides the owner, the one comment author whose blocker lines count
 work=$(mktemp -d "${TMPDIR:-/tmp}/open-blockers.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 : >"$work/states"   # cache: "<n> <state>" per issue read in this run
@@ -72,14 +78,24 @@ for n in "${issues[@]}"; do
     | if $r == "" or ($r | ascii_downcase) == ($repo | ascii_downcase) then "#\(.number)" else "\($r)#\(.number)" end' <<<"$deps")
   known=$(jq -r --arg repo "$repo" '.[] | (.repository_url // "" | sub("^.*/repos/"; "")) as $r
     | select($r == "" or ($r | ascii_downcase) == ($repo | ascii_downcase)) | .number' <<<"$deps")
-  # Body references not already answered by the dependency list.
+  # Comments by the owner or the App: a blocker stated there counts like one in the body (#672).
+  texts=$(jq -c '[.body // ""]' <<<"$issue")
+  if [[ "$(jq -r 'if (.comments | type) == "number" and .comments > 0 then "yes" else "no" end' <<<"$issue")" == yes ]]; then
+    if ! comments=$(ghr api "repos/$repo/issues/$n/comments?per_page=100" 2>/dev/null); then
+      echo "$n unreadable comments"; any_unreadable=yes; continue
+    fi
+    texts=$(jq -c --argjson t "$texts" --arg owner "${repo%%/*}" --arg app "$blocker_app" \
+      '$t + [.[]? | select((.user.login // "" | ascii_downcase) as $a
+        | $a == ($owner | ascii_downcase) or $a == $app) | .body // ""]' <<<"$comments")
+  fi
+  # Body and comment references not already answered by the dependency list.
   refs=$(jq -r --arg repo "$repo" --argjson self "$n" '
     ($repo | gsub("\\."; "\\.")) as $re
-    | [(.body // "") | split("\n")[] | select(test("\\bblocked\\s+by\\b"; "i"))
+    | [.[] | split("\n")[] | select(test("\\bblocked\\s+by\\b"; "i"))
        | sub("^.*?\\bblocked\\s+by\\b"; ""; "i") as $rest
        | ([$rest | scan("(?:^|[^\\w/])#(\\d+)\\b") | .[0]]
           + [$rest | scan("github\\.com/" + $re + "/issues/(\\d+)"; "i") | .[0]])[]
-       | tonumber | select(. != $self)] | unique | .[]' <<<"$issue")
+       | tonumber | select(. != $self)] | unique | .[]' <<<"$texts")
   unreadable=""
   for m in $refs; do
     grep -qx "$m" <<<"$known" && continue

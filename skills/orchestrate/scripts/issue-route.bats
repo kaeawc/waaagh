@@ -36,11 +36,18 @@ case "$1 $2" in
     done ;;
   "issue comment") shift 2; while [ $# -gt 0 ]; do [ "$1" = --body ] && printf '%s' "$2" >"$FX/comments"; shift; done ;;
   "api -X")
-    case "$3" in
-      POST) echo "${6#labels[]=}" >>"$FX/labels" ;;
-      DELETE) l=$(jq -rn --arg u "${4##*/}" '$u | @text | gsub("%3A"; ":")'); grep -vxF "$l" "$FX/labels" >"$FX/l.tmp" || true; mv "$FX/l.tmp" "$FX/labels" ;;
+    case "$3 $4" in
+      "POST "*/comments) printf '%s' "${6#body=}" >"$FX/comments" ;;
+      POST*) echo "${6#labels[]=}" >>"$FX/labels" ;;
+      DELETE*) l=$(jq -rn --arg u "${4##*/}" '$u | @text | gsub("%3A"; ":")'); grep -vxF "$l" "$FX/labels" >"$FX/l.tmp" || true; mv "$FX/l.tmp" "$FX/labels" ;;
     esac ;;
   "pr list") echo '[]' ;;
+  "api repos/o/r/issues/"*)
+    # REST reads (issue-route.sh set with ORCHESTRATE_GH_API=rest): the issue, then its comments.
+    case "$2" in
+      */comments*) view | jq -c '[.comments[] | {body, user: {login: "o"}}]' ;;
+      *) view | jq -c '{state: (.state | ascii_downcase), labels: [.labels[] | . + {color: "ededed"}]}' ;;
+    esac ;;
   *) echo "unexpected gh call: $*" >&2; exit 9 ;;
 esac
 STUB
@@ -146,6 +153,41 @@ JSON
   [ "$status" -eq 0 ]
   [ "$output" = "would route 5 cloud-ready (remove needs-local:research)" ]
   ! grep -q 'issue edit' "$FX/calls"
+}
+
+@test "the owner's routing exclusion: route:parked and <state dir>/route-exclude labels are never routed (#672)" {
+  cat >"$FX/issues.json" <<'JSON'
+[{"number":1,"title":"parked","labels":[{"name":"route:parked"}]},
+ {"number":2,"title":"p3 backlog","labels":[{"name":"lint-parity"},{"name":"p3"}]},
+ {"number":3,"title":"open work","labels":[{"name":"lint-parity"}]}]
+JSON
+  mkdir -p "$ORCHESTRATE_STATE_DIR/o__r"
+  printf '# parked by the owner\np3\n' >"$ORCHESTRATE_STATE_DIR/o__r/route-exclude"
+  run ir status
+  [ "$status" -eq 0 ]
+  [[ "$output" == *$'count\tunrouted\t1'* && "$output" == *$'count\tskipped\t2'* ]]
+  [[ "$output" == *$'unrouted\t3\t'* && "$output" != *$'unrouted\t1\t'* && "$output" != *$'unrouted\t2\t'* ]]
+  # set refuses both, even when --skip-label replaces the default skip list.
+  echo route:parked >"$FX/labels"
+  run ir set --issue 1 --route cloud-ready --skip-label epic
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"labelled route:parked"* ]]
+  printf 'lint-parity\np3\n' >"$FX/labels"
+  run ir set --issue 2 --route needs-local:research --what x --requires y
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"labelled p3"* ]]
+  ! grep -q 'issue edit\|api -X' "$FX/calls"
+}
+
+@test "ORCHESTRATE_GH_API=rest: set reads, labels and comments over REST only (a cloud session)" {
+  echo cloud-ready >"$FX/labels"
+  ORCHESTRATE_GH_API=rest run ir set --issue 7 --route needs-local:research --what "measure startup" --requires "a Pixel 8"
+  [ "$status" -eq 0 ]
+  [ "$output" = "routed 7 needs-local:research" ]
+  [ "$(cat "$FX/labels")" = "needs-local:research" ]
+  grep -q '<!-- waaagh:route issue=7 route=needs-local:research -->' "$FX/comments"
+  grep -q '^api -X POST repos/o/r/issues/7/comments -f body=Local work needed: measure startup.' "$FX/calls"
+  ! grep -q '^issue ' "$FX/calls"
 }
 
 @test "a failed gh issue edit falls back to the REST label endpoints" {

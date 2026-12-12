@@ -20,10 +20,14 @@
 #           "Local work needed: <what>. Type: <type>. Requires: <requires>." (--type defaults to the
 #           route's suffix). R must be cloud-ready or needs-local:<type>. If `gh issue edit` fails
 #           (for example a secondary rate limit) the labels are retried once through the REST API.
+#           With ORCHESTRATE_GH_API=rest (a cloud session, which refuses GraphQL) it reads, labels
+#           and comments over REST only; a failed GraphQL read or comment is retried over REST.
 # A route label is `cloud-ready` or any label starting `needs-local:`. Issues carrying a skip label
 # are not actionable: not counted as unrouted, and `set` refuses them. Default skip labels:
 # physical-device, needs-human, blocked, desktop, epic, needs-decision, and the verify-on-main label
 # ($ORCHESTRATE_VERIFY_ON_MAIN_LABEL; verify-on-main.sh) (--skip-label replaces them).
+# The owner's routing exclusion is skipped too, whatever --skip-label says (#672): the label
+# `route:parked`, and each label listed in <state dir>/route-exclude (one per line; # comments).
 # Reads at most 1000 open issues (over REST where GraphQL is refused). Writes append to <state dir>/route-actions.log.
 # Exit: 0 ok (or would change) | 2 usage | 3 refused | 4 issues or labels could not be read |
 #       5 write failed (rerun finishes it) | 9 outcome unknown (the issue could not be read back).
@@ -58,6 +62,11 @@ case "$cmd" in status | labels | set) ;; -h | --help) orch_usage; exit 0 ;; *) u
 ((${#skip[@]})) || skip=(physical-device needs-human blocked desktop epic needs-decision "${ORCHESTRATE_VERIFY_ON_MAIN_LABEL:-verify-on-main}")
 repo=$(orch_repo "$repo")
 state=$(orch_state_dir "$repo")
+# The owner's routing exclusion (#672): never routed, here or by travel-cycle.sh's route request.
+skip+=(route:parked)
+if [[ -s "$state/route-exclude" ]]; then
+  while IFS= read -r l; do skip+=("$l"); done < <(sed -E 's/#.*//; s/^[[:space:]]+//; s/[[:space:]]+$//' "$state/route-exclude" | awk 'NF')
+fi
 skip_json=$(printf '%s\n' "${skip[@]}" | jq -R . | jq -sc .)
 log_action() { printf '%s\t%s\n' "$(orch_iso "$(orch_now)")" "$*" >>"$state/route-actions.log"; }
 is_route='def is_route: . == "cloud-ready" or startswith("needs-local:");'
@@ -128,7 +137,19 @@ case "$cmd" in
         type=${type:-${route#needs-local:}} ;;
       *) refuse "route must be cloud-ready or needs-local:<type>, not $route" ;;
     esac
-    view() { orch_read_retry 3 gh issue view "$issue" --repo "$repo" --json state,labels,comments; }
+    api=$(orch_gh_api issue-route.sh) || exit 2
+    # rest_view: the same shape as `gh issue view --json state,labels,comments`, over REST (the
+    # first 100 comments; the route marker is posted once, early).
+    rest_view() {
+      local i c
+      i=$(orch_read_retry 3 gh api "repos/$repo/issues/$issue") || return 1
+      c=$(orch_read_retry 3 gh api "repos/$repo/issues/$issue/comments?per_page=100") || return 1
+      jq -c --argjson c "$c" '{state: (.state | ascii_upcase), labels: [.labels[]? | {name}], comments: [$c[]? | {body}]}' <<<"$i"
+    }
+    view() {
+      if [[ "$api" == rest ]]; then rest_view; return; fi
+      orch_read_retry 3 gh issue view "$issue" --repo "$repo" --json state,labels,comments || rest_view
+    }
     marker="<!-- waaagh:route issue=$issue route=$route -->"
     info=$(view) || { echo "unverified: issue $issue could not be read"; exit 9; }
     [[ "$(jq -r .state <<<"$info")" == OPEN ]] || refuse "issue $issue is not open"
@@ -159,7 +180,7 @@ case "$cmd" in
     if [[ "$has_route" != true || ${#others[@]} -gt 0 ]]; then
       args=(--add-label "$route")
       for l in ${others[@]+"${others[@]}"}; do args+=(--remove-label "$l"); done
-      if ! gh issue edit "$issue" --repo "$repo" "${args[@]}" >/dev/null 2>&1; then
+      if [[ "$api" == rest ]] || ! gh issue edit "$issue" --repo "$repo" "${args[@]}" >/dev/null 2>&1; then
         # REST fallback: one add, one delete per extra route.
         gh api -X POST "repos/$repo/issues/$issue/labels" -f "labels[]=$route" >/dev/null 2>&1 || rc=5
         for l in ${others[@]+"${others[@]}"}; do
@@ -169,9 +190,15 @@ case "$cmd" in
       fi
     fi
     if [[ "$need_comment" == yes ]]; then
-      gh issue comment "$issue" --repo "$repo" --body "$comment
+      body="$comment
 
-$marker" >/dev/null 2>&1 || rc=5
+$marker"
+      if [[ "$api" == rest ]] || ! gh issue comment "$issue" --repo "$repo" --body "$body" >/dev/null 2>&1; then
+        # Over REST, unless the failed call posted it after all.
+        if ! { v=$(view) && has_comment "$v"; }; then
+          gh api -X POST "repos/$repo/issues/$issue/comments" -f body="$body" >/dev/null 2>&1 || rc=5
+        fi
+      fi
     fi
     after=$(view) || { echo "unverified: route of issue $issue sent but not read back; rerun to reconcile"; exit 9; }
     routes=$(jq -r "$is_route"' [.labels[].name | select(is_route)] | join(",")' <<<"$after")

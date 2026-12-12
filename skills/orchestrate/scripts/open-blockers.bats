@@ -21,6 +21,11 @@ case "$all" in
     if [ ! -f "$FX/deps-$n.json" ]; then echo '[]'
     elif grep -qx 404 "$FX/deps-$n.json"; then echo "gh: Not Found (HTTP 404)" >&2; exit 1
     else cat "$FX/deps-$n.json"; fi ;;
+  "api repos/o/r/issues/"*/comments*)
+    n=${all#api repos/o/r/issues/}; n=${n%%/*}
+    if [ ! -f "$FX/comments-$n.json" ]; then echo '[]'
+    elif grep -qx 500 "$FX/comments-$n.json"; then echo "gh: Server Error (HTTP 500)" >&2; exit 1
+    else cat "$FX/comments-$n.json"; fi ;;
   "api repos/o/r/issues/"*)
     n=${all#api repos/o/r/issues/}
     if [ ! -f "$FX/issue-$n.json" ]; then echo "gh: Not Found (HTTP 404)" >&2; exit 1
@@ -42,6 +47,9 @@ dep() { # n state [repo]
     '{number: $n, state: $s, repository_url: "https://api.github.com/repos/\($r)"}'
 }
 ob() { "$SCRIPTS/open-blockers.sh" --repo o/r "$@"; }
+comment() { # login body
+  jq -n --arg u "$1" --arg b "$2" '{user: {login: $u}, body: $b}'
+}
 
 @test "native blocked_by: only open blockers count; another repository is named in full" {
   issue 10 open
@@ -91,6 +99,40 @@ ob() { "$SCRIPTS/open-blockers.sh" --repo o/r "$@"; }
   [ "${lines[0]}" = "50 unreadable issue" ]
   [ "${lines[1]}" = "51 unreadable #52" ]
   [ "${lines[2]}" = "53 BLOCKED by #54" ]
+}
+
+@test "comments: a Blocked-by line by the owner or waaagh-bot counts; the same line by anyone else does not (#672)" {
+  # 60: blocked only in an owner's comment; 61: only in the App's; 62: only in a stranger's;
+  # 63: comments exist but none states a blocker. The issue's comment count says whether to read.
+  for n in 60 61 62 63; do issue "$n" open 'No blocker in the body.'; done
+  for n in 60 61 62 63; do jq '.comments = 1' "$FX/issue-$n.json" >"$FX/i" && mv "$FX/i" "$FX/issue-$n.json"; done
+  issue 70 open; issue 71 open; issue 72 open
+  comment o 'Blocked by #70' | jq -s . >"$FX/comments-60.json"
+  { comment someone 'unrelated'; comment 'waaagh-bot[bot]' $'Triage note.\nBlocked by #71'; } | jq -s . >"$FX/comments-61.json"
+  comment stranger 'Blocked by #72' | jq -s . >"$FX/comments-62.json"
+  comment o 'Looks good.' | jq -s . >"$FX/comments-63.json"
+  run ob 60 61 62 63
+  [ "$status" -eq 3 ]
+  [ "${lines[0]}" = "60 BLOCKED by #70" ]
+  [ "${lines[1]}" = "61 BLOCKED by #71" ]
+  [ "${lines[2]}" = "62 clear" ]
+  [ "${lines[3]}" = "63 clear" ]
+  ! grep -q '^api repos/o/r/issues/72$' "$FX/calls"
+  # The owner match ignores case; an unreadable comment list is unreadable, not clear.
+  comment O 'blocked by #70' | jq -s . >"$FX/comments-62.json"
+  echo 500 >"$FX/comments-63.json"
+  run ob 62 63
+  [ "$status" -eq 4 ]
+  [ "${lines[0]}" = "62 BLOCKED by #70" ]
+  [ "${lines[1]}" = "63 unreadable comments" ]
+}
+
+@test "comments are read only when the issue has some" {
+  issue 64 open 'Blocked by #65'; issue 65 closed
+  run ob 64
+  [ "$status" -eq 0 ]
+  [ "$output" = "64 clear" ]
+  ! grep -q 'comments' "$FX/calls"
 }
 
 @test "usage: no issue or a non-number exits 2 without calling gh" {

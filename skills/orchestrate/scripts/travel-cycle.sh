@@ -6,7 +6,8 @@
 #
 # Usage: travel-cycle.sh run --repo OWNER/REPO --store DIR --holder ID [--app LOGIN]
 #                            [--merge-cap N] [--review-cap N] [--repair-cap N] [--busy N]
-#                            [--ready-label L] [--stale-hours H] [--dry-run]
+#                            [--ready-label L] [--stale-hours H] [--route-low N] [--route-cap N]
+#                            [--route-hours H] [--dry-run]
 #   --store   a checkout of the state store; its <owner>__<repo>/ folder is the state dir
 #   --holder  this run's lease holder id, e.g. cloud-run:<session id>
 #   --app     the App's login, whose orchestrate/review statuses count (default waaagh-bot[bot])
@@ -14,6 +15,8 @@
 #             (4), worker labels live at once before dispatch stops (10)
 #   --ready-label  issues a cloud worker may take (default cloud-ready)
 #   --stale-hours  a worker label this old with no activity on its item is removed (default 3)
+#   --route-low    fewer dispatchable --ready-label issues than this asks for routing (default twice
+#                  --busy); --route-cap issues per request (10); --route-hours between requests (6)
 #   --dry-run  read everything, take no lease and write nothing: each write is printed as
 #              `would <action> ...` instead
 # Steps, each journaled to the store (journal.tsv) unless --dry-run:
@@ -41,6 +44,12 @@
 #               add it and record the repair (review-ledger.sh repair)
 #   7 dispatch  open --ready-label issues with no worker label, no open PR closing them and no
 #               open blocker (open-blockers.sh): add cloud-dispatch until --busy labels are live
+#   7b route    fewer than --route-low dispatchable --ready-label issues left after step 7 (no worker
+#               label, no open PR closing them, not found blocked): ask worker-triage to route the
+#               oldest --route-cap unrouted open issues (no route label, no skip label, not
+#               excluded by the owner: route:parked or a label in <state dir>/route-exclude). One
+#               open route-request issue carries the batch and cloud-triage, like main-red; no new
+#               request while it still carries cloud-triage or within --route-hours of the last (#672)
 #   8 hygiene   strip Co-Authored-By and "Generated with" lines from bodies of PRs on work/*-auto
 #   9 release   journal the pass and release the lease
 # Output: progress lines, then one summary line:
@@ -57,6 +66,7 @@ orch_gh_priority normal
 [[ "${1:-}" == run ]] || { [[ "${1:-}" == -h || "${1:-}" == --help ]] && { orch_usage; exit 0; }; orch_usage >&2; exit 2; }
 shift
 repo="" store="" holder="" app="waaagh-bot[bot]" merge_cap=8 review_cap=6 repair_cap=4 busy=10 ready_label=cloud-ready stale_h=3 dry=no
+route_low="" route_cap=10 route_h=6
 while (($#)); do
   case "$1" in
     --repo) repo=${2:-}; shift 2 ;;
@@ -69,14 +79,18 @@ while (($#)); do
     --busy) busy=${2:-}; shift 2 ;;
     --ready-label) ready_label=${2:-}; shift 2 ;;
     --stale-hours) stale_h=${2:-}; shift 2 ;;
+    --route-low) route_low=${2:-}; shift 2 ;;
+    --route-cap) route_cap=${2:-}; shift 2 ;;
+    --route-hours) route_h=${2:-}; shift 2 ;;
     --dry-run) dry=yes; shift ;;
     -h | --help) orch_usage; exit 0 ;;
     *) echo "travel-cycle.sh: unknown argument: $1" >&2; exit 2 ;;
   esac
 done
-for v in "$merge_cap" "$review_cap" "$repair_cap" "$busy" "$stale_h"; do
+for v in "$merge_cap" "$review_cap" "$repair_cap" "$busy" "$stale_h" "${route_low:-0}" "$route_cap" "$route_h"; do
   [[ "$v" =~ ^[0-9]+$ ]] || { echo "travel-cycle.sh: caps and --stale-hours must be numbers" >&2; exit 2; }
 done
+route_low=${route_low:-$((busy * 2))}
 [[ "$repo" == */* && -n "$store" && -n "$holder" ]] || { echo "travel-cycle.sh: --repo, --store and --holder are required" >&2; exit 2; }
 [[ -d "$store/.git" ]] || { echo "travel-cycle.sh: --store must be a checkout of the state store" >&2; exit 2; }
 export ORCHESTRATE_STATE_DIR=$store ORCHESTRATE_GH_API=${ORCHESTRATE_GH_API:-rest}
@@ -313,17 +327,59 @@ issues=$(jq -c --arg c "$cleared" '($c | split(" ") | map(select(. != "") | tonu
   | map(if (.number as $n | $c | index($n)) then .labels |= map(select(.name != "cloud-dispatched")) else . end)' <<<"$issues" 2>/dev/null) || issues='[]'
 live=$((live + $(jq '[.[] | select(any(.labels[]?; .name == "cloud-dispatch" or .name == "cloud-dispatched"))] | length' <<<"$issues")))
 closed_by=$(jq -r '[.[] | .closingIssuesReferences[]?.number] | unique | .[]' <<<"$prs")
+candidates=$(jq -r --arg l "$ready_label" '.[] | select(any(.labels[]?; .name == $l))
+  | select(all(.labels[]?; .name != "cloud-dispatch" and .name != "cloud-dispatched")) | .number' <<<"$issues" | sort -n)
+unavailable=0   # candidates with an open PR closing them, or found blocked
 while read -r n; do
-  ((live < busy)) || break
   [[ "$n" =~ ^[0-9]+$ ]] || continue
-  grep -qx "$n" <<<"$closed_by" && continue
-  orch_run open-blockers.sh --repo "$repo" "$n" >/dev/null 2>&1 || continue
+  if grep -qx "$n" <<<"$closed_by"; then unavailable=$((unavailable + 1)); continue; fi
+  ((live < busy)) || continue
+  orch_run open-blockers.sh --repo "$repo" "$n" >/dev/null 2>&1 || { unavailable=$((unavailable + 1)); continue; }
   add_label "$n" cloud-dispatch
   journal label "item=$n label=cloud-dispatch"
   say "dispatch #$n"
   dispatched=$((dispatched + 1)) live=$((live + 1))
-done < <(jq -r --arg l "$ready_label" '.[] | select(any(.labels[]?; .name == $l))
-  | select(all(.labels[]?; .name != "cloud-dispatch" and .name != "cloud-dispatched")) | .number' <<<"$issues" | sort -n)
+done <<<"$candidates"
+
+# --- 7b route ---------------------------------------------------------------------------------------
+# Nothing else routes issues while the host is off (routing.md): once the ready queue drains,
+# dispatch stops, however large the unrouted backlog (#672). Routing is judgment, so this pass only
+# notices the need and hands a bounded batch to worker-triage, the way step 2 hands it a red main.
+supply=$(($(grep -c . <<<"$candidates" || true) - dispatched - unavailable))
+if ((supply < route_low)); then
+  # Not routable: routed already (hive-ready too), a skip label (issue-route.sh's defaults), the
+  # owner's exclusion, or the orchestrator's own issues.
+  exclude=(physical-device needs-human blocked desktop epic needs-decision "${ORCHESTRATE_VERIFY_ON_MAIN_LABEL:-verify-on-main}"
+    route:parked main-red route-request)
+  if [[ -s "$sdir/route-exclude" ]]; then
+    while IFS= read -r l; do exclude+=("$l"); done < <(sed -E 's/#.*//; s/^[[:space:]]+//; s/[[:space:]]+$//' "$sdir/route-exclude" | awk 'NF')
+  fi
+  ex_json=$(printf '%s\n' "${exclude[@]}" | jq -R . | jq -sc .)
+  batch=$(jq -r --argjson ex "$ex_json" '[.[] | select(all(.labels[]?.name; . != "cloud-ready" and . != "hive-ready"
+      and (startswith("needs-local:") | not) and (. as $x | $ex | index([$x]) | not))) | .number] | sort | .[]' <<<"$issues" |
+    head -n "$route_cap" | paste -sd, - || true)
+  req=$(jq -r '[.[] | select(any(.labels[]?; .name == "route-request"))] | sort_by(.number) | first // empty
+    | "\(.number) \(any(.labels[]?; .name == "cloud-triage"))"' <<<"$issues" 2>/dev/null || true)
+  last=$(awk -F'\t' '$3 == "route-request" { t = $1 } END { print t }' "$sdir/journal.tsv" 2>/dev/null || true)
+  if [[ -z "$batch" ]]; then say "route supply=$supply: nothing unrouted to route"
+  elif [[ "$req" == *" true" ]]; then say "route supply=$supply: request #${req%% *} still in flight"
+  elif [[ -n "$last" && "$last" > "$(orch_iso $((now - route_h * 3600)))" ]]; then say "route supply=$supply: last request at $last"
+  else
+    issue=${req%% *}
+    text=$(printf 'Traveling mode is short of routed work: %s dispatchable `%s` issues, fewer than %s (travel-cycle.sh).\n\nRoute these unrouted open issues, oldest first, at most %s: %s\n\nExcluded from routing (never route an issue carrying one): %s.\n\nworker-triage routes each with issue-route.sh set and comments a summary here.' \
+      "$supply" "$ready_label" "$route_low" "$route_cap" "$batch" "$(printf '%s\n' "${exclude[@]}" | paste -sd, - | sed 's/,/, /g')")
+    if [[ "$dry" == yes ]]; then
+      say "would ${issue:+comment on #$issue and }file or label the route-request issue for $batch"
+    elif [[ -n "$issue" ]]; then
+      gh api -X POST "repos/$repo/issues/$issue/comments" -f body="$text" >/dev/null 2>&1 || true
+      add_label "$issue" cloud-triage || true   # not on it: a request still carrying it is in flight
+    else
+      issue=$(gh api -X POST "repos/$repo/issues" -f title="Route unrouted issues (traveling mode)" \
+        -f body="$text" -f "labels[]=route-request" -f "labels[]=cloud-triage" --jq .number 2>/dev/null || true)
+    fi
+    [[ "$dry" == yes ]] || { journal route-request "issue=${issue:-?} supply=$supply batch=$batch"; say "route-request issue #${issue:-?} supply=$supply batch=$batch"; }
+  fi
+fi
 
 # --- 8 hygiene -------------------------------------------------------------------------------------
 while IFS=$'\t' read -r n; do

@@ -36,7 +36,7 @@ Caps to plan around:
 | worker-implement | issue labelled `cloud-dispatch` | Opus | swaps the label for `cloud-dispatched`, then follows the repository's `.claude/briefs/implement.md`; has the App broker run a post-merge workflow it touches on its branch (`app-broker.sh dispatch`, #659) |
 | worker-repair | PR labelled `cloud-repair` | Opus | `.claude/briefs/repair.md`; removes the label when it ends |
 | worker-review | PR labelled `cloud-review` | Sonnet, and never the model that wrote the PR | reviews the labelled head; records the verdict (below); removes the label |
-| worker-triage | issue labelled `cloud-triage` | Sonnet | reads the red default-branch runs the `main-red` issue names; has the App broker re-run a flake once (`app-broker.sh rerun`), marks a clear small fix `cloud-ready`, or leaves it for the owner; comments the diagnosis; removes the label |
+| worker-triage | issue labelled `cloud-triage` | Sonnet | on the `main-red` issue: reads the red default-branch runs it names; has the App broker re-run a flake once (`app-broker.sh rerun`), marks a clear small fix `cloud-ready`, or leaves it for the owner; comments the diagnosis. On the `route-request` issue: routes the listed batch (below, "Routing while traveling"). Removes the label |
 
 ### Events, not a short schedule
 
@@ -276,9 +276,38 @@ on its next pass (`check`, or a read of the PR): on `absent`, send it again.
    - a PR whose only blocker is unresolved review threads (`threads=<n>`): the repair worker
      addresses them.
 7. **Dispatch.** Add `cloud-dispatch` to `cloud-ready` issues that have no PR, branch, ledger row
-   or open blocker (`open-blockers.sh`), up to the campaign's busy-worker target.
+   or open blocker (`open-blockers.sh`: native links, body lines, and "Blocked by #N" in comments
+   by the owner or waaagh-bot), up to the campaign's busy-worker target.
+   **Route.** When too few dispatchable `cloud-ready` issues are left, ask worker-triage to route
+   a batch of unrouted ones (below).
 8. **Hygiene.** Strip attribution lines from PR bodies the workers opened.
 9. **Write back.** Push the state and release the lease.
+
+## Routing while traveling
+
+Locally the router (`roles/router.md`, `routing.md`) gives every issue its route. While the host is
+off nothing else does, so once the `cloud-ready` queue drains dispatch would stop, however large the
+unrouted backlog (#672). The orchestrator notices; worker-triage, where judgment is allowed, routes:
+
+- **Need.** After dispatch, `travel-cycle.sh` counts the `cloud-ready` issues still dispatchable: no
+  worker label, no open PR closing them, not found blocked (candidates past the busy target are
+  not checked for blockers and count). Fewer than `--route-low` (default twice `--busy`, so 20) is
+  a need.
+- **Request.** It lists the oldest unrouted open issues, at most `--route-cap` (10): no route label
+  (`cloud-ready`, `needs-local:*`, `hive-ready`), no skip label (`issue-route.sh`'s defaults), not
+  excluded by the owner, not `main-red`. One open `route-request` issue carries the batch: filed
+  with `cloud-triage` the first time, then a comment with the next batch and `cloud-triage` again.
+  No new request while it still carries `cloud-triage`, or within `--route-hours` (6) of the last
+  (journal `route-request`). Nothing unrouted: no request.
+- **Routing.** worker-triage routes each listed issue with `issue-route.sh set` by the router's
+  rules: `cloud-ready` for code-only work, `needs-local:<type>` with the local-work comment
+  otherwise; done or needs-decision issues stay unrouted. It comments the outcome on the request
+  issue and removes `cloud-triage`. A new `cloud-ready` label starts an orchestrator pass.
+- **The owner's exclusion.** An issue labelled `route:parked`, or carrying any label listed in the
+  state directory's `route-exclude` file (one label per line, `#` comments; in the store,
+  `<owner>__<repo>/route-exclude`), is never routed: the request leaves it out, worker-triage
+  skips it, and `issue-route.sh` (status and `set`) treats it as skipped, locally too. Park a p3
+  backlog with one line, `p3`.
 
 Pace every call with `gh-budget.sh`, using the cloud identity's own quota. On exit 75, skip the
 step and do not loop.
@@ -337,6 +366,8 @@ force-pushes.
 | A forged verdict | Only a status posted by the App counts. The broker checks the head and the App's status again before it merges |
 | The App key leaks | The key stays in each repository's Actions secret. No session, prompt or store file ever holds the key or a token |
 | Main red | One `main-red` issue, one fix lane (worker-triage, then a `cloud-ready` fix); merges go on (`forward-fix.md`) |
+| The `cloud-ready` queue drains | The route step: one `route-request` issue, a capped batch for worker-triage, the owner's exclusion honoured |
+| A blocker stated only in a comment | `open-blockers.sh` reads "Blocked by #N" in comments by the owner or waaagh-bot (#672) |
 | Quota spent | `gh-budget.sh` reserves; skip the step |
 | A secret in state or a prompt | The toggle's scan; prompts carry numbers only |
 | Attribution lines or the skip-CI phrase from a worker | The briefs forbid both. The orchestrator strips attribution, and gives a skip-CI head one empty commit with a normal message |

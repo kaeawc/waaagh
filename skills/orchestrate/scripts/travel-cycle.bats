@@ -376,3 +376,103 @@ calls() { [ -f "$FX/calls" ] || { echo 0; return; }; grep -cF -- "$1" "$FX/calls
   [ "$(calls 'labels[]=')" -eq 0 ]
   [[ "$output" == *"pass merged=1 reviews=0 repairs=0 dispatched=0 main=green" ]]
 }
+
+ready_issues() { # FIRST LAST: cloud-ready issues FIRST..LAST, appended to the issue list
+  [ -f "$FX/issues.json" ] || echo '[]' >"$FX/issues.json"
+  jq --argjson a "$1" --argjson b "$2" '. + [range($a; $b + 1) | {number: ., labels: [{name: "cloud-ready"}]}]' "$FX/issues.json" >"$FX/i" && mv "$FX/i" "$FX/issues.json"
+}
+unrouted() { # N [LABEL]...: an open issue with these labels and no route
+  local n=$1; shift
+  [ -f "$FX/issues.json" ] || echo '[]' >"$FX/issues.json"
+  jq --argjson n "$n" '. + [{number: $n, labels: ($ARGS.positional | map({name: .}))}]' --args "$@" <"$FX/issues.json" >"$FX/i" && mv "$FX/i" "$FX/issues.json"
+}
+
+@test "route: low cloud-ready supply files one route-request for worker-triage with the oldest unrouted issues (#672)" {
+  # 3 cloud-ready, all dispatched at --busy 10: supply 0 < 20. Unrouted: 40..52; routed or skipped
+  # ones (needs-local, hive-ready, epic, main-red) never go in the batch.
+  ready_issues 1 3
+  for n in 52 51 50 49 48 47 46 45 44 43 42 41 40; do unrouted "$n" lint-parity; done
+  unrouted 30 needs-local:research; unrouted 31 hive-ready; unrouted 32 epic; unrouted 33 main-red
+  run cyc
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"route-request issue #77 supply=0 batch=40,41,42,43,44,45,46,47,48,49"* ]]
+  grep -q '^gh api -X POST repos/o/r/issues -f title=Route unrouted issues (traveling mode) -f body=' "$FX/calls"
+  grep -q ' -f labels\[\]=route-request -f labels\[\]=cloud-triage --jq .number$' "$FX/calls"
+  grep -q 'at most 10: 40,41,42,43,44,45,46,47,48,49$' "$FX/calls"
+  [[ "$output" == *"pass merged=0 reviews=0 repairs=0 dispatched=3 main=green" ]]   # the summary is unchanged
+  git -C "$T/store" pull -q --ff-only
+  grep -q $'\troute-request\tissue=77 supply=0 batch=40,41,42,43,44,45,46,47,48,49$' "$T/store/o__r/journal.tsv"
+  # The request is still in flight (cloud-triage on it): nothing new. Once the label is gone, not
+  # again within --route-hours; after that, a comment and the label on the same issue.
+  unrouted 77 route-request cloud-triage
+  : >"$FX/calls"
+  run cyc
+  [[ "$output" == *"route supply=0: request #77 still in flight"* ]]
+  [ "$(calls 'issues -f title=')" -eq 0 ]
+  [ "$(calls 'issues/77/')" -eq 0 ]
+  jq '(.[] | select(.number == 77) | .labels) = [{name: "route-request"}]' "$FX/issues.json" >"$FX/i" && mv "$FX/i" "$FX/issues.json"
+  run cyc
+  [[ "$output" == *"route supply=0: last request at "* ]]
+  [ "$(calls 'issues -f title=')" -eq 0 ]
+  [ "$(calls 'issues/77/')" -eq 0 ]
+  export ORCHESTRATE_NOW=$((ORCHESTRATE_NOW + 6 * 3600 + 60))
+  run cyc
+  grep -q '^gh api -X POST repos/o/r/issues/77/comments -f body=Traveling mode is short of routed work' "$FX/calls"
+  grep -qxF 'gh api -X POST repos/o/r/issues/77/labels -f labels[]=cloud-triage' "$FX/calls"
+  [ "$(calls 'issues -f title=')" -eq 0 ]
+}
+
+@test "route: an issue the owner excluded (route:parked, <state dir>/route-exclude) is never in a request" {
+  unrouted 40 route:parked; unrouted 41 lint-parity p3; unrouted 42 P3; unrouted 43 lint-parity
+  mkdir -p "$T/store/o__r"
+  printf '# the parked p3 backlog\np3\n' >"$T/store/o__r/route-exclude"
+  run cyc --route-cap 5
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"route-request issue #77 supply=0 batch=42,43"* ]]
+  grep -q 'never route an issue carrying one): .*route:parked, main-red, route-request, p3\.' "$FX/calls"
+  # Everything excluded or routed: no request at all.
+  printf 'p3\nP3\nlint-parity\n' >"$T/store/o__r/route-exclude"; : >"$FX/calls"
+  run cyc
+  [[ "$output" == *"route supply=0: nothing unrouted to route"* ]]
+  [ "$(calls 'issues -f title=')" -eq 0 ]
+  [ "$(calls 'issues/77/')" -eq 0 ]
+}
+
+@test "route: --dry-run says what it would request and writes nothing" {
+  unrouted 40
+  run cyc --dry-run
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"would file or label the route-request issue for 40"* ]]
+  [ "$(grep -c '^gh ' "$FX/calls" 2>/dev/null || true)" = 0 ] || [ ! -f "$FX/calls" ]
+}
+
+@test "pin: enough dispatchable cloud-ready issues: no route request, and the pass is exactly as before" {
+  # 25 cloud-ready, 10 dispatched at --busy 10: 15 left, fewer than 20; at --route-low 15, enough.
+  ready_issues 1 25
+  unrouted 40 lint-parity
+  run cyc --route-low 15
+  [ "$status" -eq 0 ]
+  [ "$(calls 'labels[]=cloud-dispatch')" -eq 10 ]
+  [ "$(grep -c '^gh ' "$FX/calls")" -eq 10 ]   # the ten dispatch labels, nothing else
+  [[ "$output" != *"route"* ]]
+  [[ "$output" == *"pass merged=0 reviews=0 repairs=0 dispatched=10 main=green" ]]
+  # The default --route-low is twice --busy: 15 left is low then.
+  : >"$FX/calls"
+  run cyc
+  [[ "$output" == *"route-request issue #77 supply=15 batch=40"* ]]
+  # A candidate found blocked, or claimed by an open PR, is no supply; one past --busy is not
+  # checked, so it counts. 40 cloud-ready at --busy 5: 1..5 blocked, 6..10 dispatched, 31..34
+  # claimed: 26 left.
+  rm -f "$FX/issues.json"; ready_issues 1 40; unrouted 41
+  for n in 1 2 3 4 5; do touch "$FX/blocked-$n"; done
+  jq -c '.[0].closingIssuesReferences = [{number: 31}, {number: 32}, {number: 33}, {number: 34}]' <<<'[{"number": 90, "headRefName": "work/90-x", "labels": [], "updatedAt": "2026-11-21T00:00:00Z", "body": "", "isDraft": false}]' >"$FX/prs.json"
+  export ORCHESTRATE_NOW=$((ORCHESTRATE_NOW + 7 * 3600))
+  : >"$FX/calls"
+  run cyc --busy 5 --route-low 27
+  [[ "$output" == *" dispatched=5 "* ]]
+  [[ "$output" == *"route-request issue #77 supply=26 batch=41"* ]]
+  [ "$(calls 'open-blockers.sh')" -eq 10 ]   # no blocker check past --busy
+  : >"$FX/calls"; export ORCHESTRATE_NOW=$((ORCHESTRATE_NOW + 7 * 3600))
+  run cyc --busy 5 --route-low 26
+  [[ "$output" != *"route"* ]]
+}
