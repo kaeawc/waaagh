@@ -151,7 +151,8 @@ A PR merges only when all of these hold:
 - `pr-ready.sh` says READY, with the campaign's advisory-check list; the pass judges the owner's
   PRs and Dependabot's (`--author <owner> --author app/dependabot`), by the same rule, with no
   shortcut for either;
-- `orchestrate/review` is `success` at the head, or carried as above;
+- `orchestrate/review` is `success` at the head, or carried as above, and newer than any thread
+  answer the PR's readiness counts (step 6);
 - the latest ledger verdict is `ship`, and no repair is in flight;
 - the PR is not held;
 - the pass is still under the merge cap.
@@ -278,9 +279,13 @@ on its next pass (`check`, or a read of the PR): on `absent`, send it again.
      `rethink` and `fixing`, the `hold` label and any hold the owner set are never repaired;
    - a PR whose only blocker is unresolved review threads (`threads=<n>`), with no review-ship
      hold: the repair worker answers each thread with a change or a reason, and does not resolve
-     it. Readiness here counts a thread whose last comment is a reply from the PR's author as
-     answered (`pr-ready.sh --answered-threads`), so the PR goes READY and to worker-review,
-     which judges each answer: an inadequate one is fix-first.
+     it. Readiness here counts a thread started by someone else (a reviewer, a bot) whose last
+     comment is a reply from the PR's author as answered (`pr-ready.sh --answered-threads`); a
+     thread the author's account started never counts, whoever replies. The PR goes READY and to
+     worker-review, which judges each answer: an inadequate one is fix-first. Such a PR merges
+     only on an App `orchestrate/review` success newer than the newest answer (pr-ready.sh's
+     `answered:<time>`, column 7); an older success, say from before a reply that pushed nothing,
+     sends it to review again.
 
    A PR with a repair in flight (`review-ledger.sh inflight`) gets no second one. A Dependabot
    PR is never pushed to: on a conflict the pass comments `@dependabot rebase`, once per head; a

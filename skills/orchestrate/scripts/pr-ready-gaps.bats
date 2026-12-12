@@ -146,18 +146,27 @@ row() { printf '%s\n' "$output" | awk -F'\t' -v n="$1" '$1 == n { print $2 "\t" 
 }
 
 @test "--answered-threads: a thread whose last comment is a reply from the PR author does not block; another author's still does" {
-  { pr_row 7; pr_row 8; pr_row 9; } | jq -s . >"$FX/prs.json"
-  ans() { jq -n --arg a "$1" --argjson t "$2" '[{isResolved: false, isOutdated: false, latest: {totalCount: $t, nodes: [{author: {login: $a}}]}}]'; }
-  ans me 2 >"$FX/t7-1.json"        # answered by the PR's author
-  ans someone 2 >"$FX/t8-1.json"   # the last reply is someone else's
-  ans me 1 >"$FX/t9-1.json"        # the author's own thread, no reply: not an answer
+  { pr_row 7; pr_row 8; pr_row 9; pr_row 10; } | jq -s . >"$FX/prs.json"
+  ans() { # STARTER LAST TOTAL [AT]
+    jq -n --arg s "$1" --arg a "$2" --argjson t "$3" --arg at "${4:-2026-09-27T02:00:00Z}" '[{isResolved: false, isOutdated: false,
+      starter: {nodes: [{author: {login: $s}}]}, latest: {totalCount: $t, nodes: [{author: {login: $a}, createdAt: $at}]}}]'
+  }
+  ans coderabbitai me 2 >"$FX/t7-1.json"   # a reviewer's thread, answered by the PR's author
+  ans reviewer someone 2 >"$FX/t8-1.json"  # the last reply is someone else's
+  ans reviewer me 1 >"$FX/t9-1.json"       # no reply at all
+  ans me me 2 >"$FX/t10-1.json"            # the author's own thread: never answered, whoever replies
   run ready --answered-threads
   [ "$status" -eq 0 ]
   [ "$(row 7)" = $'READY\t-' ]
   [ "$(row 8)" = $'BLOCK\tthreads=1' ]
   [ "$(row 9)" = $'BLOCK\tthreads=1' ]
-  grep -q 'latest: comments(last:1){totalCount nodes{author{login}}}' "$FX/calls"
-  # Without the flag every unresolved thread blocks, as before.
+  [ "$(row 10)" = $'BLOCK\tthreads=1' ]
+  # Column 7 carries the newest answer, so travel-cycle.sh can ask for a review newer than it.
+  [ "$(printf '%s\n' "$output" | awk -F'\t' '$1 == 7 { print $7 }')" = "answered:2026-09-27T02:00:00Z" ]
+  [ "$(printf '%s\n' "$output" | awk -F'\t' '$1 == 8 { print $7 }')" = "-" ]
+  grep -q 'starter: comments(first:1){nodes{author{login}}} latest: comments(last:1){totalCount nodes{author{login} createdAt}}' "$FX/calls"
+  # Without the flag every unresolved thread blocks and rows keep six columns, as before.
   run ready
   [ "$(row 7)" = $'BLOCK\tthreads=1' ]
+  [ "$(printf '%s\n' "$output" | awk -F'\t' '$1 ~ /^[0-9]+$/ && NF != 6' | wc -l | tr -d ' ')" = 0 ]
 }
