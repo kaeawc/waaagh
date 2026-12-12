@@ -257,9 +257,12 @@ on its next pass (`check`, or a read of the PR): on `absent`, send it again.
    label older than 3 hours with no PR activity is a stalled run: remove the label, journal it,
    and route the issue again next hour, once. `cloud-dispatched` (worker-implement's swap for
    `cloud-dispatch`) is settled by the issue's `work/<N>-auto` PR: while it is open the label
-   stays; once it has merged the label is removed and journaled (`label-cleared`), so a "Part of
-   #N" PR that leaves the issue open makes it a dispatch candidate again, `cloud-ready` kept; with
-   no open PR the label goes once the issue is idle 3 hours.
+   stays; once one merged after the issue's latest dispatch (the journal's `label` row, else the
+   label's timeline event) the label is removed and journaled (`label-cleared`), so a "Part of
+   #N" PR that leaves the issue open makes it a dispatch candidate again, `cloud-ready` kept. A
+   merge from before that dispatch is the previous round's and clears nothing: the new worker may
+   still be running. With no open PR on the branch and none whose body names `#N`, the label goes
+   once the issue is idle 3 hours.
 4. **Merge.** Ask the App broker to merge each PR that meets the rule above. Journal each request,
    and journal the merge once the next read confirms it.
 5. **Review.** Add `cloud-review` to READY PRs that have no verdict at their head, with a cap per
@@ -268,13 +271,20 @@ on its next pass (`check`, or a read of the PR): on `absent`, send it again.
    an hour per PR and at most 2 per stack. A fix-first verdict (the App's `orchestrate/review` is
    `failure` at the head) counts too, even with every check green: once per head (#647). So do,
    once per head:
-   - a PR review-flagged (`pr-ready.sh` SKIP `review:stale`, `review:<verdict>`) or held until
-     review-ship by a repair (SKIP `hold`), that would be BLOCK with a failing check or a
+   - a PR review-flagged (`pr-ready.sh` SKIP `review:stale` or `review:fix-first`) or held
+     until review-ship by a repair (SKIP `hold`), that would be BLOCK with a failing check or a
      conflict without that exclusion (`pr-ready.sh --judged`, column 7). Without this, its hold
-     or stale verdict hides the failure, and a review never sees it READY. A hold the owner set
-     by hand is never repaired;
-   - a PR whose only blocker is unresolved review threads (`threads=<n>`): the repair worker
-     addresses them.
+     or stale verdict hides the failure, and a review never sees it READY. The verdicts
+     `rethink` and `fixing`, the `hold` label and any hold the owner set are never repaired;
+   - a PR whose only blocker is unresolved review threads (`threads=<n>`), with no review-ship
+     hold: the repair worker answers each thread with a change or a reason, and does not resolve
+     it. Readiness here counts a thread whose last comment is a reply from the PR's author as
+     answered (`pr-ready.sh --answered-threads`), so the PR goes READY and to worker-review,
+     which judges each answer: an inadequate one is fix-first.
+
+   A PR with a repair in flight (`review-ledger.sh inflight`) gets no second one. A Dependabot
+   PR is never pushed to: on a conflict the pass comments `@dependabot rebase`, once per head; a
+   failing check waits for the host.
 7. **Dispatch.** Add `cloud-dispatch` to `cloud-ready` issues that have no PR, branch, ledger row
    or open blocker (`open-blockers.sh`), up to the campaign's busy-worker target.
 8. **Hygiene.** Strip attribution lines from PR bodies the workers opened.
@@ -293,8 +303,8 @@ These wait for the host and are not rerouted to the cloud:
 - Manual-test rounds and the verification cadence.
 - Releases. They are cut on the host from a verified-green SHA (`forward-fix.md`, "Releases");
   merging is never frozen for them.
-- Resolving review threads, except on a PR whose only blocker they are: that PR gets
-  `cloud-repair` (step 6).
+- Resolving review threads. A PR whose only blocker they are gets `cloud-repair` (step 6) to
+  answer them, and an answered thread no longer holds it.
 - Kotlin and Gradle repairs that the campaign routes to the host.
 
 Owner questions are queued in `decisions.md` and never block. The stated defaults apply

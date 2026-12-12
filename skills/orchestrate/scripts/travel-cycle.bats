@@ -31,7 +31,8 @@ case "$1" in prs-open) cat "$FX/prs.json" ;; issues) { cat "$FX/issues.json" 2>/
   # gh-read: statuses at a head from $FX/statuses-<sha>.json, a PR from $FX/pull-<n>.json.
   stub gh-read.sh 'r=${@: -1}; case "$r" in *"/statuses"*) s=${r#*commits/}; s=${s%%/*}; cat "$FX/statuses-$s.json" 2>/dev/null || echo "[]" ;;
   *"/pulls/"*) cat "$FX/pull-${r##*/}.json" 2>/dev/null || echo "{}" ;;
-  *"/pulls?state=closed&head=o:work/"*) h=${r#*head=o:work/}; cat "$FX/closed-${h%%-auto*}.json" 2>/dev/null || echo "[]" ;; *) echo "[]" ;; esac'
+  *"/pulls?state=closed&head=o:work/"*) h=${r#*head=o:work/}; cat "$FX/closed-${h%%-auto*}.json" 2>/dev/null || echo "[]" ;;
+  *"/events"*) i=${r#*issues/}; cat "$FX/events-${i%%/*}.json" 2>/dev/null || echo "[]" ;; *) echo "[]" ;; esac'
   # gh: logs every call; creating an issue answers its number (--jq .number).
   printf '#!/usr/bin/env bash\necho "gh $*" >>"$FX/calls"\ncase "$*" in *"repos/o/r/issues -f title="*) echo 77 ;; esac\n' >"$T/bin/gh"; chmod +x "$T/bin/gh"
   echo '[]' >"$FX/prs.json"
@@ -190,7 +191,7 @@ calls() { [ -f "$FX/calls" ] || { echo 0; return; }; grep -cF -- "$1" "$FX/calls
 @test "readiness ignores orchestrate/review, the status this pass requests and checks itself (#610)" {
   run cyc
   [ "$status" -eq 0 ]
-  grep -q -- '^pr-ready.sh --repo o/r --ignore-check orchestrate/review --judged --author me --author app/dependabot$' "$FX/calls"
+  grep -q -- '^pr-ready.sh --repo o/r --ignore-check orchestrate/review --judged --answered-threads --author me --author app/dependabot$' "$FX/calls"
 }
 
 @test "a repaired PR held until review-ship is labelled for review; other holds are not" {
@@ -285,6 +286,8 @@ calls() { [ -f "$FX/calls" ] || { echo 0; return; }; grep -cF -- "$1" "$FX/calls
           {number: 62, labels: [{name: "cloud-ready"}, {name: "cloud-dispatched"}], updatedAt: "2026-11-20T00:00:00Z"},
           {number: 63, labels: [{name: "cloud-ready"}, {name: "cloud-dispatched"}], updatedAt: "2026-11-21T00:00:00Z"}]' >"$FX/issues.json"
   echo '[{"number": 70, "merged_at": "2026-11-20T23:00:00Z"}]' >"$FX/closed-60.json"
+  # No dispatch of 60 in the journal: its label's timeline event dates the dispatch, before the merge.
+  echo '[{"event": "labeled", "label": {"name": "cloud-dispatched"}, "created_at": "2026-11-20T20:00:00Z"}]' >"$FX/events-60.json"
   echo '[{"number": 72, "merged_at": null}]' >"$FX/closed-62.json"   # closed unmerged: no PR left
   pr 71 "" work/61-auto
   export ORCHESTRATE_NOW=1795222800   # 2026-11-21T01:00:00Z
@@ -313,9 +316,14 @@ calls() { [ -f "$FX/calls" ] || { echo 0; return; }; grep -cF -- "$1" "$FX/calls
   printf '80\tSKIP\t%s\tCONFLICTING\t3\thold\tBLOCK conflict\n81\tSKIP\t%s\tMERGEABLE\t2\treview:stale\tBLOCK fail:build\n' "${H40:0:9}" "${B40:0:9}" >"$FX/rows"
   printf '82\tSKIP\t%s\tMERGEABLE\t2\thold\tWAIT\n83\tSKIP\tddddddddd\tCONFLICTING\t3\tlabel:deps\tBLOCK conflict\n' "${C40:0:9}" >>"$FX/rows"
   printf '84\tSKIP\teeeeeeeee\tCONFLICTING\t3\thold\tBLOCK conflict\n' >>"$FX/rows"
-  pr 80; pr 81; pr 82; pr 83; pr 84
-  printf '80\n82\n84\n' >"$FX/held"
-  printf '80\treview-ship\t2026-11-21T00:00:00Z\t0\treview repairing\n82\treview-ship\t2026-11-21T00:00:00Z\t0\treview repairing\n84\towner\t2026-11-21T00:00:00Z\t0\tby hand\n' >"$FX/holds"
+  # 85 review:rethink and 86 review:fixing, both conflicting: not repaired. 87 review:fix-first and
+  # failing, with a repair in flight. 88 held until review-ship, but carrying the owner's hold label.
+  printf '85\tSKIP\t111111111\tCONFLICTING\t3\treview:rethink\tBLOCK conflict\n86\tSKIP\t222222222\tCONFLICTING\t3\treview:fixing\tBLOCK conflict\n' >>"$FX/rows"
+  printf '87\tSKIP\t333333333\tMERGEABLE\t2\treview:fix-first\tBLOCK fail:build\n88\tSKIP\t444444444\tCONFLICTING\t3\thold\tBLOCK conflict\n' >>"$FX/rows"
+  printf '87\tlabel:cloud-repair\t2026-11-20T00:00:00Z\n' >"$FX/inflight-87"
+  pr 80; pr 81; pr 82; pr 83; pr 84; pr 85; pr 86; pr 87; pr 88 hold
+  printf '80\n82\n84\n88\n' >"$FX/held"
+  printf '80\treview-ship\t2026-11-21T00:00:00Z\t0\treview repairing\n82\treview-ship\t2026-11-21T00:00:00Z\t0\treview repairing\n84\towner\t2026-11-21T00:00:00Z\t0\tby hand\n88\treview-ship\t2026-11-21T00:00:00Z\t0\treview repairing\n' >"$FX/holds"
   run cyc
   [ "$status" -eq 0 ]
   grep -qxF 'gh api -X POST repos/o/r/issues/80/labels -f labels[]=cloud-repair' "$FX/calls"
@@ -323,6 +331,7 @@ calls() { [ -f "$FX/calls" ] || { echo 0; return; }; grep -cF -- "$1" "$FX/calls
   [ "$(calls 'issues/82/labels')" -eq 0 ]
   [ "$(calls 'issues/83/labels')" -eq 0 ]
   [ "$(calls 'issues/84/labels')" -eq 0 ]          # the owner's hold: never repaired
+  for n in 85 86 87 88; do [ "$(calls "issues/$n/labels")" -eq 0 ]; done
   grep -q 'review-ledger.sh repair --repo o/r --pr 80 --session label:cloud-repair' "$FX/calls"
   [[ "$output" == *"repairs=2 "* ]]
   [ "$(calls 'app-broker.sh merge')" -eq 0 ]
@@ -341,6 +350,8 @@ calls() { [ -f "$FX/calls" ] || { echo 0; return; }; grep -cF -- "$1" "$FX/calls
   [ "$(calls 'issues/91/labels')" -eq 0 ]          # unreadable threads are no repair
   [ "$(calls 'issues/92/labels')" -eq 0 ]          # not threads only
   [[ "$output" == *"repairs=1 "* ]]
+  # No review-ship hold: once the threads are answered the PR goes READY and to review.
+  [ "$(calls 'review-ledger.sh repair')" -eq 0 ]
   : >"$FX/calls"; export ORCHESTRATE_NOW=$((ORCHESTRATE_NOW + 7200))
   run cyc
   [ "$(calls 'labels[]=cloud-repair')" -eq 0 ]
@@ -375,4 +386,40 @@ calls() { [ -f "$FX/calls" ] || { echo 0; return; }; grep -cF -- "$1" "$FX/calls
   grep -qx "app-broker.sh merge --repo o/r --pr 5 --sha $H40" "$FX/calls"
   [ "$(calls 'labels[]=')" -eq 0 ]
   [[ "$output" == *"pass merged=1 reviews=0 repairs=0 dispatched=0 main=green" ]]
+}
+
+@test "cloud-dispatched: a merge before the latest dispatch is the last round's and keeps the label" {
+  # PR 70 on work/60-auto merged at 23:00; 60 was dispatched again at 00:30 (journal), and its new
+  # worker has no PR yet. 64 has no PR on its branch, but an open PR's body says "Part of #64".
+  jq -n '[{number: 60, labels: [{name: "cloud-ready"}, {name: "cloud-dispatched"}], updatedAt: "2026-11-20T00:00:00Z"},
+          {number: 64, labels: [{name: "cloud-ready"}, {name: "cloud-dispatched"}], updatedAt: "2026-11-20T00:00:00Z"}]' >"$FX/issues.json"
+  echo '[{"number": 70, "merged_at": "2026-11-20T23:00:00Z"}]' >"$FX/closed-60.json"
+  echo '[{"event": "labeled", "label": {"name": "cloud-dispatched"}, "created_at": "2026-11-20T20:00:00Z"}]' >"$FX/events-60.json"
+  pr 71 "" work/other-branch $'Part of #64\n\nMore to do.'
+  ORCHESTRATE_NOW=1795221000 "$SCRIPTS/travel-store.sh" journal --actor cloud-run:0 --action label --detail "item=60 label=cloud-dispatch" --store "$T/store" --repo o/r >/dev/null
+  export ORCHESTRATE_NOW=1795222800   # 2026-11-21T01:00:00Z
+  run cyc --stale-hours 100
+  [ "$status" -eq 0 ]
+  [ "$(calls 'issues/60/labels')" -eq 0 ]          # the merge predates the dispatch
+  # Stale (idle 25h) still clears it when nothing refers to it; an open PR naming #64 keeps 64's.
+  : >"$FX/calls"
+  run cyc
+  grep -qxF 'gh api -X DELETE repos/o/r/issues/60/labels/cloud-dispatched' "$FX/calls"
+  [ "$(calls 'issues/64/labels')" -eq 0 ]
+}
+
+@test "a Dependabot PR is never labelled for repair: a conflict asks it to rebase once per head" {
+  printf '97\tBLOCK\t%s\tCONFLICTING\t3\tconflict\n98\tBLOCK\t%s\tMERGEABLE\t2\tfail:build\n99\tBLOCK\t%s\tMERGEABLE\t3\tthreads=1\n' "${H40:0:9}" "${B40:0:9}" "${C40:0:9}" >"$FX/rows"
+  pr 97 "" dependabot/npm/a; pr 98 "" dependabot/npm/b; pr 99 "" dependabot/npm/c
+  run cyc
+  [ "$status" -eq 0 ]
+  [ "$(calls 'labels[]=cloud-repair')" -eq 0 ]
+  grep -qxF 'gh api -X POST repos/o/r/issues/97/comments -f body=@dependabot rebase' "$FX/calls"
+  [ "$(calls 'issues/98/')" -eq 0 ]                # a failing check waits for the host
+  [ "$(calls 'issues/99/')" -eq 0 ]
+  [ "$(calls 'review-ledger.sh repair')" -eq 0 ]
+  # The same head two hours later: not asked again.
+  : >"$FX/calls"; export ORCHESTRATE_NOW=$((ORCHESTRATE_NOW + 7200))
+  run cyc
+  [ "$(calls 'issues/97/comments')" -eq 0 ]
 }

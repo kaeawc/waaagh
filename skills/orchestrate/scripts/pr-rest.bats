@@ -261,3 +261,19 @@ STUB
   lc add --worktree wt-a --branch lane/a --issues 20 --files a.ts
   [ "$status" -eq 4 ]
 }
+
+@test "rest: --answered-threads reads thread-nodes and agrees with GraphQL on who answered" {
+  { pr_row 1 me false false MERGEABLE "$OKC"; pr_row 2 me false false MERGEABLE "$OKC"; } | jq -s . >"$FX/prs.json"
+  th() { # STARTER LAST TOTAL
+    jq -nc --arg s "$1" --arg l "$2" --argjson t "$3" '{id: "T", isResolved: false, isOutdated: false,
+      starter: {nodes: [{author: {login: $s}, url: "u", body: "the finding"}]},
+      latest: {totalCount: $t, nodes: [{author: {login: $l}, body: "the answer"}]}}'
+  }
+  jq -n --argjson a "$(th reviewer me 2)" --argjson b "$(th reviewer someone 2)" '{"1": [$a], "2": [$b]}' >"$FX/threads.json"
+  both --repo o/r --base main --answered-threads
+  [ "$status" -eq 0 ]
+  [[ "$output" == *$'1\tREADY\t'* ]]
+  [[ "$output" == *$'2\tBLOCK\t'*$'\tthreads=1'* ]]
+  grep -q 'pulls/1/ccr/review_threads' "$FX/rest-calls"
+  grep -q 'pulls/1/comments' "$FX/rest-calls"
+}
