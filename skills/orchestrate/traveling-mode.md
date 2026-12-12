@@ -196,8 +196,9 @@ is `waaagh-bot`, installed on each target repository; the store does not need it
 - **The key.** The owner's `GH_APP_ID` and `GH_APP_PRIVATE_KEY` Actions secrets in that repository.
   No other copy exists.
 - **The token.** One step mints an installation token with `actions/create-github-app-token`,
-  scoped to that repository and to the one permission the write needs (`statuses`, `contents`
-  and `pull-requests`, or `actions` for `rerun` and `dispatch`). It lives only inside that job. It is never printed, passed as an output,
+  scoped to that repository and to the permissions the write needs (`statuses`; `contents` and
+  `pull-requests` for `merge`, plus `workflows` only when the PR changes a file in
+  `.github/workflows`; or `actions` for `rerun` and `dispatch`). It lives only inside that job. It is never printed, passed as an output,
   written to the store, or returned to the caller. Reads use the run's read-only `GITHUB_TOKEN`.
 - **Inputs.** `op` (`status`, `merge`, `rerun` or `dispatch`); `pr` and `sha`, plus `state` and `description`
   for `status` and `method` for `merge`; `run` and `full` (`true` re-runs every job, not only the

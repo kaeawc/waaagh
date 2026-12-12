@@ -66,6 +66,8 @@ Prerequisites, per target repository. Check each one, and fix any that is missin
    - Actions: write (the broker's `rerun`, which worker-triage uses to re-run a flake, #648, and
      its `dispatch`, which worker-implement and worker-repair use to run a post-merge workflow on
      their branch, #659)
+   - Workflows: write (the broker's `merge` of a PR that changes a file in `.github/workflows`;
+     without it those PRs fail to merge and the owner merges them, and every other PR still merges)
 
    The repository has the secrets `GH_APP_ID` and `GH_APP_PRIVATE_KEY`.
 2. **The App broker workflow.** Commit the output of `scripts/app-broker.sh workflow` as

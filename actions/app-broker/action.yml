@@ -3,7 +3,10 @@
 # `repository_dispatch` event of type app-broker, or on a manual workflow_dispatch. It acts as the
 # repository's GitHub App for a cloud session that must never see the App's key:
 #   op=status  post the `orchestrate/review` commit status on a PR's head
-#   op=merge   merge that PR at that head once the App's own `orchestrate/review` there is success
+#   op=merge   merge that PR at that head once the App's own `orchestrate/review` there is success.
+#              A PR that changes a file in .github/workflows also needs the App's Workflows write
+#              (GitHub answers 403 without it); only such a merge asks for it, so a repository whose
+#              App lacks it still merges every other PR
 #   op=rerun   re-run the failed jobs (or, with full=true, every job) of a failed workflow run, once:
 #              the run must be completed, not a success, on its first attempt and not from a fork
 #              (#648: a cloud session's own rerun-failed-jobs is a 403, it has no Actions write)
@@ -13,7 +16,7 @@
 #              there and may not be the broker itself
 # The request comes from the triggering event (client_payload, or the dispatch inputs): op, pr, sha,
 # state, description, method; run and full for op=rerun; workflow and ref for op=dispatch. The App token is minted here, scoped to this repository and to the
-# one permission the write needs, used once and never printed or passed on. Reads use read-token.
+# permissions the write needs, used once and never printed or passed on. Reads use read-token.
 # Inputs reach the shell only through the environment: no expression is spliced into a script.
 name: waaagh App broker
 description: Post orchestrate/review, merge at a reviewed head, re-run a failed workflow run or dispatch a workflow on a work branch as the repository's GitHub App, for callers that never hold the App's key.
@@ -118,8 +121,16 @@ runs:
         head=$(jq -r .head.sha <<<"$pr")
         [[ "$head" == "$SHA" ]] || { echo "::error::PR $PR head is $head, not $SHA: nothing done"; exit 1; }
         [[ "$(jq -r .head.repo.full_name <<<"$pr")" == "$GH_REPO" ]] || { echo "::error::PR $PR comes from a fork: nothing done"; exit 1; }
+        workflows=false
+        if [[ "$OP" == merge ]]; then
+          # Both names of a rename. GitHub lists at most 3000 files: past that, assume it has one.
+          files=$(gh api --paginate "repos/$GH_REPO/pulls/$PR/files?per_page=100" --jq '.[] | .filename, (.previous_filename // empty)') ||
+            { echo "::error::cannot list the files of PR $PR: nothing done"; exit 1; }
+          if grep -q '^\.github/workflows/' <<<"$files" || (($(jq -r '.changed_files // 0' <<<"$pr") > 3000)); then workflows=true; fi
+        fi
         {
           echo "op=$OP"
+          echo "workflows=$workflows"
           echo "pr=$PR"
           echo "sha=$SHA"
           echo "state=$STATE"
@@ -138,6 +149,8 @@ runs:
         permission-statuses: ${{ steps.request.outputs.op == 'status' && 'write' || '' }}
         permission-contents: ${{ steps.request.outputs.op == 'merge' && 'write' || '' }}
         permission-pull-requests: ${{ steps.request.outputs.op == 'merge' && 'write' || '' }}
+        # Asking for a permission the App lacks fails the mint, so only when the PR needs it.
+        permission-workflows: ${{ steps.request.outputs.workflows == 'true' && 'write' || '' }}
         permission-actions: ${{ (steps.request.outputs.op == 'rerun' || steps.request.outputs.op == 'dispatch') && 'write' || '' }}
 
     - name: Post the orchestrate/review status
