@@ -43,7 +43,8 @@ The full reference is `../orchestrate/routines.md`. Read it first. Also read
      `job_config.ccr.environment_id`, or ask the user.
 
    Stop and ask the user about what only they can do: installing the GitHub App, its secrets,
-   its permissions (Actions write too: worker-triage re-runs a flake through the broker's `rerun`,
+   its permissions (Workflows write too, to merge a PR that changes a workflow file; and Actions
+   write: worker-triage re-runs a flake through the broker's `rerun`,
    #648, and worker-implement and worker-repair run a post-merge workflow through its `dispatch`,
    #659), creating the private state store, creating a cloud environment.
    A broker workflow committed before `rerun` or `dispatch` existed refuses that op: regenerate it with
