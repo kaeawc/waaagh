@@ -16,6 +16,8 @@
 #            while the agent's dispatches in the last rolling hour reach its cap (--cap, else
 #            ORCHESTRATE_EXTERNAL_HOURLY_CAP; none when neither is set). On success the issue is
 #            claimed by the row ext:pending-<N> (N the first issue) and the dispatch is logged.
+#            The log line is written first and removed again when the claim is refused, so a
+#            reserve killed mid-claim leaves a counted dispatch, never a row with no log line.
 #            B must be work/<N>-<slug>. The cap check, the claim and the log line run under one
 #            lock (_slots.sh slot_lock on <state dir>/external-dispatch), so parallel reserves
 #            never pass the cap together; it waits ORCHESTRATE_EXTERNAL_LOCK_WAIT seconds (default
@@ -33,11 +35,15 @@
 #            session with no active lane (record it with reserve + bind, or retire it), "dead: ID
 #            issues N" for an active lane whose session is gone, "pending: issue N reserved ISO"
 #            for a reservation never bound, and "expired: issue N reserved ISO" for one older than
-#            the TTL (--ttl, else ORCHESTRATE_EXTERNAL_PENDING_TTL, else 7200 seconds; a
-#            reservation with no logged dispatch never expires). --apply ends each dead lane and
-#            each expired reservation (abandoned). It needs a complete live list: it is refused
-#            (exit 3, nothing changed) when FILE holds no ID, or when it would end more than half
-#            of the bound lanes, unless --force (which overrides only the second).
+#            the TTL (--ttl, else ORCHESTRATE_EXTERNAL_PENDING_TTL, else 7200 seconds) or with no
+#            logged dispatch at all (left by an older copy that logged after the claim; reads
+#            "reserved -"). --apply ends each dead lane and each expired reservation (abandoned),
+#            reading and ending under the dispatch lock, so a reserve running meanwhile is never
+#            judged on its half-written state (exit 4 when the lock stays busy); a lane that ended
+#            between the read and the end prints "no active lane ..." and is skipped. It needs a
+#            complete live list: it is refused (exit 3, nothing changed) when FILE holds no ID,
+#            or when it would end more than half of the bound lanes, unless --force (which
+#            overrides only the second).
 #   pool     K free candidates (issues-ranked.sh ... | wc -l) against the idle lanes: live
 #            sessions in FILE with no active lane. Prints "ok: ..." or "low: ..." (exit 3) when K
 #            is below the idle count: split large issues into sub-issues, do not file new feature
@@ -120,11 +126,19 @@ reserved_at() {
   t=$(reserved_epoch "$1")
   if [[ -n "$t" ]]; then orch_iso "$t"; else echo "-"; fi
 }
-# expired N: the reservation for first issue N is older than the TTL (never when none was logged).
+# expired N: the reservation for first issue N is older than the TTL, or has no logged dispatch.
+# reserve logs before it claims, so a row with no log line is no reserve in flight: an older copy
+# killed between its claim and its log line left it, and it has no time to count from.
 expired() {
   local t
   t=$(reserved_epoch "$1")
-  [[ -n "$t" ]] && (($(orch_now) - t > ttl))
+  [[ -z "$t" ]] || (($(orch_now) - t > ttl))
+}
+# unlog LINE: remove LINE, the last line of the dispatch log, written by this reserve (under the lock).
+unlog() {
+  local tmp="$dlog.tmp.$$"
+  awk -v l="$1" 'NR > 1 { print p } { p = $0 } END { if (NR && p != l) print p }' "$dlog" >"$tmp"
+  if [[ -s "$tmp" ]]; then mv -f "$tmp" "$dlog"; else rm -f "$tmp" "$dlog"; fi
 }
 # dispatch_lock: hold the dispatch lock (fd 8) until this run exits; exit 4 after the wait.
 dispatch_lock() {
@@ -167,11 +181,16 @@ case "$cmd" in
         claim set --worktree "$key" --status abandoned >/dev/null 8>&- || true
       fi
     done < <(ext_rows)
-    rc=0
+    # Log first: a reserve killed during the claim (its lane-claim.sh may still finish) leaves a
+    # dispatch the cap counts and the TTL ages, never a pending row with no log line (#738).
+    line="$now"$'\t'"$agent"$'\t'"$issues" rc=0
+    printf '%s\n' "$line" >>"$dlog"
     claim add --worktree "ext:pending-$first" --branch "$branch" --issues "$issues" \
       ${files:+--files "$files"} --agent "external:$agent" 8>&- || rc=$?
-    ((rc == 0)) || exit "$rc"
-    printf '%s\t%s\t%s\n' "$now" "$agent" "$issues" >>"$dlog" ;;
+    if ((rc != 0)); then
+      unlog "$line"
+      exit "$rc"
+    fi ;;
   bind)
     if ext_rows | awk -F'\t' -v k="ext:$session" '$1 == k { f = 1 } END { exit !f }'; then
       echo "refused: session $session already holds an active lane (one task per conversation)"; exit 3
@@ -187,6 +206,9 @@ case "$cmd" in
       fi
     done < <(ext_rows) ;;
   reconcile)
+    # --apply reads and ends under the dispatch lock: a reserve between ending an expired row and
+    # claiming the issue again must not have its fresh row ended as the old one (#738).
+    if [[ "$apply" == yes ]]; then dispatch_lock; fi
     ids=$(live_ids) rows=$(ext_rows) rc=0 ends="" bound=0 dead=0
     while IFS= read -r id; do
       [[ -n "$id" ]] || continue
@@ -219,7 +241,15 @@ case "$cmd" in
       echo "refused: --apply would end $dead of $bound bound lanes; check the live list is complete, or add --force (nothing ended)"
       exit 3
     fi
-    for key in $ends; do claim set --worktree "$key" --status abandoned >/dev/null || rc=$?; done
+    for key in $ends; do
+      r=0 out=$(exec 8>&-; claim set --worktree "$key" --status abandoned) || r=$?
+      # Ended since the read (released, bound, set by hand): nothing left to end.
+      if ((r == 3)); then
+        echo "$out (ended since reconcile read it; skipped)"
+      elif ((r != 0)); then
+        rc=$r
+      fi
+    done
     exit "$rc" ;;
   pool)
     rows=$(ext_rows) idle=0
