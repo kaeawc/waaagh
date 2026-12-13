@@ -46,10 +46,11 @@ payload=""
 IFS= read -r -d '' payload || true
 wdir=""
 
-# ask WHY: the fail-closed decision, in lane-safety.sh's own shape; exit 0. Built without jq when jq
+# ask ID WHY: the fail-closed decision, in lane-safety.sh's own shape, ending [ID] (its stable rule
+# id, #638); exit 0. Built without jq when jq
 # itself is what broke (#598 review): the reason is cut to printable ASCII, no quote or backslash.
 ask() {
-  local r="lane safety: $1; approve only if you know the command is safe" o=""
+  local r="lane safety: $2; approve only if you know the command is safe [$1]" o=""
   o=$(jq -cn --arg r "$r" '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: $r}}' 2>/dev/null) || o=""
   # shellcheck disable=SC1003 # the tr set is a double quote and a backslash, not an escape
   if [[ "$o" != *'"permissionDecision":"ask"'* ]]; then r=$(LC_ALL=C tr -cd ' -~' <<<"$r" | tr -d '"\\'); o='{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"'"$r"'"}}'; fi
@@ -89,7 +90,7 @@ bounded() {
 }
 
 wdir=$(mktemp -d "${TMPDIR:-/tmp}/lane-safety-hook.XXXXXX" 2>/dev/null) || wdir=$(mktemp -d /tmp/lane-safety-hook.XXXXXX 2>/dev/null) || wdir=""
-[[ -n "$wdir" ]] || ask "lane-safety-hook.sh could not make a temp dir, so lane-safety.sh did not run"
+[[ -n "$wdir" ]] || ask ls-hook-tempdir "lane-safety-hook.sh could not make a temp dir, so lane-safety.sh did not run"
 trap 'rm -rf "$wdir"' EXIT
 
 # --- self-check, once per version of lane-safety.sh ----------------------------------------------
@@ -111,17 +112,17 @@ if [[ -z "$key" || ! -e "$stamps/$key" ]]; then
   elif [[ -z "$out" ]]; then why="exit 0, no output"
   elif [[ "$out" != *'"permissionDecision":"deny"'* ]]; then why="exit 0, not denied: $out"
   else why=""; fi
-  [[ -z "$why" ]] || ask "the hook failed its self-check (lane-safety.sh did not deny rm -rf ~ with a fake HOME: $why); lane-safety.sh may be broken"
+  [[ -z "$why" ]] || ask ls-hook-selfcheck "the hook failed its self-check (lane-safety.sh did not deny rm -rf ~ with a fake HOME: $why); lane-safety.sh may be broken"
   if [[ -n "$key" ]] && mkdir -p "$stamps" 2>/dev/null; then : >"$stamps/$key" 2>/dev/null || true; fi
 fi
 
 # --- the call -------------------------------------------------------------------------------------
 left=$((26 - SECONDS))
-((left >= 1)) || ask "the self-check used the hook's time; try the call again"
+((left >= 1)) || ask ls-hook-budget "the self-check used the hook's time; try the call again"
 # lane-safety.sh's own deadline (default 24) kept 2 seconds inside the wrapper's, so it ends itself.
 dl=$((left - 2)); ((dl <= ${WAAAGH_LANE_SAFETY_DEADLINE:-24})) || dl=${WAAAGH_LANE_SAFETY_DEADLINE:-24}; ((dl >= 1)) || dl=1
 bounded "$left" "$payload" env WAAAGH_LANE_SAFETY_DEADLINE="$dl" "$script"
-if [[ $timedout == yes ]]; then ask "lane-safety.sh did not finish in $left seconds"; fi
+if [[ $timedout == yes ]]; then ask ls-hook-timeout "lane-safety.sh did not finish in $left seconds"; fi
 case $rc in
   0 | 2)
     out="" err=""
@@ -130,5 +131,5 @@ case $rc in
     [[ -z "$out" ]] || printf '%s' "$out"
     [[ -z "$err" ]] || printf '%s' "$err" >&2
     exit "$rc" ;;
-  *) ask "lane-safety.sh failed (exit $rc: $(first_err))" ;;
+  *) ask ls-hook-failed "lane-safety.sh failed (exit $rc: $(first_err))" ;;
 esac
