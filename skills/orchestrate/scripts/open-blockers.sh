@@ -93,7 +93,7 @@ for n in "${issues[@]}"; do
     ($repo | gsub("\\."; "\\.")) as $re
     # "no longer blocked by #N" (or "not", or the contraction) states no blocker; anything less clear blocks.
     | [.[] | split("\n")[]
-       | gsub("\\b(no longer|not|isn.t)\\s+blocked\\s+by\\b[:\\s]*\\S*"; ""; "i")
+       | gsub("\\b(no longer|not|isn.t)\\s+blocked\\s+by\\b([:\\s]*(issues?\\b)?[:\\s]*#?[0-9]+(\\s*(,|and|&)\\s*#?[0-9]+)*|[:\\s]*\\S*)"; ""; "i")
        | select(test("\\bblocked\\s+by\\b"; "i"))
        | sub("^.*?\\bblocked\\s+by\\b"; ""; "i") as $rest
        | ([$rest | scan("(?:^|[^\\w/])#(\\d+)\\b") | .[0]]

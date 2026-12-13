@@ -96,6 +96,10 @@ Lane briefs and role templates state them; `roles/_common.md` rules 1 and 6 carr
    information. A stopped lane is not resumed on a monitor expiry alone; the orchestrator
    treats such a notification as noise (the "Stopping lanes" table above) and waits for the
    gate's own exit.
+   Device e2e loops and emulator or simulator boots are gates under this rule: they run in the
+   foreground with a timeout sized to the loop, and one that won't fit in a single call is split
+   into several foreground calls, never a background job plus a monitor (#671). Lanes that put
+   them in the background each sent 2 or 3 interim "waiting on its own background work" notices.
 2. **Confirm device ownership before acting.** The device lock records the lane's devices:
    `device-lock.sh claim --name <lane> --device <serial or UDID>` (a simulator the lane creates
    after the claim is added with `record --token <T> --device <UDID>`). Before any `adb` or

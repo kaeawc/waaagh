@@ -677,3 +677,31 @@ set_issue() { jq "(.[] | select(.number == $1)) |= ($2)" "$FX/issues.json" >"$FX
   run cyc --stale-hours 999999
   [[ "$output" == *"repairs=0 "* ]]
 }
+
+@test "route: a request whose label GitHub refused is retried after --route-hours, not --route-again-hours" {
+  for n in 40 41; do unrouted "$n"; done
+  unrouted 77 route-request   # an open request, without the label
+  # The comment posts; adding cloud-triage is refused.
+  printf '#!/usr/bin/env bash\necho "gh $*" >>"$FX/calls"\ncase "$*" in *"issues/77/labels"*) exit 1 ;; esac\n' >"$T/bin/gh"
+  run cyc
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"cloud-triage could not be added to #77"* ]]
+  [[ "$output" == *"route-request issue #77 supply=0 batch=40,41"* ]]
+  # Within --route-hours: nothing new. Past it, well inside --route-again-hours: asked again.
+  export ORCHESTRATE_NOW=$((ORCHESTRATE_NOW + 7 * 3600)); : >"$FX/calls"
+  run cyc
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"route-request issue #77 supply=0 batch=40,41"* ]]
+  [ "$(calls 'issues/77/comments')" -eq 1 ]
+}
+
+@test "route: a request whose label was added still waits --route-again-hours for the same batch" {
+  for n in 40 41; do unrouted "$n"; done
+  unrouted 77 route-request
+  run cyc
+  [[ "$output" == *"route-request issue #77 supply=0 batch=40,41"* ]]
+  export ORCHESTRATE_NOW=$((ORCHESTRATE_NOW + 7 * 3600)); : >"$FX/calls"
+  run cyc
+  [[ "$output" != *"batch=40,41"* ]]
+  [[ "$output" == *"nothing unrouted to route"* ]]
+}

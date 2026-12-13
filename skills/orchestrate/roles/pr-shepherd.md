@@ -30,6 +30,13 @@ and a verdict anywhere else does not hold the PR.
    worker with the findings (SKILL.md "Engines"; confirm it read them) and `review-ledger.sh fix`.
    Cloud: `cloud-dispatch.sh` repair (`roles/cloud-dispatch.md`), which records the repair. The
    script lists one repair at a time; `wait ... repair-queued` lines wait for the next pass.
+   A fix-first whose note starts `red:` (`review-ledger.sh latest --pr N`) came from a per-PR
+   merge loop (`pr-merge.sh --route-red`, #666) on a head a ship covered: no reviewer findings, the
+   note names the failing checks and failure-triage.sh's call. It routes like any fix-first: a
+   Hive PR (an engine that merges on green) prints `hold` first, then `repair engine:hive`; Hive and
+   cloud repairs go to their engine as above, with the `red:` note as the findings; a local one is
+   the PR doctor's CI step (`roles/pr-doctor.md`). It is not a review, so shepherd.sh never takes
+   its head as the reviewed head.
 4. `follow-up` (the PR merged while its verdict was fix-first or rethink): file each blocker and
    should-fix finding as a follow-up issue, a serious one (a policy or admission bypass) at once to
    a lane; then `"{{SCRIPTS}}/shepherd.sh" followed --repo {{REPO}} --pr N --issue M`. A
