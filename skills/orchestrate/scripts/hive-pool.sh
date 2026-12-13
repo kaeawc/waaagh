@@ -64,10 +64,12 @@ while (($#)); do
 done
 
 repo_re='^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$'
+max_n=1000 # the largest cap, reserve, demand or running count taken from outside
 [[ -z "$repo" || "$repo" =~ $repo_re ]] || usage_err "--repo takes OWNER/REPO, not: $repo"
 if [[ "$cmd" == beat ]]; then
   [[ -n "$repo" ]] || usage_err "beat needs --repo OWNER/REPO"
-  [[ "$demand" =~ ^[0-9]+$ ]] || usage_err "beat needs --demand N (a whole number)"
+  # Bounded before any arithmetic: a number past 64 bits would wrap to a negative demand (#718 review).
+  [[ "$demand" =~ ^[0-9]{1,4}$ ]] && ((10#$demand <= max_n)) || usage_err "beat needs --demand N (a whole number up to $max_n)"
   [[ -z "$workers" && "$running_set" == no ]] || usage_err "beat takes no --workers or --running"
 else
   [[ -z "$demand" ]] || usage_err "--demand is for beat only"
@@ -78,7 +80,8 @@ else
   if [[ "$running_set" == yes && -n "$running" ]]; then
     IFS=, read -r -a pairs <<<"$running"
     for p in "${pairs[@]}"; do
-      [[ "$p" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+=[0-9]+$ ]] || usage_err "--running takes OWNER/REPO=N,..., not: $p"
+      [[ "$p" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+=([0-9]{1,4})$ ]] && ((10#${BASH_REMATCH[1]} <= max_n)) ||
+        usage_err "--running takes OWNER/REPO=N,... with N up to $max_n, not: $p"
     done
   fi
 fi
@@ -110,14 +113,14 @@ one_number() {
   local v
   if [[ ! -f "$1" ]]; then echo "$2"; return; fi
   v=$(sed -e 's/#.*//' -e 's/[[:space:]]//g' "$1" | grep -v '^$' || true)
-  [[ "$v" =~ ^[0-9]+$ ]] || usage_err "$1: $3 must be one whole number, not: ${v:-<empty>}"
+  [[ "$v" =~ ^[0-9]{1,4}$ ]] && ((10#$v <= max_n)) || usage_err "$1: $3 must be one whole number up to $max_n, not: ${v:-<empty>}"
   echo "$((10#$v))"
 }
 cap=$(one_number "$pool/hive-cap" 15 hive-cap)
 reserve=$(one_number "$pool/hive-reserve" 1 hive-reserve)
 weights=""
 if [[ -f "$pool/hive-weights" ]]; then
-  weights=$(sed -e 's/\r$//' -e 's/#.*//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "$pool/hive-weights" | grep -v '^$' || true)
+  weights=$(sed -e 's/\r$//' -e 's/#.*//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/[[:space:]][[:space:]]*/ /g' "$pool/hive-weights" | grep -v '^$' || true)
   while read -r w_repo w_val w_more; do
     [[ -n "$w_repo" ]] || continue
     [[ "$w_repo" =~ $repo_re && "$w_val" =~ ^[0-9]+(\.[0-9]+)?$ && -z "$w_more" ]] && awk -v w="$w_val" 'BEGIN { exit !(w > 0) }' ||
@@ -169,7 +172,8 @@ jq -rn --arg cmd "$cmd" --arg repo "$repo" --argjson cap "$cap" --argjson reserv
   | (reduce $act[] as $a ({}; .[$a.repo] = $a.demand)) as $dem
   | ($act | sort_by(-.weight, .repo)) as $ord
   | (reduce range(0; [$P, ($ord | length)] | min) as $i ({}; .[$ord[$i].repo] = 1)) as $floor
-  | (reduce range(0; [$P - ($floor | length), 0] | max) as $_ ($floor;
+  # One slot per pass, and never more passes than slots anyone still wants.
+  | (reduce range(0; [([$P - ($floor | length), ([$act[].demand] | add // 0) - ($floor | length)] | min), 0] | max) as $_ ($floor;
       . as $s
       | [$act[] | select(($s[.repo] // 0) < .demand)
           | {repo, weight, k: ((($s[.repo] // 0) + 1) / .weight)}] as $cand

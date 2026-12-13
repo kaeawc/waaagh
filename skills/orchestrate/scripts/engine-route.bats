@@ -246,3 +246,12 @@ STUB
   run plan --free hive=auto2
   [ "$status" -eq 2 ]
 }
+
+@test "--free naming one engine twice exits 2, hive=auto included (#718 review)" {
+  issues 1:cloud-ready
+  run plan --free hive=3,hive=auto --hive-running o/a=0
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"twice"* ]]
+  run plan --free local=1,local=2
+  [ "$status" -eq 2 ]
+}

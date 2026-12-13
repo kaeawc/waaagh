@@ -88,7 +88,10 @@ usage_err() { echo "engine-route.sh: $1" >&2; exit 2; }
 [[ -n "$free" ]] || usage_err "plan needs --free local=N,hive=M,cloud=K"
 f_local=0 f_hive=0 f_cloud=0 hive_auto=no
 IFS=, read -r -a pairs <<<"$free"
+seen=" "
 for p in "${pairs[@]}"; do
+  [[ "$seen" != *" ${p%%=*} "* ]] || usage_err "--free names ${p%%=*} twice: $free"
+  seen+="${p%%=*} "
   if [[ "$p" == hive=auto ]]; then hive_auto=yes; continue; fi
   [[ "$p" =~ ^(local|hive|cloud)=([0-9]+)$ ]] || usage_err "--free takes local=N,hive=M,cloud=K, not: $p"
   printf -v "f_${BASH_REMATCH[1]}" '%d' "$((10#${BASH_REMATCH[2]}))"

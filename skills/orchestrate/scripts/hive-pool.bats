@@ -169,3 +169,32 @@ beat() { ORCHESTRATE_NOW=$((ORCHESTRATE_NOW - ${3:-0})) "$HP" beat --repo "$1" -
   [ "$status" -eq 2 ]
   [[ "$output" == *"hive-cap"* ]]
 }
+
+@test "a tab between repo and weight in hive-weights is read like a space (#718 review)" {
+  beat o/a 50; beat o/b 50
+  mkdir -p "$POOL"; printf "o/a\t3\no/b \t 1\n" >"$POOL/hive-weights"
+  echo 9 >"$POOL/hive-cap"   # pool 8
+  run hp share --running ""
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "o/a share=6 demand=50 running=0" ]
+  [ "${lines[1]}" = "o/b share=2 demand=50 running=0" ]
+}
+
+@test "numbers from outside are bounded: a huge cap, demand or running count exits 2 and writes nothing (#718 review)" {
+  run hp beat --repo o/a --demand 9223372036854775808
+  [ "$status" -eq 2 ]
+  run hp beat --repo o/a --demand 1001
+  [ "$status" -eq 2 ]
+  [ ! -e "$POOL/demand" ]
+  run hp share --running o/a=99999999999999999999
+  [ "$status" -eq 2 ]
+  mkdir -p "$POOL"; echo 99999999999999999999 >"$POOL/hive-cap"
+  run hp share --running ""
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"hive-cap"* ]]
+  # The largest cap allowed answers at once, with the loop bounded by what is asked for.
+  echo 1000 >"$POOL/hive-cap"; beat o/a 2
+  run hp share --running ""
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "o/a share=2 demand=2 running=0" ]
+}
