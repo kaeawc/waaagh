@@ -115,6 +115,97 @@ reserve() { ext reserve --issues "$1" --branch "work/${1%%,*}-x" "${@:2}"; }
   [ "$output" = $'unknown: conv-z\npending: issue 3 reserved 2027-01-15T08:00:00Z' ]
 }
 
+@test "reconcile --apply refuses an empty live list: every bound lane would read dead" {
+  reserve 1; ext bind --issues 1 --session conv-a
+  reserve 2; ext bind --issues 2 --session conv-b
+  printf '# nothing found\n\n' >"$BATS_TEST_TMPDIR/live"
+  run ext reconcile --live "$BATS_TEST_TMPDIR/live"
+  [ "$status" -eq 0 ]
+  [ "$output" = $'dead: conv-a issues 1\ndead: conv-b issues 2' ]
+  run ext reconcile --live "$BATS_TEST_TMPDIR/live" --apply --force
+  [ "$status" -eq 3 ]
+  [ "${lines[2]}" = "refused: $BATS_TEST_TMPDIR/live lists no live session; --apply needs the complete list (nothing ended)" ]
+  [ "$(cut -f6 "$STATE/lanes.tsv")" = $'active\nactive' ]
+  run reserve 1
+  [ "$status" -eq 3 ]
+}
+
+@test "reconcile --apply refuses to end more than half the bound lanes without --force" {
+  reserve 1; ext bind --issues 1 --session conv-a
+  reserve 2; ext bind --issues 2 --session conv-b
+  reserve 3; ext bind --issues 3 --session conv-c
+  printf 'conv-a\n' >"$BATS_TEST_TMPDIR/live"
+  run ext reconcile --live "$BATS_TEST_TMPDIR/live" --apply
+  [ "$status" -eq 3 ]
+  [ "${lines[2]}" = "refused: --apply would end 2 of 3 bound lanes; check the live list is complete, or add --force (nothing ended)" ]
+  [ "$(cut -f6 "$STATE/lanes.tsv")" = $'active\nactive\nactive' ]
+  run ext reconcile --live "$BATS_TEST_TMPDIR/live" --apply --force
+  [ "$status" -eq 0 ]
+  [ "$(cut -f6 "$STATE/lanes.tsv")" = $'active\nabandoned\nabandoned' ]
+}
+
+@test "parallel reserves under a cap of 1: exactly one succeeds and one dispatch is logged" {
+  local i pids="" ok=0 capped=0 rc
+  for i in 1 2 3 4; do
+    "$SCRIPTS/external-lane.sh" reserve --issues "1$i" --branch "work/1$i-x" --cap 1 --agent bot --repo o/r \
+      >"$BATS_TEST_TMPDIR/out.$i" 2>&1 3>&- &
+    pids+="$! "
+  done
+  for i in $pids; do
+    rc=0
+    wait "$i" || rc=$?
+    if [ "$rc" -eq 0 ]; then ok=$((ok + 1)); fi
+    if [ "$rc" -eq 5 ]; then capped=$((capped + 1)); fi
+  done
+  [ "$ok" -eq 1 ]
+  [ "$capped" -eq 3 ]
+  [ "$(wc -l <"$STATE/external-dispatch.log" | tr -d ' ')" -eq 1 ]
+  [ "$(cut -f6 "$STATE/lanes.tsv")" = active ]
+  [ ! -e "$STATE/external-dispatch/.lock" ]
+}
+
+@test "a reservation past the pending TTL is expired: reserve claims its issue again, reconcile ends it" {
+  reserve 7
+  reserve 8
+  ORCHESTRATE_NOW=1800003600 run reserve 7
+  [ "$status" -eq 3 ]
+  [ "$output" = "conflict: lane ext:pending-7 has issue 7" ]
+  printf 'conv-z\n' >"$BATS_TEST_TMPDIR/live"
+  ORCHESTRATE_NOW=1800007201 run ext reconcile --live "$BATS_TEST_TMPDIR/live"
+  [ "$output" = $'unknown: conv-z\nexpired: issue 7 reserved 2027-01-15T08:00:00Z\nexpired: issue 8 reserved 2027-01-15T08:00:00Z' ]
+  ORCHESTRATE_NOW=1800000100 run ext reconcile --live "$BATS_TEST_TMPDIR/live" --ttl 60
+  [[ "$output" == *"expired: issue 7 "* ]]
+  ORCHESTRATE_NOW=1800007201 run --separate-stderr reserve 7
+  [ "$status" -eq 0 ]
+  [ "$output" = "ok: lane ext:pending-7 claimed issues 7 files -" ]
+  [ "$stderr" = "expired: issue 7 reserved 2027-01-15T08:00:00Z; ending ext:pending-7" ]
+  [ "$(grep -c $'^ext:pending-7\t.*\tabandoned$' "$STATE/lanes.tsv")" -eq 1 ]
+  [ "$(grep -c $'^ext:pending-7\t.*\tactive$' "$STATE/lanes.tsv")" -eq 1 ]
+  ORCHESTRATE_NOW=1800007201 run ext reconcile --live "$BATS_TEST_TMPDIR/live" --apply
+  [ "$status" -eq 0 ]
+  [ "$(grep -c $'^ext:pending-8\t.*\tabandoned$' "$STATE/lanes.tsv")" -eq 1 ]
+  [ "$(grep -c $'^ext:pending-7\t.*\tactive$' "$STATE/lanes.tsv")" -eq 1 ]
+  run ext reconcile --live "$BATS_TEST_TMPDIR/live" --ttl 0
+  [ "$status" -eq 2 ]
+}
+
+@test "release with only an ended reservation reports no active lane; an ended bound row keeps its status" {
+  reserve 7
+  ext release --issues 7
+  run ext release --issues 7
+  [ "$status" -eq 3 ]
+  [ "$output" = "no active lane ext:pending-7" ]
+  [ "$(cut -f6 "$STATE/lanes.tsv")" = abandoned ]
+  reserve 8; ext bind --issues 8 --session conv-a
+  "$SCRIPTS/lane-claim.sh" set --worktree ext:conv-a --status merged --repo o/r
+  reserve 9; ext bind --issues 9 --session conv-a
+  printf 'conv-b\n' >"$BATS_TEST_TMPDIR/live"
+  run ext reconcile --live "$BATS_TEST_TMPDIR/live" --apply --force
+  [ "$status" -eq 0 ]
+  [ "$output" = $'unknown: conv-b\ndead: conv-a issues 9' ]
+  [ "$(cut -f3,6 "$STATE/lanes.tsv")" = $'7\tabandoned\n8\tmerged\n9\tabandoned' ]
+}
+
 @test "pool flags fewer free candidates than idle lanes" {
   reserve 1; ext bind --issues 1 --session conv-a
   printf 'conv-a\nconv-b\nconv-c\n' >"$BATS_TEST_TMPDIR/live"

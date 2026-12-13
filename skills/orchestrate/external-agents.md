@@ -24,6 +24,14 @@ requested titles survived a single request but not a batch, and lanes keyed by n
    between. One task per conversation: a session that already holds an active lane is refused.
 3. **Release a dropped request.** No session came back: `external-lane.sh release --issues N` ends
    the reservation. End a finished lane as any other: `lane-claim.sh set --worktree ext:<ID> --status merged|closed|abandoned`.
+   `set` changes only the active row with that key: an earlier, ended row for the same key (a
+   session bound again, an issue reserved again) keeps its status, and with no active row it
+   answers `no active lane` (exit 3).
+4. **Reservations expire.** A reservation never bound or released (a dispatch dropped and then
+   forgotten) would hold its issue for every engine. One older than the pending TTL, 2 hours by
+   default (`--ttl SECONDS` or `ORCHESTRATE_EXTERNAL_PENDING_TTL`), counts from its logged dispatch
+   and is treated as abandoned: `reserve` on its issue ends it first and claims the issue again,
+   and `reconcile` reports it `expired:` (`--apply` ends it). Bind a session within the TTL.
 
 `external-lane.sh list` shows the active external lanes and the reservations not yet bound.
 
@@ -33,7 +41,8 @@ The agent creates at most a set number of conversations per rolling hour, and a 
 is silently dropped. Set the cap (`--cap K` or `ORCHESTRATE_EXTERNAL_HOURLY_CAP`): `reserve` then
 answers `wait: ... not before <ISO>` (exit 5) while the agent's dispatches in the last hour reach
 it; keep the issue queued and dispatch it after that time. A released (dropped) dispatch still
-counts. Send every dispatch from one hub conversation the agent already belongs to; asking it in a
+counts. The cap check, the claim and the log line run under one lock, so parallel reserves (two
+orchestrator sessions, a backgrounded loop) never pass the cap together. Send every dispatch from one hub conversation the agent already belongs to; asking it in a
 conversation it had not joined sat for about 50 minutes and then started a duplicate session.
 
 ## The session prompt
@@ -88,7 +97,14 @@ were live, so idle ones never got work. Each triage pass (`roles/triage-tick.md`
 sessions from the chat system (membership plus the naming convention) into a file, one ID per line,
 and runs `"$SCRIPTS/external-lane.sh" reconcile --live FILE`: `unknown:` is a live session with no
 lane (give it work through reserve + bind, or retire it), `dead:` a lane whose session is gone
-(`--apply` ends it), `pending:` a reservation never bound (bind or release it).
+(`--apply` ends it), `pending:` a reservation never bound (bind or release it), `expired:` one past
+the pending TTL (`--apply` ends it).
+
+`--apply` trusts the file to hold every live session: a missed one reads as `dead:`, and ending it
+frees its issue for a duplicate dispatch while its session still works. So `--apply` needs a complete
+membership read. It is refused (exit 3, nothing ended) when the file lists no session while bound
+lanes exist, and when it would end more than half of the bound lanes; after checking the list, `--force`
+allows the second.
 
 With that many lanes the unowned issues run out. Before filling, run
 `"$SCRIPTS/external-lane.sh" pool --free K --live FILE`, K being the count of

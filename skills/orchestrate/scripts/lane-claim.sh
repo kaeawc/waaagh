@@ -17,7 +17,8 @@
 #          both pass). Refused when the check finds a conflict.
 #          Lane branches are named work/<first issue>-<slug>; add notes any other name on stderr
 #          (not refused: the merge loop selects PRs by author and readiness, never by branch name).
-#   set    sets a lane's status (last column), e.g. merged, closed, done, abandoned: those end it.
+#   set    sets an active lane's status (last column), e.g. merged, closed, done, abandoned: those
+#          end it. Rows already ended keep theirs; no active lane DIR is exit 3.
 #   rekey  renames an active lane's key (first column) to NEW, keeping its issues and files claimed
 #          throughout: an external agent lane reserved before its session ID was known
 #          (external-lane.sh bind, #433). Refused (exit 3) when there is no active lane DIR, or NEW
@@ -247,9 +248,13 @@ append() {
   [[ -z "$issues" || "$branch" == "work/${issues%%,*}-"?* ]] ||
     echo "note: branch $branch is not named work/${issues%%,*}-<slug> (the lane branch standard)" >&2
 }
+# set_status: only the active row keyed $worktree changes; an ended row with the same key (an
+# ext: key reserved or bound again, a worktree path reused) keeps its status.
 set_status() {
-  awk -F'\t' -v OFS='\t' -v wt="$worktree" -v st="$status" '$1 == wt { $NF = st; hit = 1 } { print }
-    END { if (!hit) exit 3 }' "$lanes" >"$lanes.tmp" 9>&- || { rm -f "$lanes.tmp" 9>&-; echo "no lane $worktree"; exit 3; }
+  awk -F'\t' -v OFS='\t' -v wt="$worktree" -v st="$status" '
+    !/^#/ && NF >= 6 && $1 == wt && $NF !~ /^(done|merged|closed|abandoned)$/ { $NF = st; hit = 1 }
+    { print }
+    END { if (!hit) exit 3 }' "$lanes" >"$lanes.tmp" 9>&- || { rm -f "$lanes.tmp" 9>&-; echo "no active lane $worktree"; exit 3; }
   mv "$lanes.tmp" "$lanes" 9>&-
   echo "lane $worktree: $status"
 }
