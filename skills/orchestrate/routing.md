@@ -73,5 +73,8 @@ rate limit.
 - **While traveling** no router runs: when the `cloud-ready` queue runs low, `travel-cycle.sh`
   hands worker-triage a capped batch of unrouted issues to route by these rules
   (`traveling-mode.md`, "Routing while traveling").
+- **External agent lanes** (a hosted coding agent steered through chat) take only `cloud-ready`
+  issues, through `external-lane.sh reserve`, and never one that depends on an unlanded upstream
+  change: that stays local or is held (`external-agents.md`).
 - An unrouted issue is dispatched nowhere until it is routed. An issue whose route turns out wrong
   is re-routed with `issue-route.sh set`, never worked from both sides.

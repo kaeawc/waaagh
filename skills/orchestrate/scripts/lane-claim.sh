@@ -6,6 +6,7 @@
 #        lane-claim.sh add   --worktree DIR --branch B --issues N[,M] --files PATH[,PATH]
 #                            [--agent NAME] [--repo OWNER/REPO]
 #        lane-claim.sh set   --worktree DIR --status STATUS [--repo OWNER/REPO]
+#        lane-claim.sh rekey --worktree DIR --to NEW [--repo OWNER/REPO]
 #        lane-claim.sh on-issue --issues N[,M] [--repo OWNER/REPO]
 #        lane-claim.sh closed [--repo OWNER/REPO]
 #   check  reads the active rows of lanes.tsv and every open PR (its closing issues, a title or
@@ -17,6 +18,10 @@
 #          Lane branches are named work/<first issue>-<slug>; add notes any other name on stderr
 #          (not refused: the merge loop selects PRs by author and readiness, never by branch name).
 #   set    sets a lane's status (last column), e.g. merged, closed, done, abandoned: those end it.
+#   rekey  renames an active lane's key (first column) to NEW, keeping its issues and files claimed
+#          throughout: an external agent lane reserved before its session ID was known
+#          (external-lane.sh bind, #433). Refused (exit 3) when there is no active lane DIR, or NEW
+#          is already an active lane.
 #   on-issue  prints one "stop: lane WT branch B agent A issue N" line per active lane on one of
 #          the issues (nothing when none); issue-close.sh runs it after every close.
 #   closed prints the same stop lines for every active lane any of whose issues is now closed on
@@ -28,7 +33,7 @@
 # plus each PR's files only when --files is given. Closing issues come from the PR body there
 # ("Fixes #N"), not from issues linked by hand in the sidebar. =rest skips the GraphQL attempt,
 # =graphql never falls back. A refusal is remembered 12 hours (<state root>/gh-no-graphql).
-# Lock (#520): add and set run under a kernel flock on <state dir>/.lanes.flock (fd 9; the kernel
+# Lock (#520): add, set and rekey run under a kernel flock on <state dir>/.lanes.flock (fd 9; the kernel
 # drops it when the run ends, SIGKILL included) and, holding it, the directory <state dir>/.lanes.lock
 # with the holder's pid and start time, which older copies (mkdir, rmdir over 5 minutes) still wait
 # on. Holding the flock, a run removes a .lanes.lock whose holder is dead (pid gone, or alive with
@@ -55,7 +60,7 @@ orch_gh_priority normal
 case "${1:-}" in -h | --help) orch_usage; exit 0 ;; -*) echo "lane-claim.sh: unknown argument: $1" >&2; exit 2 ;; esac
 cmd=${1:-}
 if [[ -n "$cmd" ]]; then shift; fi
-repo="" issues="" files="" worktree="" branch="" agent="-" status=""
+repo="" issues="" files="" worktree="" branch="" agent="-" status="" to=""
 while (($#)); do
   case "$1" in
     --repo) repo=$2; shift 2 ;;
@@ -65,6 +70,7 @@ while (($#)); do
     --branch) branch=$2; shift 2 ;;
     --agent) agent=$2; shift 2 ;;
     --status) status=$2; shift 2 ;;
+    --to) to=$2; shift 2 ;;
     -h | --help) orch_usage; exit 0 ;;
     *) echo "lane-claim.sh: unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -73,6 +79,7 @@ case "$cmd" in
   check) [[ -n "$issues$files" ]] || { orch_usage >&2; exit 2; } ;;
   add) [[ -n "$worktree" && -n "$branch" && -n "$issues$files" ]] || { orch_usage >&2; exit 2; } ;;
   set) [[ -n "$worktree" && -n "$status" ]] || { orch_usage >&2; exit 2; } ;;
+  rekey) [[ -n "$worktree" && -n "$to" && "$to" != *[[:space:]]* ]] || { orch_usage >&2; exit 2; } ;;
   on-issue) [[ -n "$issues" ]] || { orch_usage >&2; exit 2; } ;;
   closed) ;;
   *) orch_usage >&2; exit 2 ;;
@@ -87,7 +94,7 @@ touch "$lanes"
 # flock). Every child run while it is held closes fd 9 (9>&-, or exec 9>&- first in a $(...)).
 lock="$state/.lanes.lock" flockf="$state/.lanes.flock" locked=no mystart="" o_pid="" o_start=""
 lock_wait=${ORCHESTRATE_LANE_CLAIM_WAIT:-30}
-case "$cmd" in add | set)
+case "$cmd" in add | set | rekey)
   [[ "$lock_wait" =~ ^[0-9]+$ ]] && lock_wait=$((10#$lock_wait)) || { echo "lane-claim.sh: ORCHESTRATE_LANE_CLAIM_WAIT must be whole seconds" >&2; exit 2; } ;;
 esac
 flock_try() { perl -MFcntl=:flock -e 'open(my $f, ">&=", 9) or exit 2; flock($f, LOCK_EX|LOCK_NB) or exit 1'; }
@@ -247,6 +254,24 @@ set_status() {
   echo "lane $worktree: $status"
 }
 
+# rekey_lane: the active row keyed $worktree takes the key $to, in one write under the lock.
+rekey_lane() {
+  local rc=0
+  awk -F'\t' -v OFS='\t' -v wt="$worktree" -v to="$to" '
+    function live() { return !/^#/ && NF >= 6 && $NF !~ /^(done|merged|closed|abandoned)$/ }
+    live() && $1 == to { dup = 1 }
+    live() && $1 == wt && !hit { $1 = to; hit = 1 }
+    { print }
+    END { if (dup) exit 5; if (!hit) exit 3 }' "$lanes" >"$lanes.tmp" 9>&- || rc=$?
+  if ((rc != 0)); then
+    rm -f "$lanes.tmp" 9>&-
+    if ((rc == 5)); then echo "lane $to is already active"; else echo "no active lane $worktree"; fi
+    exit 3
+  fi
+  mv "$lanes.tmp" "$lanes" 9>&-
+  echo "lane $worktree: now $to"
+}
+
 # active_rows: the lanes that have not ended, as worktree<TAB>branch<TAB>issues<TAB>agent.
 active_rows() {
   awk -F'\t' -v OFS='\t' '!/^#/ && NF >= 6 && $NF !~ /^(done|merged|closed|abandoned)$/ { print $1, $2, $3, $5 }' "$lanes"
@@ -279,4 +304,5 @@ case "$cmd" in
   closed) closed_lanes ;;
   add) with_lock check_and append ;;
   set) with_lock set_status ;;
+  rekey) with_lock rekey_lane ;;
 esac
