@@ -1,8 +1,10 @@
 #!/usr/bin/env bats
 # pr-merge.sh --route-red (#666): a per-PR merge loop stops polling a PR that is red with nothing
 # pending. A known flake is re-run once (exit 17), the next red on that head goes to repair as a
-# fix-first verdict (exit 16); pending checks, a conflict and a merge keep their old exits.
-# Stubbed gh, pr-ready.sh and job-log.sh; the real failure-triage.sh, review-ledger.sh and hold.sh.
+# fix-first verdict (exit 16); pending checks, a conflict and a merge keep their old exits. Only a
+# head a ship verdict covers is routed. Stubbed gh, pr-ready.sh and job-log.sh; the real
+# failure-triage.sh, review-ledger.sh and hold.sh. The fake gh refuses a second rerun of a run that
+# is in progress, as GitHub does.
 # Run: bats scripts/pr-merge-red.bats
 
 setup() {
@@ -17,7 +19,9 @@ setup() {
   STATE="$ORCHESTRATE_STATE_DIR/o__r"
   HEAD=abcdef0123456789abcdef0123456789abcdef01
   echo "sim failed: timeout" >"$FX/logs/555/1/9.log"
-  # $FX/row: pr-ready.sh's row; $FX/joblog-rc: job-log.sh's exit; $FX/class: the classifier's verdict.
+  # $FX/row: pr-ready.sh's row; $FX/joblog-rc: job-log.sh's exit; $FX/class: the classifier's verdict;
+  # $FX/log-<check>: that check's log path (default run 555's job 9); $FX/live-head: the PR's head
+  # (default HEAD); $FX/running-<run>: run <run> was re-run and is in progress.
   printf '1\tBLOCK\tabcdef012\tMERGEABLE\t1\tfail:sim\n' >"$FX/row"
   echo known-flake >"$FX/class"
   cat >"$STUBS/pr-ready.sh" <<'STUB'
@@ -28,7 +32,9 @@ STUB
 #!/usr/bin/env bash
 echo "job-log $*" >>"$FX/calls"
 rc=$(cat "$FX/joblog-rc" 2>/dev/null || echo 0)
-if [ "$rc" = 0 ]; then echo "available $FX/logs/555/1/9.log 20"; else echo not-yet-available; fi
+c=""; while [ $# -gt 0 ]; do [ "$1" = --check ] && c=$2; shift; done
+lp=$(cat "$FX/log-$c" 2>/dev/null || echo "$FX/logs/555/1/9.log")
+if [ "$rc" = 0 ]; then echo "available $lp 20"; else echo "not-yet-available-or-worse $rc"; fi
 exit "$rc"
 STUB
   cat >"$BATS_TEST_TMPDIR/classify" <<'STUB'
@@ -43,16 +49,20 @@ HEAD=abcdef0123456789abcdef0123456789abcdef01
 case "$*" in
   "api repos/o/r") echo '{"default_branch":"main"}' ;;
   "api repos/o/r/pulls/1 "*) echo main ;;
-  "run rerun"*) [ ! -f "$FX/rerun-fail" ] || { echo "HTTP 403" >&2; exit 1; } ;;
+  "run rerun"*) [ ! -f "$FX/rerun-fail" ] || { echo "HTTP 403" >&2; exit 1; }
+    id=${3%% *}; [ ! -f "$FX/running-$id" ] || { echo "run $id cannot be rerun; it is already running (HTTP 403)" >&2; exit 1; }
+    touch "$FX/running-$id" ;;
   "pr merge"*) echo MERGED >"$FX/merged" ;;
   "pr view"*) if [ -f "$FX/merged" ]; then echo '{"state":"MERGED","mergeCommit":{"oid":"feedface"}}'
-    else jq -n --arg h "$HEAD" '{state: "OPEN", isDraft: false, isCrossRepository: false, headRefOid: $h,
+    else h=$(cat "$FX/live-head" 2>/dev/null || echo "$HEAD"); jq -n --arg h "$h" '{state: "OPEN", isDraft: false, isCrossRepository: false, headRefOid: $h,
       author: {login: "me"}, mergeable: "MERGEABLE", autoMergeRequest: null, labels: []}'; fi ;;
   *) echo "unexpected gh call: $*" >&2; exit 9 ;;
 esac
 STUB
   chmod +x "$STUBS/pr-ready.sh" "$STUBS/job-log.sh" "$BATS_TEST_TMPDIR/classify" "$BATS_TEST_TMPDIR/bin/gh"
   touch "$FX/calls"
+  # The head was reviewed: ship at HEAD. Tests of an unreviewed head remove it.
+  "$SCRIPTS/review-ledger.sh" record --repo o/r --pr 1 --verdict ship --head "$HEAD" >/dev/null
 }
 
 pm() { run "$SCRIPTS/pr-merge.sh" --repo o/r --pr 1 --head abcdef0 "$@"; }
@@ -114,7 +124,7 @@ STUB
   [ "$status" -eq 7 ]
   [ "$output" = "not ready: BLOCK fail:lint pending:sim" ]
   [ "$(count '^job-log')" -eq 0 ]
-  [ ! -f "$STATE/reviews.tsv" ]
+  [ "$(latest)" = ship ]
 }
 
 @test "a conflict keeps exit 7 even when red, and red without --route-red is exit 7 as before" {
@@ -128,7 +138,7 @@ STUB
   [ "$output" = "not ready: BLOCK fail:sim" ]
   [ "$(count '^job-log')" -eq 0 ]
   [ "$(count '^run rerun')" -eq 0 ]
-  [ ! -f "$STATE/reviews.tsv" ]
+  [ "$(latest)" = ship ]
 }
 
 @test "a READY row still merges with --route-red (exit 0)" {
@@ -144,11 +154,89 @@ STUB
   red
   [ "$status" -eq 9 ]
   [ "$output" = "unverified: PR 1 is red (sim) and its log is not available yet; nothing was attempted" ]
-  [ ! -f "$STATE/reviews.tsv" ]
+  [ "$(latest)" = ship ]
   rm "$FX/joblog-rc"
   touch "$FX/rerun-fail"
   red
   [ "$status" -eq 16 ]
   [[ "$output" == *"(sim: failed: gh run rerun 555: HTTP 403)"* ]]
   [ "$(latest)" = fix-first ]
+}
+
+@test "two flaky checks of one workflow run: the run is re-run once, both are logged, both repair next" {
+  printf '1\tBLOCK\tabcdef012\tMERGEABLE\t1\tfail:sim,lint\n' >"$FX/row"
+  red
+  [ "$status" -eq 17 ]
+  [ "$output" = "rerun: PR 1 is red with nothing pending; re-ran sim lint once (failure-triage.sh); poll again" ]
+  [ "$(count '^run rerun 555 ')" -eq 1 ]
+  grep -q $'\tcheck=sim\trun=555\trerun-requested$' "$STATE/pr-reruns.tsv"
+  grep -q $'\tcheck=lint\trun=555\trerun-requested with sim (pr-merge.sh --route-red)$' "$STATE/pr-reruns.tsv"
+  # Both fail again: a second failure each, no second rerun (the fake gh would refuse it).
+  red
+  [ "$status" -eq 16 ]
+  [[ "$output" == *"(sim: reproduce second-failure verdict=known-flake rerun=555; lint: reproduce second-failure verdict=known-flake rerun=555)"* ]]
+  [ "$(count '^run rerun')" -eq 1 ]
+}
+
+@test "one run with a rerun and a rerun-full check is re-run once, in full" {
+  printf '1\tBLOCK\tabcdef012\tMERGEABLE\t1\tfail:sim,lint\n' >"$FX/row"
+  echo "Error: needs.build.result is skipped" >"$FX/logs/555/1/10.log"
+  echo "$FX/logs/555/1/10.log" >"$FX/log-lint"
+  red
+  [ "$status" -eq 17 ]
+  [ "$(count '^run rerun 555 --repo o/r')" -eq 1 ]
+  [ "$(count '^run rerun')" -eq 1 ]
+  grep -q $'\tcheck=lint\trun=555\tfull-rerun-requested$' "$STATE/pr-reruns.tsv"
+  grep -q $'\tcheck=sim\trun=555\tfull-rerun-requested with lint (pr-merge.sh --route-red)$' "$STATE/pr-reruns.tsv"
+}
+
+@test "a check whose job runs again is pending: exit 7, nothing recorded or re-run" {
+  echo 10 >"$FX/joblog-rc"
+  red
+  [ "$status" -eq 7 ]
+  [ "$output" = "not ready: BLOCK fail:sim" ]
+  [ "$(count '^run rerun')" -eq 0 ]
+  [ "$(latest)" = ship ]
+  grep -q $'\tred: sim is running again; pending' "$STATE/merges.log"
+}
+
+@test "a check with no Actions run (job-log.sh exit 15) is unverified, not a fix-first; so are 12 and 13" {
+  for rc in 15 12 13; do
+    echo "$rc" >"$FX/joblog-rc"
+    red
+    [ "$status" -eq 9 ]
+    [ "$output" = "unverified: PR 1 is red (sim) and its log cannot be read (job-log.sh exit $rc: not-yet-available-or-worse $rc); nothing was attempted" ]
+  done
+  [ "$(count '^classify')" -eq 0 ]
+  [ "$(count '^run rerun')" -eq 0 ]
+  [ "$(latest)" = ship ]
+}
+
+@test "an unreviewed red head, or one whose ship has no head, is exit 7 and never marked reviewed" {
+  rm "$STATE/reviews.tsv"
+  red
+  [ "$status" -eq 7 ]
+  [ "$output" = "not ready: BLOCK fail:sim" ]
+  [ "$(count '^job-log')" -eq 0 ]
+  [ ! -f "$STATE/reviews.tsv" ]
+  "$SCRIPTS/review-ledger.sh" record --repo o/r --pr 1 --verdict ship >/dev/null
+  red
+  [ "$status" -eq 7 ]
+  [ "$(count '^job-log')" -eq 0 ]
+  [ "$(latest)" = ship ]
+  grep -q $'\tred: not routed: no ship verdict covers abcdef012' "$STATE/merges.log"
+}
+
+@test "a head that moves while the checks are judged: exit 9, no fix-first recorded" {
+  echo test-failure >"$FX/class"
+  cat >"$BATS_TEST_TMPDIR/classify" <<'STUB'
+#!/usr/bin/env bash
+echo "classify $*" >>"$FX/calls"
+echo 1234567890123456789012345678901234567890 >"$FX/live-head"
+echo test-failure
+STUB
+  red
+  [ "$status" -eq 9 ]
+  [ "$output" = "unverified: PR 1 head moved from abcdef012 to 123456789 while it was judged red; nothing was recorded" ]
+  [ "$(latest)" = ship ]
 }
