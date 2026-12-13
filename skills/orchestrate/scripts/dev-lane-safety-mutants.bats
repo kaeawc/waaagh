@@ -41,8 +41,8 @@ EOF
   [[ "$output" == *"main.1:weaken: killed"* ]]
   [[ "$output" == *"main.2:drop: survived"* ]]
   [[ "$output" == *"main.2:negate: survived"* ]]
-  [[ "$output" == *"killed 2, survived 2, invalid 0; score 50%"* ]]
-  [ "$(sed -n 1p "$T/survivors.tsv")" = "$(printf 'site\tline\tmutation\tdescription')" ]
+  [[ "$output" == *"killed 2, survived 2, timeout 0, invalid 0; score 50%"* ]]
+  [ "$(sed -n 1p "$T/survivors.tsv")" = "$(printf 'site\tline\tmutation\tdescription\toutcome')" ]
   [ "$(cut -f1-3 "$T/survivors.tsv" | sed 1d | tr '\t' ' ' | tr '\n' ,)" = "main.2 6 drop,main.2 6 negate," ]
   [[ "$(sed -n 2p "$T/survivors.tsv" | cut -f4)" == 'ask dropped (allow): kill) [[ "${2:-}" == -9 ]] || ask "kill without -9" ;;' ]]
 }
@@ -106,4 +106,33 @@ EOF
   [ "$status" -eq 0 ]
   [ "$(printf '%s\n' "$output" | cut -f3 | sort -u | tr '\n' ,)" = "drop,negate,weaken," ]
   [ "$(printf '%s\n' "$output" | grep -c .)" -ge 100 ]
+}
+
+@test "a gate that times out is a timeout: listed, not killed, not in the score" {
+  command -v timeout >/dev/null 2>&1 || command -v gtimeout >/dev/null 2>&1 || skip "no timeout(1)"
+  # Passes the unmutated file and judges the rm refusal as GATE does; sleeps past --timeout on any
+  # mutant whose kill line differs from the original.
+  slow=$GATE' && { cmp -s "$LANE_SAFETY" "'"$T"'/hook.sh" || sleep 20; }'
+  run "$MUT" --target "$T/hook.sh" --gate "$slow" --timeout 1 --sites '^main\.2:' --out "$T/survivors.tsv"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"main.2:drop: timeout"* ]]
+  [[ "$output" == *"main.2:negate: timeout"* ]]
+  [[ "$output" == *"killed 0, survived 0, timeout 2, invalid 0; score n/a"* ]]
+  [ "$(cut -f1,3,5 "$T/survivors.tsv" | sed 1d | tr '\t' ' ' | tr '\n' ,)" = "main.2 drop timeout,main.2 negate timeout," ]
+}
+
+@test "rows are in --out before the run ends: a run cut off keeps what it found" {
+  command -v timeout >/dev/null 2>&1 || skip "no timeout(1)"
+  # main.2:drop survives at once; the gate then stalls on main.2:negate (the only mutant with &&).
+  stall=$GATE' && { if grep -qF "&& ask" "$LANE_SAFETY"; then sleep 8; fi; }'
+  run timeout 5 "$MUT" --target "$T/hook.sh" --gate "$stall" --timeout 60 --out "$T/survivors.tsv"
+  [ "$status" -ne 0 ]
+  [ "$(cut -f1,3,5 "$T/survivors.tsv" | tr '\t' ' ' | tr '\n' ,)" = "site mutation outcome,main.2 drop survived," ]
+}
+
+@test "weaken is not generated for glob_refuse" {
+  printf '%s\n' 'glob_refuse() { echo x; }' 'f() {' '  glob_refuse "$1" "why"' '}' >"$T/g.sh"
+  run "$MUT" --target "$T/g.sh" --gate true --list
+  [ "$status" -eq 0 ]
+  [ "$(printf '%s\n' "$output" | cut -f3 | tr '\n' ,)" = "drop," ]
 }

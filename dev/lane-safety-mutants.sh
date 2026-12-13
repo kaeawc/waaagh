@@ -8,7 +8,9 @@
 # its ordinal there (check_delete.3; "main" outside any function), so ids survive edits elsewhere in
 # the file. Mutations per site:
 #   drop    the call becomes `:`, so the refusal is never recorded (deny or ask turns into allow)
-#   weaken  deny, lane_deny or glob_refuse becomes ask (a deny turns into a question)
+#   weaken  deny or lane_deny becomes ask (a deny turns into a question). Not generated for
+#           glob_refuse: outside a lane it already asks, so `ask` would change only the message text
+#           and a kill would measure the wording, not the decision.
 #   negate  the guard on the same line is inverted: `X || CALL` becomes `X && CALL`, and
 #           `if C; then CALL` becomes `if ! { C; }; then CALL` (only when the guard is on that line)
 # A mutant that does not parse (bash -n) is counted invalid and not run.
@@ -18,7 +20,9 @@
 #   --max N      run at most N mutants (after --sites and --shard)
 #   --sites RE   only mutants whose id (site:mutation, e.g. check_delete.3:drop) matches the ERE RE
 #   --shard K/N  only every Nth mutant, starting at the Kth (1 <= K <= N), for parallel CI jobs
-#   --out FILE   the surviving mutants (default stdout): site<TAB>line<TAB>mutation<TAB>description
+#   --out FILE   the surviving and timed-out mutants (default stdout), a header row and then
+#                site<TAB>line<TAB>mutation<TAB>description<TAB>outcome (survived or timeout). Each
+#                row is appended as soon as it is decided, so a run cut off still leaves its findings.
 #   --gate CMD   the gate, run by bash -c from the repository root with LANE_SAFETY set to the
 #                mutated copy; exit 0 means it passed (the mutant survived). Default: the
 #                deterministic contract suites (lane-safety, -gaps, -litvar, -quiet .bats) in a copy
@@ -27,7 +31,9 @@
 #   --target F   the script to mutate (default skills/orchestrate/scripts/lane-safety.sh); a target
 #                other than the default needs --gate
 #   -j N         bats jobs for the default gate (needs GNU parallel; default the CPUs, at most 8)
-#   --timeout S  seconds per gate run, when timeout(1) exists (default 900); a timeout kills
+#   --timeout S  seconds per gate run, when timeout(1) exists (default 900). A gate that exits
+#                124 or 137 (timeout, killed) judged nothing: the mutant is a `timeout`, listed
+#                and counted apart, and left out of the score
 #   --list       print the selected mutants (site, line, mutation, description) and exit
 # Output: survivors as above (with a header row), and a summary on stderr. The gate runs once on
 # the unmutated copy first: if that fails, the harness is broken.
@@ -104,7 +110,7 @@ sites() {
         while ($l =~ /(?<![^\s;&|({)])(deny|ask|lane_deny|glob_refuse)(?= +["\$])/g) {
           my ($w, $c) = ($1, $-[1]); my $id = "$fn." . ++$k{$fn};
           print join("\t", "$id:drop", $ln, $c, "drop", $w, "$w dropped (allow): $txt"), "\n";
-          print join("\t", "$id:weaken", $ln, $c, "weaken", $w, "$w made ask: $txt"), "\n" if $w ne "ask";
+          print join("\t", "$id:weaken", $ln, $c, "weaken", $w, "$w made ask: $txt"), "\n" if $w ne "ask" && $w ne "glob_refuse";
           my $pre = substr($l, 0, $c);
           if ($pre =~ /\|\|\s*$/ || $pre =~ /\b(?:if|elif) .+; then\s*$/) {
             print join("\t", "$id:negate", $ln, $c, "negate", $w, "guard of $w negated: $txt"), "\n";
@@ -192,8 +198,10 @@ if ! run_gate; then
   exit 2
 fi
 
-killed=0 survived=0 invalid=0 n=0
-printf 'site\tline\tmutation\tdescription\n' >"$work/survivors.tsv"
+killed=0 survived=0 timedout=0 invalid=0 n=0
+# Rows go straight to the destination as they are decided: a run cut off keeps what it found.
+found=${out:-$work/survivors.tsv}
+printf 'site\tline\tmutation\tdescription\toutcome\n' >"$found"
 start=$SECONDS
 while IFS=$'\t' read -r id line col op word desc <&3; do
   n=$((n + 1))
@@ -203,10 +211,16 @@ while IFS=$'\t' read -r id line col op word desc <&3; do
   fi
   chmod +x "$mut"
   if ! bash -n "$mut" 2>/dev/null; then invalid=$((invalid + 1)); echo "  $id: invalid (does not parse)" >&2; continue; fi
-  if run_gate; then
+  grc=0
+  run_gate || grc=$?
+  if ((grc == 0)); then
     survived=$((survived + 1))
-    printf '%s\t%s\t%s\t%s\n' "$site" "$line" "$op" "$desc" >>"$work/survivors.tsv"
+    printf '%s\t%s\t%s\t%s\tsurvived\n' "$site" "$line" "$op" "$desc" >>"$found"
     echo "  $id: survived" >&2
+  elif ((grc == 124 || grc == 137)); then
+    timedout=$((timedout + 1))
+    printf '%s\t%s\t%s\t%s\ttimeout\n' "$site" "$line" "$op" "$desc" >>"$found"
+    echo "  $id: timeout (gate exit $grc; not judged)" >&2
   else
     killed=$((killed + 1))
     echo "  $id: killed" >&2
@@ -214,13 +228,13 @@ while IFS=$'\t' read -r id line col op word desc <&3; do
 done 3<"$work/run.tsv"
 
 [[ "$(cksum <"$target")" == "$sum_before" ]] || die "$target changed during the run (harness error)"
-if [[ -n "$out" ]]; then cp "$work/survivors.tsv" "$out"; else cat "$work/survivors.tsv"; fi
+[[ -n "$out" ]] || cat "$found"
 ran=$((killed + survived))
 score=n/a
 ((ran == 0)) || score="$((killed * 100 / ran))%"
 {
   echo "lane-safety mutants: $n of $total selected ($(wc -l <"$work/all.tsv" | tr -d ' ') in all) in $((SECONDS - start))s"
-  echo "  killed $killed, survived $survived, invalid $invalid; score $score"
+  echo "  killed $killed, survived $survived, timeout $timedout, invalid $invalid; score $score"
   echo "  target: $target"
   echo "  gate: $gate_name"
 } >&2

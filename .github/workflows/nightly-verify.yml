@@ -96,14 +96,14 @@ jobs:
           SHARD: ${{ matrix.shard }}
           MAX: ${{ inputs.mutants }}
         run: |
-          args=(--shard "$SHARD/8" --out "survivors-$SHARD.tsv" -j "$(nproc)")
+          args=(--shard "$SHARD/8" --out "survivors-$SHARD.tsv" -j "$(nproc)" --timeout 300)
           [[ -z "$MAX" ]] || args+=(--max "$MAX")
           rc=0
           dev/lane-safety-mutants.sh "${args[@]}" 2>"summary-$SHARD.txt" || rc=$?
           cat "summary-$SHARD.txt"
           exit "$rc"
       - name: Keep the shard's survivors
-        if: ${{ !cancelled() }}
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: lane-safety-mutants-shard-${{ matrix.shard }}
@@ -129,14 +129,15 @@ jobs:
       - name: Merge the survivors
         run: |
           mkdir -p report
-          printf 'site\tline\tmutation\tdescription\n' >report/survivors.tsv
+          printf 'site\tline\tmutation\tdescription\toutcome\n' >report/survivors.tsv
           # Rows by line, then mutation; a shard's per-mutant progress lines are left out of the summary.
           awk 'FNR > 1' shards/survivors-*.tsv 2>/dev/null | sort -t$'\t' -k2,2n -k3,3 >>report/survivors.tsv || true
-          awk 'FNR == 1 { print FILENAME ":" } !/^  [^ ]+: (killed|survived)$/' shards/summary-*.txt >report/summary.txt 2>/dev/null ||
+          awk 'FNR == 1 { print FILENAME ":" } !/^  [^ ]+: (killed|survived|timeout.*)$/' shards/summary-*.txt >report/summary.txt 2>/dev/null ||
             echo "no shard wrote a summary" >report/summary.txt
-          n=$(($(wc -l <report/survivors.tsv) - 1))
+          n=$(awk -F'\t' 'FNR > 1 && $5 == "survived"' report/survivors.tsv | wc -l | tr -d ' ')
+          t=$(awk -F'\t' 'FNR > 1 && $5 == "timeout"' report/survivors.tsv | wc -l | tr -d ' ')
           {
-            echo "### lane-safety.sh surviving mutants: $n"
+            echo "### lane-safety.sh surviving mutants: $n (timed out, not judged: $t)"
             echo
             echo '```'
             cat report/summary.txt
