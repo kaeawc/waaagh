@@ -26,7 +26,9 @@
 #               a red main is one worklane's job while the rest keep merging). Red: file the
 #               main-red issue (or comment on the open one) with cloud-triage, once per set of red
 #               runs; that issue is the one fix lane's claim
-#   3 settle    review-ledger.sh settle; mirror the App's orchestrate/review statuses into the
+#   3 settle    review-ledger.sh settle; end a repair --stale-hours old whose PR no longer carries
+#               cloud-repair (its worker ended without a REPAIR-END comment): the PR stays held until
+#               a review says ship; mirror the App's orchestrate/review statuses into the
 #               ledger; confirm earlier merge requests that GitHub shows merged; remove worker
 #               labels older than --stale-hours with no activity since; remove cloud-dispatched
 #               from an issue whose work/<N>-auto PR merged after its latest dispatch (a "Part of
@@ -194,6 +196,20 @@ review_covers() { # SHA ANSWERED: the App's status at SHA is success and newer t
 
 # --- 3 settle ------------------------------------------------------------------------------------
 [[ "$dry" == yes ]] || orch_run review-ledger.sh settle --repo "$repo" >/dev/null 2>&1 || true
+# A worker that ends without its REPAIR-END comment leaves the repair in flight for good: every ship
+# is then refused and the PR never merges. Its label gone (removed by the worker, or as stale
+# below) and --stale-hours passed, the repair is over. The hold stays until a review says ship.
+while IFS=$'\t' read -r n session since; do
+  [[ "$n" =~ ^[0-9]+$ && "$session" == label:cloud-repair ]] || continue
+  jq -e --argjson n "$n" 'any(.[]; .number == $n)' <<<"$prs" >/dev/null 2>&1 || continue
+  has_label "$n" cloud-repair && continue
+  age=$(( (now - $(jq -rn --arg t "$since" '$t | fromdateiso8601' 2>/dev/null || echo "$now")) / 3600 ))
+  ((age >= stale_h)) || continue
+  if [[ "$dry" == yes ]]; then say "would end the repair on #$n (${age}h, label gone)"; continue; fi
+  orch_run review-ledger.sh repaired --repo "$repo" --pr "$n" --session "$session" --note "no REPAIR-END comment; cloud-repair label gone" >/dev/null 2>&1 || continue
+  say "repair on #$n ended (${age}h, label gone, no REPAIR-END)"
+  journal repair-ended "item=$n idle_h=$age"
+done < <(orch_run review-ledger.sh inflight --repo "$repo" 2>/dev/null || true)
 while IFS=$'\t' read -r n verdict head _; do
   [[ "$n" =~ ^[0-9]+$ && "$head" =~ ^[0-9a-f]{7,40}$ ]] || continue
   st=$(app_state "$head")

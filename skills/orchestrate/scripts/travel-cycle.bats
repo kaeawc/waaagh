@@ -155,6 +155,22 @@ calls() { [ -f "$FX/calls" ] || { echo 0; return; }; grep -cF -- "$1" "$FX/calls
   [ "$(calls 'issues/11/labels -f labels[]=cloud-repair')" -eq 0 ]
 }
 
+@test "a repair whose worker left no REPAIR-END is ended once its label is gone and it is stale" {
+  # 90: label gone, old. 91: still labelled. 92: label gone, but recent. 93: not an open PR.
+  # 94: a local session's repair, which only that session ends.
+  pr 90; pr 91 cloud-repair; pr 92; pr 94
+  printf '90\tlabel:cloud-repair\t2026-11-20T00:00:00Z\n91\tlabel:cloud-repair\t2026-11-20T00:00:00Z\n92\tlabel:cloud-repair\t%s\n93\tlabel:cloud-repair\t2026-11-20T00:00:00Z\n94\tsess_1\t2026-11-20T00:00:00Z\n' \
+    "$(jq -rn '1795200000 - 3600 | todateiso8601')" >"$FX/inflight-"
+  run cyc --dry-run
+  [[ "$output" == *"would end the repair on #90"* ]]
+  [ "$(calls 'review-ledger.sh repaired')" -eq 0 ]
+  run cyc
+  [ "$status" -eq 0 ]
+  [ "$(calls 'review-ledger.sh repaired')" -eq 1 ]
+  [ "$(calls 'review-ledger.sh repaired --repo o/r --pr 90 --session label:cloud-repair')" -eq 1 ]
+  grep -q $'\trepair-ended\titem=90 ' "$T/store/o__r/journal.tsv"
+}
+
 @test "stale worker labels are removed; attribution lines are stripped from worker PRs" {
   pr 40 cloud-review work/40-auto $'Fixes #3\n\nCo-Authored-By: Someone <x@y>\n🤖 Generated with [Claude Code](https://claude.ai/code)'
   jq '(.[] | select(.number == 40) | .updatedAt) = "2026-11-20T00:00:00Z"' "$FX/prs.json" >"$FX/p" && mv "$FX/p" "$FX/prs.json"
