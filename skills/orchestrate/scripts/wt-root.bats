@@ -157,9 +157,10 @@ busy() { printf '9\t%s\n' "$1" >>"$T/spectra-cwds"; }
   [ "$status" -eq 1 ]
   run wr add fresh -b b1 HEAD --print
   [ "$status" -eq 0 ]
-  [ "$output" = "git worktree add '$R/fresh' -b b1 HEAD" ]
+  [ "$output" = "git -C '$M' worktree add '$R/fresh' -b b1 HEAD" ]
   [ ! -e "$R/fresh" ]
-  ! git -C "$M" rev-parse --verify -q b1
+  run git -C "$M" rev-parse --verify -q b1
+  [ "$status" -ne 0 ]
   # a git failure (unknown base) is exit 1, nothing left
   run wr add fresh -b b2 nosuchbase
   [ "$status" -eq 1 ]
@@ -189,4 +190,29 @@ busy() { printf '9\t%s\n' "$1" >>"$T/spectra-cwds"; }
   [ "$status" -eq 2 ]
   [[ "$output" == *"jj workspace add"* ]]
   [ ! -e "$R/l" ]
+}
+
+@test "add --print: the line names its checkout and is valid shell under bash 3.2 and 5, quotes included (#728 review)" {
+  # Pasted from another checkout, the line still adds this repository's worktree.
+  git init -q "$T/other"; git -C "$T/other" commit -q --allow-empty -m other
+  run wr add "it's" -b "q'b" HEAD --print
+  [ "$status" -eq 0 ]
+  line=$output
+  for sh in /bin/bash bash; do
+    command -v "$sh" >/dev/null || continue
+    run "$sh" -n -c "$line"
+    [ "$status" -eq 0 ]
+  done
+  (cd "$T/other" && eval "$line") >/dev/null 2>&1
+  [ -d "$R/it's" ]
+  git -C "$M" rev-parse --verify -q "q'b"
+  run git -C "$T/other" rev-parse --verify -q "q'b"
+  [ "$status" -ne 0 ]
+}
+
+@test "add: a lane name with a control character exits 2 (#728 review)" {
+  run wr add "$(printf 'a\nb')" -b b3 HEAD
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"control character"* ]]
+  [ -z "$(ls -A "$R" 2>/dev/null)" ]
 }

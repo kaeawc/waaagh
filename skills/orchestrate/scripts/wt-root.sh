@@ -62,6 +62,8 @@ if [[ "$cmd" == add ]]; then
   [[ ! -e "$repo_dir/.jj" ]] || { echo "wt-root.sh: $repo_dir is a jj checkout: use jj workspace add \"\$(wt-root.sh path $name)\"" >&2; exit 2; }
 fi
 case "$name" in */* | . | ..) echo "wt-root.sh: NAME is one path part" >&2; exit 2 ;; esac
+# A control character (a newline) would split the one-line path callers read back.
+case "$name" in *[[:cntrl:]]*) echo "wt-root.sh: NAME has a control character" >&2; exit 2 ;; esac
 
 # shellcheck source=_lib.sh
 source "$here/_lib.sh"
@@ -85,8 +87,11 @@ if [[ "$cmd" == add ]]; then
   target=$root/$name
   [[ ! -e "$target" && ! -L "$target" ]] || { echo "wt-root.sh: $target already exists" >&2; exit 1; }
   if [[ "$print" == yes ]]; then
-    sq() { case "$1" in *[!A-Za-z0-9._/@+=:,-]*) printf "'%s'" "${1//\'/\'\\\'\'}" ;; *) printf '%s' "$1" ;; esac; }
-    printf "git worktree add '%s' -b %s %s\n" "${target//\'/\'\\\'\'}" "$(sq "$branch")" "$(sq "$base")"
+    # Quote with sed, not ${x//\'/...}: bash 3.2 (macOS /bin/bash) expands that replacement differently.
+    q() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+    sq() { case "$1" in *[!A-Za-z0-9._/@+=:,-]*) q "$1" ;; *) printf '%s' "$1" ;; esac; }
+    # -C names the checkout, so the line adds this repository's worktree wherever it is pasted.
+    printf 'git -C %s worktree add %s -b %s %s\n' "$(q "${top:-$repo_dir}")" "$(q "$target")" "$(sq "$branch")" "$(sq "$base")"
     exit 0
   fi
   git -C "$repo_dir" worktree add "$target" -b "$branch" "$base" >&2 || exit 1
