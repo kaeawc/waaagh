@@ -4,6 +4,7 @@
 # mds, mdworker and fseventsd.
 #
 # Usage: wt-root.sh path [NAME]               print the root for this repository, or root/NAME
+#        wt-root.sh add LANE -b BRANCH BASE [--dir CHECKOUT] [--print]   create the lane worktree
 #        wt-root.sh migrate [--apply]         move each idle linked worktree outside the root into it
 #        wt-root.sh migrate --dir DIR [--apply]   turn a whole directory of worktrees into DIR.noindex
 #   [--repo-dir DIR] before or after the command: the repository (default the working directory).
@@ -11,6 +12,12 @@
 #   <repo> being the main checkout's directory name (orch_worktree_home in _lib.sh).
 #   Create a lane worktree there: git worktree add "$(wt-root.sh path <lane>)" -b <branch>
 #   (or jj workspace add "$(wt-root.sh path <lane>)"); worktree-guard.sh refuses other paths.
+#   add: resolves LANE as `path LANE` does, refuses when that path exists, then runs `git -C CHECKOUT
+#   worktree add '<path>' -b BRANCH BASE` and prints the path on stdout (one line; git's own output
+#   goes to stderr). The caller writes no variable path, so worktree-guard.sh has nothing to refuse.
+#   --print only prints that git command, run nothing. BRANCH must pass `git check-ref-format --branch`.
+#   CHECKOUT (default --repo-dir, else the working directory) also picks the root. A jj checkout
+#   (.jj) is refused: use `jj workspace add "$(wt-root.sh path LANE)"`.
 #   migrate: a dry run unless --apply. Per tree: `git worktree move <tree> <root>/<its name>`. Kept
 #   (and said why): the main worktree, a locked or missing tree, one already under a .noindex
 #   directory, one any process works in (spectra owner --under, proc_cwds in _lib.sh; when spectra
@@ -23,26 +30,37 @@
 #   link pair, so worktrees made there later (Claude Code's `isolation: worktree` uses
 #   <repo>/.claude/worktrees) land in DIR.noindex.
 # Output (TSV): verdict  path  detail      verdict: root | move | moved | keep | link | linked
-# Exit: 0 | 1 a move or link failed | 2 usage
+# Exit: 0 | 1 a move or link failed, or add found the path taken or git refused | 2 usage
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
 case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esac
 
-cmd="" name="" apply=no dir="" repo_dir=.
+cmd="" name="" apply=no dir="" repo_dir=. branch="" base="" print=no
 while (($#)); do
   case "$1" in
     -h | --help) awk 'NR == 1 { next } /^#/ { print; next } { exit }' "$0"; exit 0 ;;
     --apply) apply=yes; shift ;;
     --dir) [[ -n "${2:-}" ]] || { echo "wt-root.sh: --dir needs a directory" >&2; exit 2; }; dir=$2; shift 2 ;;
     --repo-dir) [[ -n "${2:-}" ]] || { echo "wt-root.sh: --repo-dir needs a directory" >&2; exit 2; }; repo_dir=$2; shift 2 ;;
-    path | migrate) [[ -z "$cmd" ]] || { echo "wt-root.sh: one command at a time" >&2; exit 2; }; cmd=$1; shift ;;
+    --print) print=yes; shift ;;
+    -b) [[ -n "${2:-}" ]] || { echo "wt-root.sh: -b needs a branch name" >&2; exit 2; }; branch=$2; shift 2 ;;
+    path | migrate | add) [[ -z "$cmd" ]] || { echo "wt-root.sh: one command at a time" >&2; exit 2; }; cmd=$1; shift ;;
     -*) echo "wt-root.sh: unknown argument: $1" >&2; exit 2 ;;
-    *) [[ "$cmd" == path && -z "$name" ]] || { echo "wt-root.sh: unexpected argument: $1" >&2; exit 2; }
-      name=$1; shift ;;
+    *) if [[ -z "$name" && ( "$cmd" == path || "$cmd" == add ) ]]; then name=$1
+      elif [[ "$cmd" == add && -z "$base" ]]; then base=$1
+      else echo "wt-root.sh: unexpected argument: $1" >&2; exit 2; fi
+      shift ;;
   esac
 done
-[[ -n "$cmd" ]] || { echo "wt-root.sh: usage: wt-root.sh path [NAME] | migrate [--dir DIR] [--apply]" >&2; exit 2; }
-[[ "$cmd" == migrate || ( "$apply" == no && -z "$dir" ) ]] || { echo "wt-root.sh: --apply and --dir go with migrate" >&2; exit 2; }
+[[ -n "$cmd" ]] || { echo "wt-root.sh: usage: wt-root.sh path [NAME] | add LANE -b BRANCH BASE [--dir CHECKOUT] [--print] | migrate [--dir DIR] [--apply]" >&2; exit 2; }
+[[ "$cmd" == migrate || ( "$apply" == no && ( -z "$dir" || "$cmd" == add ) ) ]] || { echo "wt-root.sh: --apply and --dir go with migrate (--dir also with add)" >&2; exit 2; }
+[[ "$cmd" == add || ( "$print" == no && -z "$branch" ) ]] || { echo "wt-root.sh: -b and --print go with add" >&2; exit 2; }
+if [[ "$cmd" == add ]]; then
+  [[ -n "$name" && -n "$branch" && -n "$base" ]] || { echo "wt-root.sh: usage: wt-root.sh add LANE -b BRANCH BASE [--dir CHECKOUT] [--print]" >&2; exit 2; }
+  git check-ref-format --branch "$branch" >/dev/null 2>&1 || { echo "wt-root.sh: not a valid branch name: $branch" >&2; exit 2; }
+  [[ -z "$dir" ]] || { repo_dir=$dir; dir=""; }
+  [[ ! -e "$repo_dir/.jj" ]] || { echo "wt-root.sh: $repo_dir is a jj checkout: use jj workspace add \"\$(wt-root.sh path $name)\"" >&2; exit 2; }
+fi
 case "$name" in */* | . | ..) echo "wt-root.sh: NAME is one path part" >&2; exit 2 ;; esac
 
 # shellcheck source=_lib.sh
@@ -58,6 +76,21 @@ root=$(orch_worktree_home "$repo_dir") || {
 
 if [[ "$cmd" == path ]]; then
   printf '%s\n' "$root${name:+/$name}"
+  exit 0
+fi
+
+if [[ "$cmd" == add ]]; then
+  top=$(git -C "$repo_dir" rev-parse --show-toplevel 2>/dev/null) || top=""
+  [[ -z "$top" || ! -e "$top/.jj" ]] || { echo "wt-root.sh: $top is a jj checkout: use jj workspace add \"\$(wt-root.sh path $name)\"" >&2; exit 2; }
+  target=$root/$name
+  [[ ! -e "$target" && ! -L "$target" ]] || { echo "wt-root.sh: $target already exists" >&2; exit 1; }
+  if [[ "$print" == yes ]]; then
+    sq() { case "$1" in *[!A-Za-z0-9._/@+=:,-]*) printf "'%s'" "${1//\'/\'\\\'\'}" ;; *) printf '%s' "$1" ;; esac; }
+    printf "git worktree add '%s' -b %s %s\n" "${target//\'/\'\\\'\'}" "$(sq "$branch")" "$(sq "$base")"
+    exit 0
+  fi
+  git -C "$repo_dir" worktree add "$target" -b "$branch" "$base" >&2 || exit 1
+  printf '%s\n' "$target"
   exit 0
 fi
 
