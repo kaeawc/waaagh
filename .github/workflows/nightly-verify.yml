@@ -1,0 +1,197 @@
+name: Nightly verification
+
+# The slow checks no pull request waits for (#643): the lane-safety oracle at depth, mutation testing
+# of lane-safety.sh's decision sites, and every TLA+ configuration. Findings go to the step summaries
+# and artifacts only; the workflow holds no write token, so it opens no issue or pull request.
+#   oracle   dev/lane-safety-oracle.sh, 20000 cases, a new seed each night (the run number). Each
+#            finding is already shrunk and written as a ready-to-paste row of the lane-safety corpus
+#            (#639's columns): artifact lane-safety-oracle-findings.
+#   mutants  dev/lane-safety-mutants.sh in 8 shards; mutants-report merges the surviving mutants
+#            (site, line, mutation, description): artifact lane-safety-mutants. A survivor is a
+#            refusal no test pins: the fix is a corpus row or test whose command reaches that site.
+#   models   models/check-all.sh --tier all.
+# Oracle 200 cases measured 23 s with 8 workers on an Apple-silicon laptop (2026-12-13,
+# dev/lane-safety-oracle.sh --cases 200 --seed 42), so 20000 on a 4-vCPU runner is an estimated
+# 60 to 90 min. A mutant the gate kills took about 10 s and the unmutated gate run about 90 s there
+# (dev/lane-safety-mutants.sh --max 10); a survivor costs a full gate run.
+on:
+  schedule:
+    - cron: '23 6 * * *'
+  workflow_dispatch:
+    inputs:
+      cases:
+        description: 'Oracle: commands to generate'
+        default: '20000'
+      seed:
+        description: 'Oracle: generator seed (empty: the run number)'
+        default: ''
+      mutants:
+        description: 'Mutants per shard (empty: all of them)'
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-verify
+  cancel-in-progress: false
+
+jobs:
+  oracle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Run the oracle
+        env:
+          CASES: ${{ inputs.cases || '20000' }}
+          SEED: ${{ inputs.seed || github.run_number }}
+        run: |
+          rc=0
+          dev/lane-safety-oracle.sh --cases "$CASES" --seed "$SEED" >findings.tsv 2>summary.txt || rc=$?
+          cat summary.txt
+          {
+            echo "### Lane safety oracle (seed $SEED)"
+            echo
+            cat summary.txt
+            echo
+            echo 'Findings, as lane-safety corpus rows (cmd, cwd class, expected decision, rule, source):'
+            echo
+            echo '```'
+            cat findings.tsv
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+      - name: Keep the findings
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lane-safety-oracle-findings
+          path: |
+            findings.tsv
+            summary.txt
+          if-no-files-found: ignore
+
+  mutants:
+    name: lane-safety mutants ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # bats from its pinned release (commit checked), as in test.yml; GNU parallel for bats -j.
+      - name: Install bats and parallel
+        run: |
+          git clone -q --depth 1 --branch v1.13.0 https://github.com/bats-core/bats-core.git "$RUNNER_TEMP/bats"
+          test "$(git -C "$RUNNER_TEMP/bats" rev-parse HEAD)" = 3bca150ec86275d6d9d5a4fd7d48ab8b6c6f3d87
+          sudo "$RUNNER_TEMP/bats/install.sh" /usr/local >/dev/null
+          bats --version
+          command -v parallel >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq parallel >/dev/null; }
+          parallel --version | sed -n 1p
+      - name: Run the mutants
+        env:
+          SHARD: ${{ matrix.shard }}
+          MAX: ${{ inputs.mutants }}
+        run: |
+          args=(--shard "$SHARD/8" --out "survivors-$SHARD.tsv" -j "$(nproc)")
+          [[ -z "$MAX" ]] || args+=(--max "$MAX")
+          rc=0
+          dev/lane-safety-mutants.sh "${args[@]}" 2>"summary-$SHARD.txt" || rc=$?
+          cat "summary-$SHARD.txt"
+          exit "$rc"
+      - name: Keep the shard's survivors
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lane-safety-mutants-shard-${{ matrix.shard }}
+          path: |
+            survivors-${{ matrix.shard }}.tsv
+            summary-${{ matrix.shard }}.txt
+          if-no-files-found: warn
+          retention-days: 7
+
+  mutants-report:
+    needs: mutants
+    # Merge whatever the shards wrote even when one failed; the last step fails when one did.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download the shards
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: lane-safety-mutants-shard-*
+          path: shards
+          merge-multiple: true
+      - name: Merge the survivors
+        run: |
+          mkdir -p report
+          printf 'site\tline\tmutation\tdescription\n' >report/survivors.tsv
+          # Rows by line, then mutation; a shard's per-mutant progress lines are left out of the summary.
+          awk 'FNR > 1' shards/survivors-*.tsv 2>/dev/null | sort -t$'\t' -k2,2n -k3,3 >>report/survivors.tsv || true
+          awk 'FNR == 1 { print FILENAME ":" } !/^  [^ ]+: (killed|survived)$/' shards/summary-*.txt >report/summary.txt 2>/dev/null ||
+            echo "no shard wrote a summary" >report/summary.txt
+          n=$(($(wc -l <report/survivors.tsv) - 1))
+          {
+            echo "### lane-safety.sh surviving mutants: $n"
+            echo
+            echo '```'
+            cat report/summary.txt
+            echo '```'
+            echo
+            echo '```'
+            cat report/survivors.tsv
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+          cat report/summary.txt
+      - name: Keep the survivors
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lane-safety-mutants
+          path: report/
+          if-no-files-found: warn
+      - name: Every shard succeeded
+        if: ${{ needs.mutants.result != 'success' }}
+        env:
+          RESULT: ${{ needs.mutants.result }}
+        run: |
+          echo "a mutants shard did not succeed ($RESULT): see its job log" >&2
+          exit 1
+
+  models:
+    runs-on: ubuntu-latest
+    # The all tier: the ci tier (estimated 10 to 16 min on a runner, models.yml) plus MkdirLock_round2.
+    timeout-minutes: 45
+    env:
+      # The same toolchain as models.yml (the pinned jar and its checksum; refresh both together).
+      TLA2TOOLS_URL: https://github.com/kaeawc/waaagh/releases/download/toolchain-tla2tools-1.8.0-20261206/tla2tools.jar
+      TLA2TOOLS_SHA256: 28db9aefb82351b746c3d87cfab58a9c82ae704ebcc9ee7544b79e68462d6f1b
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install TLC (checksum checked)
+        run: |
+          d="$RUNNER_TEMP/tla" && mkdir -p "$d"
+          curl -fsSL -o "$d/tla2tools.jar" "$TLA2TOOLS_URL"
+          echo "$TLA2TOOLS_SHA256  $d/tla2tools.jar" | sha256sum -c -
+          echo "TLA2TOOLS=$d/tla2tools.jar" >>"$GITHUB_ENV"
+      - name: Check every model configuration
+        run: |
+          rc=0
+          models/check-all.sh --tier all --timeout 900 >models.txt 2>&1 || rc=$?
+          cat models.txt
+          { echo "### TLA+ models (--tier all)"; echo; echo '```'; cat models.txt; echo '```'; } >>"$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+      - name: Keep the output
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: models-all
+          path: models.txt
+          if-no-files-found: ignore
