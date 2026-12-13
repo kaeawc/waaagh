@@ -154,7 +154,8 @@ its 600-second timeout (#702) may not block on an older Claude Code, so a glob t
 (#387). Behind those bounds, a deadline holds for the whole hook (#388): the checks run in a worker
 process, and if they have not decided after 120 seconds (`WAAAGH_LANE_SAFETY_DEADLINE`, 1 to 530) the hook stops the worker and fails closed,
 with "the check took too long; split the command or name the paths" (deny in a known lane or for a
-subagent's call, ask otherwise). And `hooks/hooks.json` sets `"onFailure": "block"` on the hook
+subagent's call, ask otherwise; in a linked worktree whose lane the worker had not looked up yet,
+the hook looks it up with one second to answer, and no answer is a deny, #707). And `hooks/hooks.json` sets `"onFailure": "block"` on the hook
 (Claude Code v2.1.295 or later), so a hook that fails or times out blocks the call instead of
 letting it through; the wrapper described below (#598) does not rely on that key. Brace expansion is done by the hook itself, by bash's rule, without running anything. A
 glob or brace in a `cd` target counts when it makes exactly one directory; otherwise the working

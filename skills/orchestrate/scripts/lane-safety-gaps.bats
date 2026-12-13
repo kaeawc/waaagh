@@ -537,36 +537,47 @@ many_rows() {
   mkdir -p "$ORCHESTRATE_STATE_DIR/many"
   awk -v n="$1" 'BEGIN { for (i = 1; i <= n; i++) printf "/nonexistent-707/r%d/lane-%d\twork/%d-x\t%d\tsrc/\tlane-agent\tpr-open\n", i % 7, i, i, i }' >"$ORCHESTRATE_STATE_DIR/many/lanes.tsv"
 }
-# traced CMD CWD: the hook judges CMD under xtrace; its decision in out, its trace in $T/trace.
-traced() {
-  out=$(bash -x "$SCRIPTS/lane-safety.sh" <<<"$(payload "$1" "$2")" 2>"$T/trace")
+# probed CMD CWD: the hook judges CMD; its decision in out, and in $T/probe one line per lane lookup
+# and per row it resolved (WAAAGH_LANE_SAFETY_PROBE). Not xtrace: under bashcov the trace is bashcov's.
+probed() {
+  : >"$T/probe"
+  out=$(WAAAGH_LANE_SAFETY_PROBE="$T/probe" "$SCRIPTS/lane-safety.sh" <<<"$(payload "$1" "$2")")
 }
-# count ERE: the trace lines matching ERE.
-count() { awk -v re="$1" '$0 ~ re { n++ } END { print n + 0 }' "$T/trace"; }
+# count ERE: the probe lines matching ERE.
+count() { awk -v re="$1" '$0 ~ re { n++ } END { print n + 0 }' "$T/probe"; }
 
 @test "a command nothing refuses never looks the lane up, however many lanes.tsv rows (#707)" {
   local out n1 n1000
   many_rows 1000
-  traced uptime "$LANE"
+  probed uptime "$LANE"
   [ -z "$out" ]
   [ "$(count lane_lookup)" -eq 0 ]
   unregister_lane
-  traced uptime "$LANE"
+  probed uptime "$LANE"
   [ -z "$out" ]
   [ "$(count lane_lookup)" -eq 0 ]
-  # A refusal looks it up, and resolves (pwd -P) no row whose path no symlink can change: as many
-  # resolutions with 1,000 rows as with one.
-  traced "rm -rf $MAIN/x" "$LANE"
+  # A refusal looks it up once, and resolves (pwd -P) no row whose path no symlink can change: none
+  # with 1,000 rows, as with one.
+  probed "rm -rf $MAIN/x" "$LANE"
   [ "$(jq -r .hookSpecificOutput.permissionDecision <<<"$out")" = ask ]
-  [ "$(count lane_lookup)" -gt 0 ]
-  n1000=$(count 'pwd -P')
+  [ "$(count '^lane_lookup$')" -eq 1 ]
+  n1000=$(count '^resolve ')
   many_rows 1
-  traced "rm -rf $MAIN/x" "$LANE"
-  n1=$(count 'pwd -P')
-  [ "$n1000" -eq "$n1" ]
+  probed "rm -rf $MAIN/x" "$LANE"
+  n1=$(count '^resolve ')
+  [ "$n1000" -eq 0 ]
+  [ "$n1" -eq 0 ]
+  # A row below a symlink is resolved, and only that one.
+  ln -s /nonexistent-707 "$T/sym"
+  many_rows 1000
+  printf '%s\tb\t1\tf\ta\tactive\n' "$T/sym/w" >>"$ORCHESTRATE_STATE_DIR/many/lanes.tsv"
+  probed "rm -rf $MAIN/x" "$LANE"
+  [ "$(jq -r .hookSpecificOutput.permissionDecision <<<"$out")" = ask ]
+  [ "$(count '^resolve ')" -eq 1 ]
+  [ "$(count "^resolve $T/sym/w\$")" -eq 1 ]
   register_lane "$LANE"
   many_rows 1000
-  traced "rm -rf $MAIN/x" "$LANE"
+  probed "rm -rf $MAIN/x" "$LANE"
   [ "$(jq -r .hookSpecificOutput.permissionDecision <<<"$out")" = deny ]
 }
 

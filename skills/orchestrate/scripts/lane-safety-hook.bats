@@ -214,3 +214,28 @@ instrument() {
   [ "$(decision)" = ask ]
   [[ "$(reason)" == *"failed its self-check"* ]]
 }
+
+@test "through the wrapper, a deadline whose lane lookup hangs still denies in a known lane, not ask (#707 review)" {
+  local lane="$T/lane" fifo="$ORCHESTRATE_STATE_DIR/a-hang/lanes.tsv"
+  git -C "$T/work" init -q
+  git -C "$T/work" commit -q --allow-empty -m init
+  git -C "$T/work" worktree add -q "$lane" -b lane
+  register_lane "$lane"
+  # A lanes.tsv read before the lane's own row that never answers: the deadline handler's own lookup
+  # (the worker never needed one for uptime) blocks on it for good, as a slow one does on a loaded host.
+  mkdir -p "${fifo%/*}"
+  mkfifo "$fifo"
+  stamp
+  rc=0
+  out=$(WAAAGH_LANE_SAFETY_TEST_STALL=30 WAAAGH_LANE_SAFETY_DEADLINE=2 "$SCRIPTS/lane-safety-hook.sh" \
+    <<<"$(jq -cn --arg d "$lane" '{tool_name: "Bash", tool_input: {command: "uptime"}, cwd: $d}')" 2>"$T/err") || rc=$?
+  # Let the blocked reader finish, so nothing outlives the test.
+  exec 5<>"$fifo"
+  exec 5>&-
+  [ "$rc" -eq 0 ]
+  [ "$(decision)" = deny ]
+  [[ "$(reason)" == *"[ls-deadline]"* ]]
+  # The lookup it gave up on is killed without a job line on the hook's stderr.
+  [ ! -s "$T/err" ]
+  [ "$(awk -F'\t' 'END { print $2 "|" $3 "|" $4 }' "$ORCHESTRATE_STATE_DIR/lane-safety/decisions.tsv")" = "deny|ls-deadline|$lane" ]
+}

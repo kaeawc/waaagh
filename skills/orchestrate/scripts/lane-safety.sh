@@ -314,9 +314,13 @@ rule_ids() {
 # so one find lists the symlinks among those rows' paths and their parents, and only a row below
 # one is resolved (cd, pwd -P) and matched again. Comparisons are exact (no nocasematch: awk), and
 # an awk that cannot read the rows counts as a known lane (errs toward deny).
+# WAAAGH_LANE_SAFETY_PROBE=FILE (tests only; unset by default, then it costs one test) appends a
+# line to FILE per lookup ("lane_lookup") and per row resolved ("resolve PATH"): xtrace cannot count
+# them under bashcov, which takes the trace for itself.
 # shellcheck disable=SC2016 # the awk programs are single-quoted on purpose
 lane_lookup() {
-  local lane=$1 main_co="" lane_p rows links r l f files=() resolved=""
+  local lane=$1 main_co="" lane_p rows links r l f files=() resolved="" probe=${WAAAGH_LANE_SAFETY_PROBE:-}
+  [[ -z "$probe" ]] || echo lane_lookup >>"$probe"
   [[ -z "$2" ]] || main_co=$(dirname "$2")
   for f in "$3/lanes.tsv" "$3"/*/lanes.tsv; do [[ ! -r "$f" ]] || files+=("$f"); done
   ((${#files[@]})) || return 1
@@ -358,6 +362,7 @@ lane_lookup() {
   while IFS= read -r r; do
     while IFS= read -r l; do
       [[ "$r" == "$l" || "$r" == "$l"/* ]] || continue
+      [[ -z "$probe" ]] || echo "resolve $r" >>"$probe"
       resolved+="$(cd "$r" 2>/dev/null && pwd -P || printf '%s' "$r")"$'\n'
       break
     done <<<"$links"
@@ -4730,7 +4735,8 @@ jq -cn --arg d "$decision" --arg r "$um" \
 # (lane_main, its output to a file) while a watchdog, which spawns nothing, waits deadline seconds (default 120) and then signals this process,
 # its recorded parent ($$, never a pattern). On that signal this process kills the worker (its own
 # recorded PID) and prints the fail-closed decision: deny when the call is a subagent's or the
-# session a known lane (lane_main marks it in the temp dir), ask otherwise. Exactly one decision is
+# session a known lane (lane_main marks it in the temp dir; a lane it had not looked up is looked up
+# here, with 1 second to answer, and no answer is a deny), ask otherwise. Exactly one decision is
 # printed, and only by this process: the normal path ignores the signal before it prints the
 # worker's decision. Without a temp dir or a FIFO there is no watchdog, and the checks run inline.
 # WAAAGH_LANE_SAFETY_DEADLINE (1-530) changes it; anything else is 120. It is long because a check
@@ -4762,16 +4768,29 @@ trap 'kill "$wdog" 2>/dev/null || true; rm -rf "$wd"' EXIT
 timed_out() {
   trap '' TERM
   kill "$worker" 2>/dev/null || true
-  local d=ask w="" r=() h=${HOME:-/nonexistent}
+  local d=ask w="" r=() h=${HOME:-/nonexistent} got="" lk
   # The worker's lookup if it finished ($wd/looked, then $wd/lane), else this process's own (#707):
   # the worker may never have needed it. Without $wd/root the worker had not found its lane yet.
+  # The wrapper (lane-safety-hook.sh) gives this handler 2 seconds before it kills it and asks, so
+  # the lookup runs in the background with 1 second to answer; no answer (a slow lookup, a loaded
+  # host, a partial $wd/root) is a deny, as in a known lane. Only an answered "no" asks.
   if [[ -e "$wd/looked" ]]; then
     [[ ! -e "$wd/lane" ]] || d=deny
-  elif [[ -z "$agent" && -z "${WAAAGH_LANE_ROOT:-}" && -r "$wd/root" ]]; then
-    while IFS= read -r w; do r+=("$w"); done <"$wd/root"
-    w=""
-    if ((${#r[@]} == 2)) && lane_lookup "${r[0]}" "${r[1]}" "${ORCHESTRATE_STATE_DIR:-$h/.claude/orchestrate}" "$h"; then
-      d=deny w=${r[0]}
+  elif [[ -z "$agent" && -z "${WAAAGH_LANE_ROOT:-}" && -e "$wd/root" ]]; then
+    while IFS= read -r w; do r+=("$w"); done <"$wd/root" 2>/dev/null || true
+    d=deny w=${r[0]:-}
+    if ((${#r[@]} == 2)) && mkfifo "$wd/k" 2>/dev/null; then
+      (
+        if lane_lookup "${r[0]}" "${r[1]}" "${ORCHESTRATE_STATE_DIR:-$h/.claude/orchestrate}" "$h"; then echo yes; else echo no; fi >"$wd/k"
+      ) </dev/null 2>/dev/null &
+      lk=$!
+      # Disowned, so its kill below prints no "Killed" job line on the hook's stderr.
+      disown "$lk" 2>/dev/null || true
+      # Read-write, so the open never waits for the writer; only the timeout or its line ends it.
+      read -r -t 1 got <>"$wd/k" || true
+      # KILL: this handler ignores TERM, and so does the lookup it started.
+      kill -KILL "$lk" 2>/dev/null || true
+      if [[ "$got" == no ]]; then d=ask w=""; fi
     fi
   fi
   if [[ -n "$agent" || -n "${WAAAGH_LANE_ROOT:-}" ]]; then d=deny; fi
