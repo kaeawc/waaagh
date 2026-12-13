@@ -206,3 +206,43 @@ STUB
   run "$SCRIPTS/engine-route.sh" plan -h
   [ "$status" -eq 0 ]; [[ "$output" == *"Engine router"* ]]
 }
+
+@test "--free hive=auto takes the Hive count from hive-pool.sh free for this repository (#718)" {
+  issues 1:cloud-ready 2:cloud-ready 3:cloud-ready 4:cloud-ready
+  POOL="$BATS_TEST_TMPDIR/pool"
+  "$SCRIPTS/hive-pool.sh" beat --repo o/r --demand 3 --pool "$POOL" >/dev/null
+  "$SCRIPTS/hive-pool.sh" beat --repo o/big --demand 20 --pool "$POOL" >/dev/null
+  # Share 3, one already running: 2 free for Hive, the rest overflows to the cloud.
+  run plan --free hive=auto,cloud=1 --hive-running o/r=1,o/big=6 --hive-pool "$POOL"
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "assign #1 hive cloud-ready" ]
+  [ "${lines[1]}" = "assign #2 hive cloud-ready" ]
+  [ "${lines[2]}" = "assign #3 cloud cloud-ready, run_once_at 2026-09-27T12:01:00Z" ]
+  [ "${lines[3]}" = "hold #4 no free hive or cloud slot" ]
+  # The same from a saved hive_workers answer, with the pool from the environment.
+  printf '0 need input · 0 failed · 14 running · 0 idle\n[RUNNING] t — session-1 — o/r@b — just now\n' >"$FX/workers.txt"
+  ORCHESTRATE_HIVE_POOL="$POOL" run plan --free hive=auto --hive-workers "$FX/workers.txt"
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "hold #1 no free hive or cloud slot" ]   # the account is full
+  # hive=auto needs its input, and the hive flags need hive=auto; a pool error is exit 2.
+  run plan --free hive=auto
+  [ "$status" -eq 2 ]
+  run plan --free hive=2 --hive-running o/r=1
+  [ "$status" -eq 2 ]
+  mkdir -p "$POOL"; echo x >"$POOL/hive-cap"
+  run plan --free hive=auto --hive-running "" --hive-pool "$POOL"
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"hive-cap"* ]]
+}
+
+@test "a numeric --free hive=N is used as given, with no pool read (#718)" {
+  issues 1:cloud-ready 2:cloud-ready
+  export ORCHESTRATE_HIVE_POOL="$BATS_TEST_TMPDIR/pool"
+  mkdir -p "$ORCHESTRATE_HIVE_POOL"; echo 0 >"$ORCHESTRATE_HIVE_POOL/hive-cap"
+  run plan --free hive=2
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "assign #1 hive cloud-ready" ]
+  [ "${lines[1]}" = "assign #2 hive cloud-ready" ]
+  run plan --free hive=auto2
+  [ "$status" -eq 2 ]
+}
