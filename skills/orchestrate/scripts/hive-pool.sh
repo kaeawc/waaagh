@@ -13,10 +13,25 @@
 #             one line per repository with a beat or a running worker, highest share first:
 #             `<repo> share=<s> demand=<d> running=<r>` (demand 0 when its beat is stale)
 #   free   --repo O/R (--workers FILE | --running SPEC)
-#             one number: max(0, min(share - running_repo, cap - reserve - running_total))
+#             one number: max(0, min(share - running_repo, cap - reserve - running_total)); 0 while
+#             a `full` backoff is on
 #   report [--repo O/R] (--workers FILE | --running SPEC)
 #             one line: `hive: running X/CAP (repoA n, repoB m) share repoA a repoB b free <repo> f`
-#             (the running and share lists sorted by count, highest first; `free` only with --repo)
+#             (the running and share lists sorted by count, highest first; `free` only with --repo),
+#             ending ` full until <iso>` while a `full` backoff is on
+#   full [--for SECONDS]
+#             a launch was answered "Session limit reached": every orchestrator using this pool
+#             gets free 0 and take 4 for SECONDS (1 to 3600, default 600, about one tick). An
+#             earlier end never shortens a later one. Prints `full until <iso>`.
+#   take   --repo O/R (--workers FILE | --running SPEC)
+#             before one Hive launch: under the pool lock, take a launch token and print its path.
+#             Refused (exit 4) while a `full` backoff is on or free is 0, counting as running for
+#             this repository every launch of the last 60 s and every token held longer; refused
+#             (exit 5) when 20 launches were taken in the last 60 s (the pacer: Hive allows 20 a
+#             minute on the account). Each take is recorded as a launch in <pool>/launches.
+#   release --token PATH
+#             when the launch returns, whatever its answer: drop the token take printed. A token
+#             not released expires 300 s after its take.
 #   --workers  a saved `hive_workers` answer (the orchestrator calls the MCP tool and saves its
 #              text; a script cannot). Worker lines are `[STATE] title — session — owner/repo@branch
 #              — age`; IDLE, FAILED, ENDED, ARCHIVED, STOPPED, CANCELLED, COMPLETED, DONE and ERROR
@@ -25,9 +40,14 @@
 #              running` (N + M): a list cut by its limit still gives the right total.
 #   --running  owner/repo=N[,owner/repo=N...]: the running counts, instead of --workers
 #   --pool     the pool directory; default $ORCHESTRATE_HIVE_POOL, else <state root>/hive-pool
+# Numbers: cap, reserve, demand and every running count are whole numbers up to 1000; a larger one
+#   exits 2.
 # Pool files (all optional): hive-cap (one number, default 15), hive-reserve (default 1, kept for
 #   the owner's own workers), hive-weights (`owner/repo weight` lines, weight > 0, default 1; `#`
-#   comments and blank lines skipped).
+#   comments and blank lines skipped). Written by this script: demand (beat), full (`until=<epoch>`),
+#   launches (`<epoch><TAB><repo>`, the last 60 s), launch/tok-* (tokens: `<repo> <epoch>`). full,
+#   launches and the tokens are written under _slots.sh's slot_lock on the pool directory, each
+#   file through a temp file and mv.
 # Share: the pool is cap - reserve, split by weighted max-min fairness among the repositories whose
 #   last beat has demand >= 1 and is at most 30 minutes old (older, or demand 0: share 0). Each of
 #   them gets 1 first (higher weight, then name, first when the pool is smaller than their number);
@@ -37,20 +57,24 @@
 # Env: ORCHESTRATE_HIVE_POOL, ORCHESTRATE_HIVE_POOL_LOCK_WAIT (seconds, default 30),
 #      ORCHESTRATE_STATE_DIR, ORCHESTRATE_NOW (tests only)
 # Exit: 0 ok | 2 usage, or a bad hive-cap, hive-reserve or hive-weights | 3 the lock could not be
-#       taken or the beat could not be written
+#       taken or the beat, full, launches or token could not be written | 4 take: no free slot
+#       (the share is used, the account is full, or a `full` backoff is on) | 5 take: the pacer,
+#       20 launches in the last 60 s
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
 case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esac
 # shellcheck source=_lib.sh
 source "$here/_lib.sh"
+# shellcheck source=_slots.sh
+source "$here/_slots.sh"
 
 usage_err() { echo "hive-pool.sh: $1" >&2; exit 2; }
 case "${1:-}" in
   -h | --help) orch_usage; exit 0 ;;
-  beat | share | free | report) cmd=$1; shift ;;
+  beat | share | free | report | full | take | release) cmd=$1; shift ;;
   *) echo "hive-pool.sh: unknown command: ${1:-<none>}" >&2; orch_usage >&2; exit 2 ;;
 esac
-repo="" demand="" workers="" running="" running_set=no pool=""
+repo="" demand="" workers="" running="" running_set=no pool="" for_s="" token=""
 while (($#)); do
   case "$1" in
     --repo) repo=${2:-}; shift 2 ;;
@@ -58,6 +82,8 @@ while (($#)); do
     --workers) workers=${2:-}; shift 2 ;;
     --running) running=${2:-}; running_set=yes; shift 2 ;;
     --pool) pool=${2:-}; shift 2 ;;
+    --for) for_s=${2:-}; shift 2 ;;
+    --token) token=${2:-}; shift 2 ;;
     -h | --help) orch_usage; exit 0 ;;
     *) echo "hive-pool.sh: unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -66,14 +92,23 @@ done
 repo_re='^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$'
 max_n=1000 # the largest cap, reserve, demand or running count taken from outside
 [[ -z "$repo" || "$repo" =~ $repo_re ]] || usage_err "--repo takes OWNER/REPO, not: $repo"
-if [[ "$cmd" == beat ]]; then
+[[ -z "$for_s" || "$cmd" == full ]] || usage_err "--for is for full only"
+[[ -z "$token" || "$cmd" == release ]] || usage_err "--token is for release only"
+if [[ "$cmd" == full || "$cmd" == release ]]; then
+  [[ -z "$repo" && -z "$demand" && -z "$workers" && "$running_set" == no ]] || usage_err "$cmd takes no --repo, --demand, --workers or --running"
+  if [[ "$cmd" == full ]]; then
+    for_s=${for_s:-600}
+    [[ "$for_s" =~ ^[0-9]{1,4}$ ]] && ((10#$for_s >= 1 && 10#$for_s <= 3600)) || usage_err "--for takes seconds, 1 to 3600, not: $for_s"
+  fi
+  [[ "$cmd" != release || -n "$token" ]] || usage_err "release needs --token PATH (what take printed)"
+elif [[ "$cmd" == beat ]]; then
   [[ -n "$repo" ]] || usage_err "beat needs --repo OWNER/REPO"
   # Bounded before any arithmetic: a number past 64 bits would wrap to a negative demand (#718 review).
   [[ "$demand" =~ ^[0-9]{1,4}$ ]] && ((10#$demand <= max_n)) || usage_err "beat needs --demand N (a whole number up to $max_n)"
   [[ -z "$workers" && "$running_set" == no ]] || usage_err "beat takes no --workers or --running"
 else
   [[ -z "$demand" ]] || usage_err "--demand is for beat only"
-  [[ "$cmd" != free || -n "$repo" ]] || usage_err "free needs --repo OWNER/REPO"
+  [[ "$cmd" != free && "$cmd" != take || -n "$repo" ]] || usage_err "$cmd needs --repo OWNER/REPO"
   if [[ -n "$workers" && "$running_set" == yes ]]; then usage_err "give --workers or --running, not both"; fi
   [[ -n "$workers" || "$running_set" == yes ]] || usage_err "$cmd needs --workers FILE (a saved hive_workers answer) or --running OWNER/REPO=N,..."
   [[ -z "$workers" || -r "$workers" ]] || usage_err "cannot read $workers"
@@ -105,6 +140,47 @@ if [[ "$cmd" == beat ]]; then
   } >"$tmp" 2>/dev/null && mv "$tmp" "$pool/demand" ||
     { rm -f "$tmp"; echo "hive-pool.sh: cannot write $pool/demand" >&2; exit 3; }
   echo "beat $repo demand=$((10#$demand)) at $at"
+  exit 0
+fi
+
+now=$(orch_now)
+# The launch and backoff state: under slot_lock on the pool directory, released on exit (#725).
+pool_lock() {
+  mkdir -p "$pool/launch" 2>/dev/null || { echo "hive-pool.sh: cannot create $pool/launch" >&2; exit 3; }
+  slot_lock "$pool" || { echo "hive-pool.sh: another orchestrator holds $pool/.lock; nothing written" >&2; exit 3; }
+  trap 'slot_unlock "$pool"' EXIT
+}
+# put FILE: stdin to FILE through a temp file and mv; exit 3 when it cannot be written.
+put() {
+  local tmp="$1.tmp.$$"
+  { cat >"$tmp" && mv "$tmp" "$1"; } 2>/dev/null || { rm -f "$tmp"; echo "hive-pool.sh: cannot write $1" >&2; exit 3; }
+}
+# The end of the `full` backoff (epoch), 0 with none; a file that does not parse is none.
+full_until=0
+if [[ -f "$pool/full" ]]; then
+  fu=$(sed -n 's/^until=\([0-9]\{1,12\}\)$/\1/p' "$pool/full" 2>/dev/null || true)
+  [[ -z "$fu" ]] || full_until=$((10#$fu))
+fi
+
+if [[ "$cmd" == full ]]; then
+  pool_lock
+  until_t=$((now + 10#$for_s))
+  if [[ -f "$pool/full" ]]; then
+    fu=$(sed -n 's/^until=\([0-9]\{1,12\}\)$/\1/p' "$pool/full" 2>/dev/null || true)
+    [[ -z "$fu" ]] || ((10#$fu <= until_t)) || until_t=$((10#$fu))
+  fi
+  printf 'until=%d\n' "$until_t" | put "$pool/full"
+  at=""; orch_iso_into at "$until_t"
+  echo "full until $at"
+  exit 0
+fi
+
+if [[ "$cmd" == release ]]; then
+  [[ "${token%/*}" == "$pool/launch" && "${token##*/}" =~ ^tok-[0-9]+-[0-9]+-[0-9]+$ ]] ||
+    usage_err "--token takes a path take printed, under $pool/launch, not: $token"
+  pool_lock
+  rm -f "$token"
+  echo "released ${token##*/}"
   exit 0
 fi
 
@@ -154,14 +230,22 @@ fi
 demand_lines=""
 [[ ! -f "$pool/demand" ]] || demand_lines=$(cat "$pool/demand")
 
-jq -rn --arg cmd "$cmd" --arg repo "$repo" --argjson cap "$cap" --argjson reserve "$reserve" \
-  --argjson now "$(orch_now)" --arg counts "$counts" --arg demand "$demand_lines" --arg weights "$weights" '
+# pool_jq CMD EXTRA: the share, free or report answer; EXTRA is one repository per line, each
+# counted as one more running worker of it (take's recent launches and held tokens).
+pool_jq() {
+  jq -rn --arg cmd "$1" --arg repo "$repo" --argjson cap "$cap" --argjson reserve "$reserve" \
+    --argjson now "$now" --argjson full "$full_until" --arg counts "$counts" --arg extra "$2" \
+    --arg demand "$demand_lines" --arg weights "$weights" "$pool_prog"
+}
+pool_prog='
   def lines: split("\n") | map(sub("\r$"; "")) | map(select(length > 0));
   ([$cap - $reserve, 0] | max) as $P
   | (reduce ($weights | lines[] | split(" ") | map(select(length > 0))) as $w ({}; .[$w[0] | ascii_downcase] = ($w[1] | tonumber))) as $wt
-  | (reduce ($counts | lines[] | split("\t")) as $c ({}; .[$c[0]] = ($c[1] | tonumber))) as $cnt
+  | (reduce ($counts | lines[] | split("\t")) as $c ({}; .[$c[0]] = ($c[1] | tonumber))) as $cnt0
+  | (reduce ($extra | lines[]) as $x ($cnt0; .[$x] = ((.[$x] // 0) + 1) | .["="] = ((.["="] // 0) + 1))) as $cnt
   | ($cnt["="] // 0) as $total
   | ($cnt | del(.["="])) as $run
+  | ($now < $full) as $isfull
   # The last beat of each repository; a line that does not parse is skipped.
   | (reduce ($demand | lines[] | split("\t") | select(length == 3)
         | select((.[1] | test("^demand=[0-9]+$")) and (.[2] | startswith("beat="))) | . as $l
@@ -179,7 +263,7 @@ jq -rn --arg cmd "$cmd" --arg repo "$repo" --argjson cap "$cap" --argjson reserv
           | {repo, weight, k: ((($s[.repo] // 0) + 1) / .weight)}] as $cand
       | if ($cand | length) == 0 then .
         else ($cand | sort_by(.k, -.weight, .repo) | .[0].repo) as $pick | .[$pick] = (($s[$pick] // 0) + 1) end)) as $share
-  | def free($r): [0, ([(($share[$r] // 0) - ($run[$r] // 0)), ($P - $total)] | min)] | max;
+  | def free($r): if $isfull then 0 else [0, ([(($share[$r] // 0) - ($run[$r] // 0)), ($P - $total)] | min)] | max end;
     def bycount($o): $o | to_entries | map(select(.value > 0)) | sort_by(-.value, .key);
     if $cmd == "free" then free($repo)
     elif $cmd == "share" then
@@ -192,4 +276,53 @@ jq -rn --arg cmd "$cmd" --arg repo "$repo" --argjson cap "$cap" --argjson reserv
       | "hive: running \($total)/\($cap)" + (if $rl == "" then "" else " (\($rl))" end)
         + " share " + (if $sl == "" then "none" else $sl end)
         + (if $repo == "" then "" else " free \($repo) \(free($repo))" end)
+        + (if $isfull then " full until \($full | todate)" else "" end)
     end'
+
+if [[ "$cmd" != take ]]; then
+  pool_jq "$cmd" ""
+  exit 0
+fi
+
+# take: one launch token, under the lock, past the backoff, the pacer and this repository's free.
+pool_lock
+recent=""
+if [[ -f "$pool/launches" ]]; then
+  recent=$(awk -F'\t' -v now="$now" 'NF == 2 && $1 ~ /^[0-9]+$/ && $1 <= now && now - $1 < 60 && $2 ~ /^[a-z0-9._-]+\/[a-z0-9._-]+$/' "$pool/launches")
+fi
+held="" n_launch=0
+for t in "$pool/launch"/tok-*; do
+  [[ -f "$t" ]] || continue
+  read -r t_repo t_at _ <"$t" || true
+  if [[ "$t_repo" =~ ^[a-z0-9._-]+/[a-z0-9._-]+$ && "$t_at" =~ ^[0-9]{1,12}$ ]] && ((10#$t_at <= now && now - 10#$t_at < 300)); then
+    # A token still held after its launch left the 60 s window counts on its own.
+    ((now - 10#$t_at < 60)) || held+="$t_repo"$'\n'
+  else
+    rm -f "$t"
+  fi
+done
+[[ -z "$recent" ]] || n_launch=$(wc -l <<<"$recent")
+n_launch=$((n_launch))
+if ((now < full_until)); then
+  at=""; orch_iso_into at "$full_until"
+  echo "hive-pool.sh: Hive answered full; no launch until $at" >&2
+  exit 4
+fi
+if ((n_launch >= 20)); then
+  first=$(cut -f1 <<<"$recent" | sort -n | sed -n 1p)
+  at=""; orch_iso_into at "$((first + 60))"
+  echo "hive-pool.sh: $n_launch launches in the last 60 s (Hive allows 20 a minute); next at $at" >&2
+  exit 5
+fi
+f=$(pool_jq free "$(cut -s -f2 <<<"$recent")"$'\n'"$held")
+if ((f < 1)); then
+  echo "hive-pool.sh: no free Hive slot for $repo" >&2
+  exit 4
+fi
+{
+  [[ -z "$recent" ]] || printf '%s\n' "$recent"
+  printf '%s\t%s\n' "$now" "$repo"
+} | put "$pool/launches"
+tok="$pool/launch/tok-$now-$$-$RANDOM"
+printf '%s %s\n' "$repo" "$now" | put "$tok"
+echo "$tok"

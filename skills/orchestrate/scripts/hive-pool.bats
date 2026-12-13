@@ -198,3 +198,143 @@ beat() { ORCHESTRATE_NOW=$((ORCHESTRATE_NOW - ${3:-0})) "$HP" beat --repo "$1" -
   [ "$status" -eq 0 ]
   [ "${lines[0]}" = "o/a share=2 demand=2 running=0" ]
 }
+
+@test "the usage header says every count from outside is capped at 1000 (#725)" {
+  run "$HP" --help
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"cap, reserve, demand and every running count are whole numbers up to 1000"* ]]
+}
+
+@test "full: a 'Session limit reached' backoff gives free 0 and refuses take until it ends (#725)" {
+  beat o/a 5
+  run hp full --for 120
+  [ "$status" -eq 0 ]
+  [ "$output" = "full until 2026-09-27T12:02:00Z" ]
+  [ "$(cat "$POOL/full")" = "until=1790510520" ]
+  [ -z "$(find "$POOL" -name '*.tmp.*')" ]
+  run hp free --repo o/a --running ""
+  [ "$output" = 0 ]
+  run hp report --repo o/a --running ""
+  [ "$output" = "hive: running 0/15 share o/a 5 free o/a 0 full until 2026-09-27T12:02:00Z" ]
+  run hp take --repo o/a --running ""
+  [ "$status" -eq 4 ]
+  [[ "$output" == *"no launch until 2026-09-27T12:02:00Z"* ]]
+  [ ! -e "$POOL/launches" ]
+  # A shorter backoff taken later never shortens the one already set.
+  ORCHESTRATE_NOW=1790510460 run hp full --for 10
+  [ "$output" = "full until 2026-09-27T12:02:00Z" ]
+  # It ends on its own: at its end the pool answers as before.
+  ORCHESTRATE_NOW=1790510520 run hp free --repo o/a --running ""
+  [ "$output" = 5 ]
+  ORCHESTRATE_NOW=1790510520 run hp report --running ""
+  [ "$output" = "hive: running 0/15 share o/a 5" ]
+}
+
+@test "full: the default is 600 s; --for is 1 to 3600 and full takes no repository (#725)" {
+  run hp full
+  [ "$status" -eq 0 ]
+  [ "$output" = "full until 2026-09-27T12:10:00Z" ]
+  run hp full --for 0
+  [ "$status" -eq 2 ]
+  run hp full --for 3601
+  [ "$status" -eq 2 ]
+  run hp full --for soon
+  [ "$status" -eq 2 ]
+  run hp full --repo o/a
+  [ "$status" -eq 2 ]
+  run hp free --repo o/a --running "" --for 5
+  [ "$status" -eq 2 ]
+  # A full file that does not parse is no backoff.
+  echo garbage >"$POOL/full"
+  beat o/a 2
+  run hp free --repo o/a --running ""
+  [ "$output" = 2 ]
+}
+
+@test "take: a launch token counts against the share until it leaves the 60 s window or is released (#725)" {
+  beat o/a 2
+  beat o/b 9
+  echo 5 >"$POOL/hive-cap"   # pool 4: o/a 2, o/b 2
+  run hp take --repo o/a --running ""
+  [ "$status" -eq 0 ]
+  tok1=$output
+  [ "${tok1%/*}" = "$POOL/launch" ]
+  [ "$(cat "$tok1")" = "o/a 1790510400" ]
+  run hp take --repo o/a --running ""
+  [ "$status" -eq 0 ]
+  tok2=$output
+  # Hive's answer does not show the two launches yet; the pool counts them.
+  run hp take --repo o/a --running ""
+  [ "$status" -eq 4 ]
+  [[ "$output" == *"no free Hive slot for o/a"* ]]
+  [ "$(cat "$POOL/launches")" = "$(printf '1790510400\to/a\n1790510400\to/a')" ]
+  # After 60 s a launch counts only while its token is held.
+  run hp release --token "$tok1"
+  [ "$status" -eq 0 ]
+  [ "$output" = "released ${tok1##*/}" ]
+  [ ! -e "$tok1" ]
+  ORCHESTRATE_NOW=1790510460 run hp take --repo o/a --running ""
+  [ "$status" -eq 0 ]
+  ORCHESTRATE_NOW=1790510461 run hp take --repo o/a --running ""
+  [ "$status" -eq 4 ]
+  # The launches file keeps only the last 60 s.
+  [ "$(cat "$POOL/launches")" = "$(printf '1790510460\to/a')" ]
+  # A token not released expires 300 s after its take, and is swept.
+  ORCHESTRATE_NOW=1790510700 run hp take --repo o/a --running ""
+  [ "$status" -eq 0 ]
+  [ ! -e "$tok2" ]
+  [ -z "$(find "$POOL" -name '*.tmp.*')" ]
+}
+
+@test "take: two orchestrators on one host never both take the last slot (#725)" {
+  beat o/a 1
+  "$HP" take --repo o/a --running "" --pool "$POOL" >"$BATS_TEST_TMPDIR/t1" 2>&1 &
+  p1=$!
+  "$HP" take --repo o/a --running "" --pool "$POOL" >"$BATS_TEST_TMPDIR/t2" 2>&1 &
+  p2=$!
+  s1=0
+  wait "$p1" || s1=$?
+  s2=0
+  wait "$p2" || s2=$?
+  [ "$((s1 + s2))" -eq 4 ]
+  [ "$(find "$POOL/launch" -name 'tok-*' | wc -l | tr -d ' ')" = 1 ]
+}
+
+@test "take: the pacer refuses with exit 5 after 20 launches in the last 60 s (#725)" {
+  beat o/a 9
+  mkdir -p "$POOL"
+  for i in $(seq 0 19); do printf '%s\to/other\n' "$((ORCHESTRATE_NOW - i))"; done >"$POOL/launches"
+  run hp take --repo o/a --running ""
+  [ "$status" -eq 5 ]
+  [[ "$output" == *"20 launches in the last 60 s"*"next at 2026-09-27T12:00:41Z"* ]]
+  # 60 s after the oldest it leaves the window: 19 left, so the pacer lets it by; the share
+  # (19 recent launches count as running) still says no.
+  ORCHESTRATE_NOW=1790510441 run hp take --repo o/a --running ""
+  [ "$status" -eq 4 ]
+  echo 30 >"$POOL/hive-cap"
+  ORCHESTRATE_NOW=1790510441 run hp take --repo o/a --running ""
+  [ "$status" -eq 0 ]
+  [ "$(wc -l <"$POOL/launches" | tr -d ' ')" = 20 ]
+}
+
+@test "take and release: usage errors exit 2, a busy lock exits 3 (#725)" {
+  run hp take --running ""
+  [ "$status" -eq 2 ]
+  run hp take --repo o/a
+  [ "$status" -eq 2 ]
+  run hp release
+  [ "$status" -eq 2 ]
+  run hp release --token /etc/passwd
+  [ "$status" -eq 2 ]
+  run hp release --token "$POOL/launch/tok-1-2-3" --repo o/a
+  [ "$status" -eq 2 ]
+  run hp free --repo o/a --running "" --token x
+  [ "$status" -eq 2 ]
+  [ ! -e "$POOL" ]
+  # Another live process holds the pool lock: nothing is written.
+  mkdir -p "$POOL/.lock"
+  echo "$$" >"$POOL/.lock/pid"
+  run hp full --for 60
+  [ "$status" -eq 3 ]
+  [ ! -e "$POOL/full" ]
+}

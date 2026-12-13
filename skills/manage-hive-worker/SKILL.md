@@ -70,8 +70,11 @@ answer (`limit: 50`, every repository) to a file and pass it as `--workers`:
 - A repository over its share launches nothing until its own workers finish. Never cancel another
   repository's worker to free a slot: that is the owner's call. Archiving finished workers (below)
   is allowed and frees nothing, since idle workers do not count.
-- A launch answered "Session limit reached" means the account is full: launch nothing more this
-  tick and do not count it as a failure.
+- A launch answered "Session limit reached" means the account is full: run `hive-pool.sh full`
+  (every orchestrator on this host then backs off), launch nothing more this tick and do not count
+  it as a failure.
+- Each launch takes `hive-pool.sh take --repo owner/repo --workers FILE` first (exit 4: no free
+  slot; exit 5: 20 launches in the last minute) and `hive-pool.sh release --token PATH` after.
 
 ## What a worker needs: taxonomy
 
