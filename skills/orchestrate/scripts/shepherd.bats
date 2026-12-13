@@ -74,6 +74,18 @@ pass() { run "$SCRIPTS/shepherd.sh" pass --repo o/r --dry-run "$@"; }
   [ "${lines[1]}" = "$(line review 102 a102aaa batch:1)" ]
 }
 
+@test "a red: fix-first row does not end a running review; a hand-reviewed shipped head is not running" {
+  pr 101 WAIT a101aaa pending:build
+  own 2026-11-29T00:00:00Z 101 reviewing a101aaa -
+  printf '2026-11-29T00:01:00Z\t101\tfix-first\ta101aaa\tred: sim: triage classified verdict=test-failure\n' >>"$STATE/reviews.tsv"
+  printf '2026-11-29T00:02:00Z\t101\trepaired\ta101aaa\t-\n' >>"$STATE/reviews.tsv"
+  pass
+  [ "${lines[0]}" = "$(line wait 101 a101aaa "review since:2026-11-29T00:00:00Z")" ]
+  printf '2026-11-29T00:03:00Z\t101\tship\ta101aaa\t-\n' >>"$STATE/reviews.tsv"
+  pass
+  [[ "${lines[0]}" != *"review since:"* ]]
+}
+
 @test "a review of an older head does not count as running" {
   pr 101 READY a101bbb
   own 2026-11-29T00:00:00Z 101 reviewing a101aaa -

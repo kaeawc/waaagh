@@ -201,15 +201,36 @@ STUB
   grep -q $'\tred: sim is running again; pending' "$STATE/merges.log"
 }
 
-@test "a check with no Actions run (job-log.sh exit 15) is unverified, not a fix-first; so are 12 and 13" {
-  for rc in 15 12 13; do
+@test "a log that can never be read (job-log.sh exit 12, 13, 15) goes to repair with a red: note naming the check" {
+  local rc why
+  for rc in 12 13 15; do
+    case "$rc" in 12) why="its log expired" ;; 13) why="its log is forbidden" ;; *) why="no Actions run to read" ;; esac
+    "$SCRIPTS/review-ledger.sh" record --repo o/r --pr 1 --verdict ship --head "$HEAD" >/dev/null
     echo "$rc" >"$FX/joblog-rc"
     red
-    [ "$status" -eq 9 ]
-    [ "$output" = "unverified: PR 1 is red (sim) and its log cannot be read (job-log.sh exit $rc: not-yet-available-or-worse $rc); nothing was attempted" ]
+    [ "$status" -eq 16 ]
+    [[ "$output" == *"(sim: $why (job-log.sh exit $rc))"* ]]
+    [ "$(latest)" = fix-first ]
+    grep -q "red: sim: $why (job-log.sh exit $rc)" "$STATE/reviews.tsv"
   done
   [ "$(count '^classify')" -eq 0 ]
   [ "$(count '^run rerun')" -eq 0 ]
+}
+
+@test "an unreadable log beside a flaky one: nothing is re-run, both go to repair" {
+  printf '1\tBLOCK\tabcdef012\tMERGEABLE\t1\tfail:sim,lint\n' >"$FX/row"
+  echo 15 >"$FX/joblog-rc"
+  red
+  [ "$status" -eq 16 ]
+  [[ "$output" == *"(sim: no Actions run to read (job-log.sh exit 15); lint: no Actions run to read (job-log.sh exit 15))"* ]]
+  [ "$(count '^run rerun')" -eq 0 ]
+}
+
+@test "a failed log read (job-log.sh exit 2) is still unverified: exit 9, nothing recorded" {
+  echo 2 >"$FX/joblog-rc"
+  red
+  [ "$status" -eq 9 ]
+  [ "$output" = "unverified: PR 1 is red (sim) and its log cannot be read (job-log.sh exit 2: not-yet-available-or-worse 2); nothing was attempted" ]
   [ "$(latest)" = ship ]
 }
 

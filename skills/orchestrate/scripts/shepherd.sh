@@ -175,7 +175,7 @@ review_running() {
   local r t
   r=$(awk -F'\t' -v p="$1" -v h="$2" '$2 == p && $3 == "reviewing" && $4 == h { t = $1 } END { print t }' "$tmp/own")
   [[ -n "$r" && ! "$r" < "$cutoff_review" ]] || return 0
-  t=$(awk -F'\t' -v p="$1" -v h="$2" -v t="$r" '$2 == p && $4 == h && $3 ~ /^(ship|fix-first|rethink|incomplete)$/ && $1 >= t { f = 1 } END { print f + 0 }' "$tmp/ledger")
+  t=$(awk -F'\t' -v p="$1" -v h="$2" -v t="$r" '$2 == p && $4 == h && $3 ~ /^(ship|fix-first|rethink|incomplete)$/ && !($3 == "fix-first" && index($5, "red:") == 1) && $1 >= t { f = 1 } END { print f + 0 }' "$tmp/ledger")
   [[ "$t" == 1 ]] || echo "$r"
 }
 self_merge=" ${ORCHESTRATE_SHEPHERD_SELF_MERGE:-hive} "
