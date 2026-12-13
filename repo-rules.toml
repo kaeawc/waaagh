@@ -78,6 +78,16 @@ at = [
     { file = "ci/tools.sha256", pattern = '  shellcheck-v([\d.]+)\.linux\.aarch64\.' },
 ]
 
+[[agree]]
+id = "lock-rules-sha256"
+why = "a new version needs its SHA-256 in ci/tools.sha256"
+at = [
+    { file = "ci/tools.txt", pattern = '^lock-rules\s+(\S+)' },
+    { file = "ci/tools.sha256", pattern = '  lock-rules-x86_64-unknown-linux-musl-v([\d.]+)\.tar' },
+    { file = "ci/tools.sha256", pattern = '  lock-rules-aarch64-unknown-linux-musl-v([\d.]+)\.tar' },
+    { file = "ci/tools.sha256", pattern = '  lock-rules-aarch64-apple-darwin-v([\d.]+)\.tar' },
+]
+
 # Today: part of e2e test bazel_names_every_crate_and_the_pinned_toolchain.
 [[agree]]
 id = "bazel-toolchain"
