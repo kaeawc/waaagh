@@ -35,7 +35,7 @@
 #            which fires the orchestrator (a routine has no CI-finished trigger of its own). Exit 2
 #            when the checkout has no pull_request workflow.
 #   --store   the private state store (default: <owner>/orchestrate-state)
-#   --waaagh  the waaagh checkout the orchestrator and reviewer run scripts from (default
+#   --waaagh  the repository whose main every routine runs its scripts from (default
 #             kaeawc/waaagh)
 #   --model   default: claude-haiku-5-5 for the orchestrator (it only runs travel-cycle.sh; anything
 #             that needs judgment goes to a worker by label), claude-sonnet-5-5 for review and
