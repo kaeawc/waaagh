@@ -1,6 +1,6 @@
 # Development
 
-The everyday commands are in the [README](../README.md#the-fast-loop) and
+The everyday commands are in the [README](../AGENTS.md#build--validate) and
 [AGENTS.md](../AGENTS.md#build--validate). This page covers what is behind them.
 
 ## Working in several worktrees
