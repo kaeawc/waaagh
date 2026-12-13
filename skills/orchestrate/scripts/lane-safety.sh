@@ -211,7 +211,8 @@
 #   lane-safety.md). A silenced destructive command's ask names the rewrite: drop 2>/dev/null,
 #   >/dev/null or || true so a failure shows.
 # Decision log (#638): WAAAGH_LANE_SAFETY_LOG=on (default) appends one TSV line per judged call to
-#   <state root>/lane-safety/decisions.tsv (ts, decision, rule ids, lane root or outside, sha256 of
+#   <state root>/lane-safety/decisions.tsv (ts, decision, rule ids, lane root or outside or - for an
+#   allow that never looked the lane up (#707), sha256 of
 #   the command, the command scrubbed); off writes none; an absolute path writes there. Over
 #   WAAAGH_LANE_SAFETY_LOG_MAX bytes (default 1048576) it rotates to decisions.tsv.1.
 #   WAAAGH_LANE_SAFETY_DUMP=tokens prints, instead, the words, quoting, assignments and command
@@ -243,7 +244,8 @@ agent=$(jq -r '.agent_id // empty' <<<"$payload")
 # --- decision log (#638) --------------------------------------------------------------------------
 # WAAAGH_LANE_SAFETY_LOG: on (the default), off, or an absolute file path; on (or any other value)
 # writes <state root>/lane-safety/decisions.tsv, made 0600 in a 0700 directory. log_decision DECISION IDS WHERE appends one line:
-#   ts (UTC)  decision (allow|ask|deny)  rule ids (comma list, - for none)  lane root or outside
+#   ts (UTC)  decision (allow|ask|deny)  rule ids (comma list, - for none)  lane root or outside (-:
+#   an allow in a linked worktree, not looked up, #707)
 #   sha256 of the command  the command scrubbed (tokens and secret-named values redacted, tabs and
 #   newlines as spaces, cut to 500 characters)
 # Over WAAAGH_LANE_SAFETY_LOG_MAX bytes (default 1048576) the file moves to decisions.tsv.1 (one old
@@ -302,6 +304,71 @@ rule_ids() {
   local i out=","
   for i in "$@"; do [[ "$out" == *",$i,"* ]] || out+="$i,"; done
   out=${out#,}; printf '%s' "${out%,}"
+}
+
+# lane_lookup LANE COMMON_DIR STATE_ROOT HOME: LANE, a linked worktree's root, has a live row in a
+# lanes.tsv under STATE_ROOT (the rule is at known_lane in lane_main). Run only when a refusal needs
+# deny or ask, or when the deadline's answer does (#707): a command nothing refuses never pays for
+# it. One awk pass reads every row, normalises its path lexically and matches it as text against
+# LANE and LANE's physical path; a row that matches nothing could still match through a symlink,
+# so one find lists the symlinks among those rows' paths and their parents, and only a row below
+# one is resolved (cd, pwd -P) and matched again. Comparisons are exact (no nocasematch: awk), and
+# an awk that cannot read the rows counts as a known lane (errs toward deny).
+# shellcheck disable=SC2016 # the awk programs are single-quoted on purpose
+lane_lookup() {
+  local lane=$1 main_co="" lane_p rows links r l f files=() resolved=""
+  [[ -z "$2" ]] || main_co=$(dirname "$2")
+  for f in "$3/lanes.tsv" "$3"/*/lanes.tsv; do [[ ! -r "$f" ]] || files+=("$f"); done
+  ((${#files[@]})) || return 1
+  lane_p=$(cd "$lane" 2>/dev/null && pwd -P || printf '%s' "$lane")
+  # Prints = when a row matches as text; otherwise each distinct normalised live row path.
+  rows=$(LS_LANE=$lane LS_LANE_P=$lane_p LS_HOME=$4 LS_MAIN=$main_co LC_ALL=C awk '
+    function norm(p,   n, a, i, out) {
+      n = split(p, a, "/"); out = ""
+      for (i = 1; i <= n; i++) {
+        if (a[i] == "" || a[i] == ".") continue
+        if (a[i] == "..") { sub(/\/[^\/]*$/, "", out); continue }
+        out = out "/" a[i]
+      }
+      return out == "" ? "/" : out
+    }
+    function inside(a, b) { return a == b || b == "/" || index(a, b "/") == 1 }
+    BEGIN { lane = ENVIRON["LS_LANE"]; lp = ENVIRON["LS_LANE_P"]; home = ENVIRON["LS_HOME"]; main = ENVIRON["LS_MAIN"] }
+    {
+      r = $0; sub(/\r$/, "", r)
+      if (r == "" || substr(r, 1, 1) == "#" || index(r, "\t") == 0) next
+      wt = substr(r, 1, index(r, "\t") - 1)
+      st = r; sub(/.*\t/, "", st); sub(/[[:space:]]+$/, "", st)
+      if (st == "done" || st == "merged" || st == "closed" || st == "abandoned") next
+      if (substr(wt, 1, 1) == "/") { }
+      else if (wt == "~" || substr(wt, 1, 2) == "~/") wt = home substr(wt, 2)
+      else if (main == "") next
+      else wt = main "/" wt
+      wt = norm(wt)
+      if (inside(lane, wt) || inside(lp, wt) || inside(wt, lane) || inside(wt, lp)) { found = 1; exit }
+      if (!(wt in seen)) { seen[wt] = 1; out[++n] = wt }
+    }
+    END { if (found) print "="; else for (i = 1; i <= n; i++) print out[i] }' "${files[@]}") || return 0
+  [[ "$rows" != "=" ]] || return 0
+  [[ -n "$rows" ]] || return 1
+  # The symlinks among the rows' paths and all their ancestors, each asked once.
+  links=$(printf '%s\n' "$rows" | LC_ALL=C awk '{ p = $0; while (index(p, "/")) { if (!(p in s)) { s[p] = 1; print p }; sub(/\/[^\/]*$/, "", p) } }' |
+    tr '\n' '\000' | xargs -0 sh -c 'find "$@" -prune -type l 2>/dev/null' sh || true)
+  [[ -n "$links" ]] || return 1
+  while IFS= read -r r; do
+    while IFS= read -r l; do
+      [[ "$r" == "$l" || "$r" == "$l"/* ]] || continue
+      resolved+="$(cd "$r" 2>/dev/null && pwd -P || printf '%s' "$r")"$'\n'
+      break
+    done <<<"$links"
+  done <<<"$rows"
+  [[ -n "$resolved" ]] || return 1
+  # The resolved paths, matched as they are (pwd -P prints them normalised).
+  printf '%s' "$resolved" | LS_LANE=$lane LS_LANE_P=$lane_p LC_ALL=C awk '
+    function inside(a, b) { return a == b || b == "/" || index(a, b "/") == 1 }
+    BEGIN { lane = ENVIRON["LS_LANE"]; lp = ENVIRON["LS_LANE_P"] }
+    inside(lane, $0) || inside(lp, $0) || inside($0, lane) || inside($0, lp) { f = 1; exit }
+    END { exit !f }'
 }
 
 # lane_main: every check below, run in a worker process under the deadline at the end of this file.
@@ -836,42 +903,37 @@ enter_worktree() {
 # against the repository's main checkout, where lane-claim.sh runs. Any other linked worktree is the
 # owner's own session (the desktop app runs every session in one): there the same rules ask instead,
 # so the owner approves or declines in the permission prompt.
-known_lane=no
-if [[ -n "$lane" ]]; then
-  if [[ -n "$agent" || -n "${WAAAGH_LANE_ROOT:-}" ]]; then known_lane=yes
-  else
-    lane_p=$(cd "$lane" 2>/dev/null && pwd -P || printf '%s' "$lane")
-    main_co=""
-    [[ -z "${g2:-}" ]] || main_co=$(dirname "$g2")
-    for f in "$state_root/lanes.tsv" "$state_root"/*/lanes.tsv; do
-      [[ -r "$f" ]] || continue
-      while IFS= read -r row || [[ -n "$row" ]]; do
-        row=${row%$'\r'}
-        [[ -n "$row" && "$row" != \#* && "$row" == *$'\t'* ]] || continue
-        wt=${row%%$'\t'*} st=${row##*$'\t'}
-        st=${st%"${st##*[![:space:]]}"}
-        case "$st" in done | merged | closed | abandoned) continue ;; esac
-        case "$wt" in
-          /*) ;;
-          "~" | \~/*) wt="$home${wt#\~}" ;;
-          *) [[ -n "$main_co" ]] || continue; wt="$main_co/$wt" ;;
-        esac
-        wt=$(norm "$wt")
-        wt_p=$(cd "$wt" 2>/dev/null && pwd -P || printf '%s' "$wt")
-        for v in "$wt" "$wt_p"; do
-          if inside "$lane" "$v" || inside "$lane_p" "$v" || inside "$v" "$lane" || inside "$v" "$lane_p"; then
-            known_lane=yes; break 3
-          fi
-        done
-      done <"$f"
-    done
-  fi
+# The lookup (lane_lookup) waits for its first use, is_known (#707): most commands refuse nothing and
+# never need it. known_lane is yes, no, or empty until then. The deadline's fail-closed decision is a
+# deny in a known lane (see the end of this file): $wd/root tells it the lane, so it can look up
+# what the worker did not; $wd/lane (the lane root, for the decision log's line) marks a known lane
+# and $wd/looked a finished lookup, written in that order.
+known_lane=""
+if [[ -z "$lane" ]]; then known_lane=no
+elif [[ -n "$agent" || -n "${WAAAGH_LANE_ROOT:-}" ]]; then known_lane=yes; fi
+if [[ -n "${wd:-}" ]]; then
+  if [[ $known_lane == yes ]]; then printf '%s' "$lane" >"$wd/lane"; : >"$wd/looked"
+  elif [[ -n "$lane" ]]; then printf '%s\n%s\n' "$lane" "${g2:-}" >"$wd/root"; fi
 fi
-# The deadline's fail-closed decision is a deny in a known lane (see the end of this file).
-# It holds the lane root, for the decision log's line.
-[[ $known_lane == no || -z "${wd:-}" ]] || printf '%s' "$lane" >"$wd/lane"
-where=outside
-[[ $known_lane == no ]] || where=$lane
+# is_known: this session is a known lane; looks it up once, with exact matching and globbing on
+# whatever the caller had set (nocasematch, set -f, IFS).
+is_known() {
+  if [[ -z "$known_lane" ]]; then
+    local nc=no nf=no IFS=$' \t\n'
+    ! shopt -q nocasematch || nc=yes
+    [[ $- != *f* ]] || nf=yes
+    shopt -u nocasematch; set +f
+    known_lane=no
+    if lane_lookup "$lane" "${g2:-}" "$state_root" "$home"; then known_lane=yes; fi
+    [[ $nc == no ]] || shopt -s nocasematch
+    [[ $nf == no ]] || set -f
+    if [[ -n "${wd:-}" ]]; then
+      [[ $known_lane == no ]] || printf '%s' "$lane" >"$wd/lane"
+      : >"$wd/looked"
+    fi
+  fi
+  [[ $known_lane == yes ]]
+}
 
 # Forbidden roots (#218), each also by its physical path (/tmp vs /private/tmp). A lane's own
 # worktree nested below one (.claude/worktrees/<lane>) stays writable: own.
@@ -933,7 +995,7 @@ deny() { denies="${denies:+$denies; }$2 [$1]"; deny_ids+=("$1"); }
 ask() { asks="${asks:+$asks; }$2 [$1]"; ask_ids+=("$1"); }
 # lane_deny ID MSG: a lane-mode rule; denied in a known lane, asked in the owner's own worktree session.
 lane_deny() {
-  if [[ $known_lane == yes ]]; then deny "$1" "$2"
+  if is_known; then deny "$1" "$2"
   else ask "$1" "$2 (this worktree is no registered lane: approve only if you are the owner)"; fi
 }
 # claude_memory PATH [HOME]: PATH is inside a Claude project's auto-memory dir
@@ -991,7 +1053,7 @@ sibling_worktree() {
 # orchestrator driving its lanes' scratch dirs); default ask.
 owner_sibling() {
   local w
-  [[ $known_lane == no && "${WAAAGH_OWNER_SIBLING_WORKTREES:-ask}" == allow ]] || return 1
+  [[ "${WAAAGH_OWNER_SIBLING_WORKTREES:-ask}" == allow ]] && ! is_known || return 1
   w=$(sibling_worktree "$1") && [[ "$1" != "$w" ]]
 }
 # local_props TARGET BASE SRC...: the documented Android worktree setup step in the owner's session,
@@ -1000,7 +1062,7 @@ owner_sibling() {
 # android dir (or android/local.properties) of a linked worktree of this repository.
 local_props() {
   local target=$1 base=$2 src t w; shift 2
-  [[ $known_lane == no && -n "$lane" && $# -gt 0 ]] || return 1
+  [[ -n "$lane" && $# -gt 0 ]] && ! is_known || return 1
   ! lost_rel "$target" || return 1
   for src in "$@"; do
     [[ "$src" == android/local.properties || "$src" == */android/local.properties ]] || return 1
@@ -1336,7 +1398,7 @@ judge_write() {
   if [[ "$t" == "$xin"* ]]; then [[ -z "$lane" ]] || lane_deny ls-xargs-write "$3: it writes the paths read from xargs's input, which the hook cannot see; name literal paths"; return 0; fi
   if f=$(forbidden "$t"); then deny ls-forbidden "$3: $(forbid_why "$t" "$f")"; return 0; fi
   [[ -n "$lane" ]] || return 0
-  if ! { in_allowed "$t" || claude_memory "$t" || owner_sibling "$t" || { [[ $known_lane != yes ]] && claude_user_dir "$t"; }; }; then lane_deny ls-write-outside "$3: $why"; return 0; fi
+  if ! { in_allowed "$t" || claude_memory "$t" || owner_sibling "$t" || { claude_user_dir "$t" && ! is_known; }; }; then lane_deny ls-write-outside "$3: $why"; return 0; fi
   rt=$(real "$t")
   [[ "$rt" != "$t" ]] || return 0
   case "$rt" in /dev | /dev/*) return 0 ;; esac
@@ -1347,7 +1409,7 @@ real_ok() {
   local a
   ! in_allowed "$1" || return 0
   for a in ${allowed_p[@]+"${allowed_p[@]}"}; do ! inside "$1" "$a" || return 0; done
-  claude_memory_p "$1" || owner_sibling "$1" || { [[ $known_lane != yes ]] && claude_user_dir_p "$1"; }
+  claude_memory_p "$1" || owner_sibling "$1" || { claude_user_dir_p "$1" && ! is_known; }
 }
 # lname SRC: the name a link to SRC gets in a directory, SRC's last part; a literal variable's value
 # (`X=up/README; ln -s "$X" ../d` makes ../d/README, #490).
@@ -4651,7 +4713,11 @@ elif [[ -n "$asks" ]]; then decision=ask reason="lane safety (lane-safety.md): $
 if [[ -n "$denies" ]]; then ids=$(rule_ids "${deny_ids[@]}")
 elif [[ -n "$asks" ]]; then ids=$(rule_ids "${ask_ids[@]}")
 else ids=""; fi
-log_decision "${decision:-allow}" "$ids" "${where:-outside}"
+# The log's lane column: an ask or deny looks the lane up; an allow in a linked worktree that had no
+# reason to look it up logs - (#707).
+if [[ -n "$decision" ]]; then is_known || true; fi
+case "$known_lane" in yes) where=$lane ;; no) where=outside ;; *) where=- ;; esac
+log_decision "${decision:-allow}" "$ids" "$where"
 [[ -n "$decision" ]] || exit 0
 unmark "$reason"
 jq -cn --arg d "$decision" --arg r "$um" \
@@ -4696,9 +4762,20 @@ trap 'kill "$wdog" 2>/dev/null || true; rm -rf "$wd"' EXIT
 timed_out() {
   trap '' TERM
   kill "$worker" 2>/dev/null || true
-  local d=ask w=""
-  if [[ -n "$agent" || -n "${WAAAGH_LANE_ROOT:-}" || -e "$wd/lane" ]]; then d=deny; fi
-  IFS= read -r w 2>/dev/null <"$wd/lane" || true
+  local d=ask w="" r=() h=${HOME:-/nonexistent}
+  # The worker's lookup if it finished ($wd/looked, then $wd/lane), else this process's own (#707):
+  # the worker may never have needed it. Without $wd/root the worker had not found its lane yet.
+  if [[ -e "$wd/looked" ]]; then
+    [[ ! -e "$wd/lane" ]] || d=deny
+  elif [[ -z "$agent" && -z "${WAAAGH_LANE_ROOT:-}" && -r "$wd/root" ]]; then
+    while IFS= read -r w; do r+=("$w"); done <"$wd/root"
+    w=""
+    if ((${#r[@]} == 2)) && lane_lookup "${r[0]}" "${r[1]}" "${ORCHESTRATE_STATE_DIR:-$h/.claude/orchestrate}" "$h"; then
+      d=deny w=${r[0]}
+    fi
+  fi
+  if [[ -n "$agent" || -n "${WAAAGH_LANE_ROOT:-}" ]]; then d=deny; fi
+  [[ -n "$w" ]] || IFS= read -r w 2>/dev/null <"$wd/lane" || true
   [[ -n "$w" ]] || w=${WAAAGH_LANE_ROOT:-outside}
   log_decision "$d" ls-deadline "$w"
   printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"%s","permissionDecisionReason":"%s"}}\n' \

@@ -337,7 +337,8 @@ or rename an id.
 The decision log: with `WAAAGH_LANE_SAFETY_LOG` unset or `on`, each Bash call (and each edit call
 judged against forbidden roots) appends one tab-separated line to
 `<state root>/lane-safety/decisions.tsv`: UTC time, decision (allow, ask, deny), the rule ids
-(comma-separated; `-` for an allow), the lane root or `outside`, the sha256 of the command, and
+(comma-separated; `-` for an allow), the lane root or `outside` (`-` for an allow in a linked
+worktree the hook had no reason to look up, #707), the sha256 of the command, and
 the command scrubbed (GitHub, Slack, GitLab, sk- and AWS key shapes, bearer and basic
 credentials, URL passwords, credential header values (`Authorization`, `Cookie`, `*-Key`,
 `*-Token`, `*-Secret`, `*-Auth`; an unquoted one to the end of the line), the password of
