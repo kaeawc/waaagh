@@ -15,11 +15,23 @@ compiles the workspace once; more of them would each compile it again.
 The repository is public, so CI runs strangers' code. It has a read-only token and no secret, and
 only a push to main writes a cache.
 
-A pull request runs only the steps its files can affect: `scripts/ci/changes.sh` decides as the
-first step, so a docs-only change still reports green. `waaagh-classify` holds the same
-rules in Rust, and its tests fail when the two disagree or when a test reads a file whose change
-would skip that test. Main runs everything. Pushes to main coalesce: while a run goes, the newest
-push waits and replaces an older waiting one.
+A pull request runs only the steps its files can affect. One list says which files need which
+check: `ci-verdict.toml`, read by the pinned [ci-verdict](https://github.com/tinkworks/ci-verdict)
+(`scripts/ci/verdict.sh`). `scripts/ci/changes.sh` asks it as the first step of `check`, `policy`
+and test.yml's `scripts`, so a docs-only change still reports green. The checks are `rust`
+(`check`), `scripts` (the plugin's suites), `tla` and `loom`. A file no rule covers, or a change
+to `ci-verdict.toml`, runs every check. If the plan can't be made (no download, a bad config),
+`changes.sh` says so in a warning and runs everything. Main runs everything.
+
+`scripts` is required, so the job always starts and skips its steps when the plan says so. Besides
+the plugin's own files, its suites read `README.md`, `docs/formal-verification*.md`,
+`.claude/settings.json`, `.mcp.json`, the plugin manifests, `testdata/` and some workflows: those
+are in its list too.
+
+`waaagh-classify` reads the same file with ci-verdict as a library. Its tests fail when a tracked
+file has no rule, a file with loom tests doesn't plan `loom`, or a Rust test reads a file whose
+change would skip that test. Pushes to main coalesce: while a run goes, the newest push waits and
+replaces an older waiting one.
 
 ## What was cut
 

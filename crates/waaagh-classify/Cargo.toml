@@ -17,6 +17,9 @@ doctest = false
 name = "waaagh-classify"
 path = "src/main.rs"
 
+[dependencies]
+ci-verdict.workspace = true
+
 [dev-dependencies]
 waaagh-testkit.workspace = true
 tear-pbt.workspace = true

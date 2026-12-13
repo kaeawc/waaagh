@@ -1,6 +1,6 @@
 //! `waaagh-classify`: which CI jobs a change needs, each job's inputs, and the run-time read audit.
 //!
-//!   waaagh-classify [--root DIR] classify < paths   # rust=…, tla=…, loom=…, kani=… for a path list
+//!   waaagh-classify [--root DIR] classify < paths   # rust=…, scripts=…, tla=…, loom=…, kani=… for a path list
 //!   waaagh-classify [--root DIR] event EVENT        # what a CI event runs (as `EVENT=… changes.sh`)
 //!   waaagh-classify [--root DIR] inputs [JOB]       # `job<TAB>path` per input, or JOB's paths
 //!   waaagh-classify [--root DIR] audit [--report]   # reads a change could skip; exit 1 on any
