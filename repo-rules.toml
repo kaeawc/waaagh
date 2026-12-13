@@ -1,0 +1,107 @@
+# Rules about this repository's own files, checked without compiling anything by
+# https://github.com/kaeawc/repo-rules (scripts/ci/repo-rules.sh, CI's `policy` job).
+# "Today" names the check a rule runs beside until that check is deleted.
+# Patterns don't spell the crate prefix, which scripts/template/init.py renames.
+
+# Today: e2e test msrv_matches_the_pinned_toolchain.
+[[agree]]
+id = "msrv"
+why = "rust-version follows the pinned toolchain, and clippy lints for it"
+at = [
+    { file = "rust-toolchain.toml", pattern = '^channel = "(\d+\.\d+)' },
+    { file = "Cargo.toml", pattern = '^rust-version = "(.+)"' },
+    { file = "clippy.toml", pattern = '^msrv = "(.+)"' },
+]
+
+# Today: nothing.
+[[agree]]
+id = "docker-toolchain"
+why = "the image is built with the pinned toolchain"
+at = [
+    { file = "rust-toolchain.toml", pattern = '^channel = "(.+)"' },
+    { file = "ci/Dockerfile", pattern = '^FROM rust:([\d.]+)-' },
+]
+
+# Today: e2e test no_compile_time_manifest_dir_outside_build_scripts.
+[[forbid]]
+id = "baked-manifest-dir"
+why = "read CARGO_MANIFEST_DIR at run time: a reused worktree can leave the baked path stale"
+files = ["{apps,crates}/**/*.rs"]
+pattern = 'env!\("CARGO_MANIFEST_DIR"\)'
+
+# Today: scripts/check-unsafe.sh, which also checks the boundary crates' lints.
+[[forbid]]
+id = "unsafe"
+why = "move the unsafe into a boundary crate, listed in AGENTS.md and in this rule's allow (docs/unsafe-boundaries.md)"
+files = ["**/*.rs"]
+pattern = '\bunsafe\s*(\{|fn\b|impl\b|trait\b|extern\b)|#!?\[unsafe\('
+
+# Today: e2e test internal_dependencies_are_pinned_to_the_workspace_version.
+[[agree]]
+id = "internal-pins"
+why = "pin it to the workspace version"
+at = [
+    { file = "Cargo.toml", pattern = '^version = "(.+)"' },
+    { file = "Cargo.toml", pattern = '^\S+ = \{ path = "crates/.*version = "=?([^"]+)"' },
+]
+
+# Today: the same e2e test, which also catches a pin with no version at all.
+[[forbid]]
+id = "internal-pins-exact"
+why = "pin it exactly, `version = \"=X.Y.Z\"`, as the e2e test expects"
+files = ["Cargo.toml"]
+pattern = '^\S+ = \{ path = "crates/.*version = "[^=]'
+
+# Today: nothing.
+[[forbid]]
+id = "pinned-actions"
+why = "pin actions to a full commit SHA"
+files = [".github/workflows/*.yml"]
+pattern = 'uses: [^@]+@(?:[^0-9a-f]|[0-9a-f]{1,39}(?:[^0-9a-f]|$))'
+
+# Today: e2e test tool_pins_have_their_checksums.
+[[agree]]
+id = "binstall-sha256"
+why = "a new version needs its SHA-256 in ci/tools.sha256"
+at = [
+    { file = "ci/tools.txt", pattern = '^cargo-binstall\s+(\S+)' },
+    { file = "ci/tools.sha256", pattern = '  cargo-binstall-([\d.]+)-x86_64-' },
+    { file = "ci/tools.sha256", pattern = '  cargo-binstall-([\d.]+)-aarch64-' },
+]
+
+[[agree]]
+id = "shellcheck-sha256"
+why = "a new version needs its SHA-256 in ci/tools.sha256"
+at = [
+    { file = "ci/tools.txt", pattern = '^shellcheck\s+(\S+)' },
+    { file = "ci/tools.sha256", pattern = '  shellcheck-v([\d.]+)\.linux\.x86_64\.' },
+    { file = "ci/tools.sha256", pattern = '  shellcheck-v([\d.]+)\.linux\.aarch64\.' },
+]
+
+[[agree]]
+id = "lock-rules-sha256"
+why = "a new version needs its SHA-256 in ci/tools.sha256"
+at = [
+    { file = "ci/tools.txt", pattern = '^lock-rules\s+(\S+)' },
+    { file = "ci/tools.sha256", pattern = '  lock-rules-x86_64-unknown-linux-musl-v([\d.]+)\.tar' },
+    { file = "ci/tools.sha256", pattern = '  lock-rules-aarch64-unknown-linux-musl-v([\d.]+)\.tar' },
+    { file = "ci/tools.sha256", pattern = '  lock-rules-aarch64-apple-darwin-v([\d.]+)\.tar' },
+]
+
+# Today: part of e2e test bazel_names_every_crate_and_the_pinned_toolchain.
+[[agree]]
+id = "bazel-toolchain"
+why = "Bazel builds with the pinned toolchain"
+at = [
+    { file = "rust-toolchain.toml", pattern = '^channel = "(.+)"' },
+    { file = "MODULE.bazel", pattern = 'versions = \["([^"]+)"\]' },
+]
+
+# Today: only prose, in AGENTS.md, CONTRIBUTING.md and the Makefile.
+[[ratchet]]
+id = "coverage-floor"
+why = "line coverage only goes up: raise the floor, never lower it"
+file = "Makefile"
+pattern = '^COVERAGE_FLOOR := (\d+)'
+may = "rise"
+

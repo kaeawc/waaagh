@@ -160,8 +160,9 @@ fi
 # --- per-PR facts ------------------------------------------------------------------------------
 # ledger_latest PR -> "verdict<TAB>head<TAB>iso" of the PR's newest ledger row (empty: none).
 ledger_latest() { awk -F'\t' -v p="$1" '$2 == p { l = $3 "\t" $4 "\t" $1 } END { if (l != "") print l }' "$tmp/ledger"; }
-# reviewed PR -> the head of the PR's newest review verdict recorded with a head (`-`: none).
-reviewed() { awk -F'\t' -v p="$1" '$2 == p && $3 ~ /^(ship|fix-first|rethink|incomplete)$/ && $4 != "-" { h = $4 } END { print (h == "" ? "-" : h) }' "$tmp/ledger"; }
+# reviewed PR -> the head of the PR's newest review verdict recorded with a head (`-`: none). A
+# fix-first whose note starts `red:` is pr-merge.sh --route-red's (#666): red CI, not a review.
+reviewed() { awk -F'\t' -v p="$1" '$2 == p && $3 ~ /^(ship|fix-first|rethink|incomplete)$/ && $4 != "-" && !($3 == "fix-first" && index($5, "red:") == 1) { h = $4 } END { print (h == "" ? "-" : h) }' "$tmp/ledger"; }
 # own_last PR EVENT... -> "event<TAB>head<TAB>note<TAB>iso" of the PR's newest own row of those events.
 own_last() {
   local p=$1; shift

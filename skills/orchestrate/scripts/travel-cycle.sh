@@ -481,7 +481,8 @@ if ((supply < route_low)); then
   retry='[]'
   [[ "$req" != *" true" ]] || retry=$(awk -F'\t' '$3 == "route-request" { d = $4 } END { sub(/.*batch=/, "", d); gsub(/,/, "\n", d); print d }' \
     "$sdir/journal.tsv" 2>/dev/null | jq -R 'tonumber? // empty' | jq -sc .) || retry='[]'
-  asked=$(awk -F'\t' -v t="$(orch_iso $((now - route_again_h * 3600)))" '$3 == "route-request" && $1 > t {
+  # A request journaled "unlabelled" (comment posted, cloud-triage refused) never started a run: not asked.
+  asked=$(awk -F'\t' -v t="$(orch_iso $((now - route_again_h * 3600)))" '$3 == "route-request" && $1 > t && $4 !~ / unlabelled=yes /{
       sub(/.*batch=/, "", $4); gsub(/,/, "\n", $4); print $4 }' "$sdir/journal.tsv" 2>/dev/null | jq -R 'tonumber? // empty' | jq -sc .) || asked='[]'
   # Only issues we opened: on a public repository a stranger's issue must not reach a worker unattended.
   ours=$(printf '%s\n' "$me" "${repo%%/*}" "$app" 'github-actions[bot]' | jq -R . | jq -sc .)
@@ -501,7 +502,7 @@ if ((supply < route_low)); then
     if [[ "$req" == *" true" ]]; then say "route supply=$supply: request #${req%% *} still in flight"
     else say "route supply=$supply: last request at $last"; fi
   else
-    issue=${req%% *}
+    issue=${req%% *} unlabelled=""
     text=$(printf 'Traveling mode is short of routed work: %s dispatchable `%s` issues, fewer than %s (travel-cycle.sh).\n\nRoute these unrouted open issues, oldest first, at most %s: %s\n\nExcluded from routing (never route an issue carrying one): %s.\n\nworker-triage routes each with issue-route.sh set and comments a summary here.' \
       "$supply" "$ready_label" "$route_low" "$route_cap" "$batch" "$(printf '%s\n' "${exclude[@]}" | paste -sd, - | sed 's/,/, /g')")
     if [[ "$dry" == yes ]]; then
@@ -511,7 +512,7 @@ if ((supply < route_low)); then
       if [[ "$req" == *" true" ]]; then remove_label "$issue" cloud-triage 2>/dev/null || true; fi
       if gh api -X POST "repos/$repo/issues/$issue/comments" -f body="$text" >/dev/null 2>&1; then
         # Journaled either way, so a label GitHub refuses does not bring a comment every pass.
-        add_label "$issue" cloud-triage 2>/dev/null || say "route: cloud-triage could not be added to #$issue"
+        add_label "$issue" cloud-triage 2>/dev/null || { unlabelled=" unlabelled=yes"; say "route: cloud-triage could not be added to #$issue"; }
       else issue=""; fi
     else
       issue=$(gh api -X POST "repos/$repo/issues" -f title="Route unrouted issues (traveling mode)" \
@@ -519,7 +520,7 @@ if ((supply < route_low)); then
     fi
     if [[ "$dry" == yes ]]; then :
     elif [[ ! "$issue" =~ ^[0-9]+$ ]]; then say "route supply=$supply: the request could not be posted; the next pass tries again"
-    else journal route-request "issue=$issue supply=$supply batch=$batch"; say "route-request issue #$issue supply=$supply batch=$batch"; fi
+    else journal route-request "issue=$issue supply=$supply${unlabelled} batch=$batch"; say "route-request issue #$issue supply=$supply batch=$batch"; fi
   fi
 fi
 

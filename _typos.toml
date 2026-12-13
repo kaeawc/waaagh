@@ -1,0 +1,34 @@
+# typos (scripts/lint.sh): spelling in code, docs and configs, in US English.
+[default]
+locale = "en-us"
+
+[default.extend-words]
+# This project.
+waaagh = "waaagh"
+# The CI service, kaeawc/mek.
+mek = "mek"
+# flate2, the compression crate.
+flate = "flate"
+# "look-alikes".
+alikes = "alikes"
+# MSVC's object-output flag (`-Fo`/`/Fo`), in scripts/stub-cc.sh.
+Fo = "Fo"
+
+[files]
+extend-exclude = [
+    "*.lock",
+    # The plugin: its own words, checked by its own suites.
+    ".claude/",
+    ".claude-plugin/",
+    ".local/",
+    "actions/",
+    "dev/",
+    "hooks/",
+    "models/",
+    "skills/",
+    "README.md",
+    "docs/controlled-interleavings.md",
+    "docs/formal-verification*.md",
+    "docs/spec-review*",
+    "docs/trace-validation.md",
+]

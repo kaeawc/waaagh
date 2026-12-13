@@ -1,0 +1,21 @@
+# Commands for dev/lane-safety-ast-diff.sh (#641): one per line, the command in the first
+# tab-separated column (the lane-safety corpus's layout, #639). Each is parsed by shfmt and dumped
+# by lane-safety.sh (WAAAGH_LANE_SAFETY_DUMP=tokens); the two must agree on its words, quoting,
+# assignments, command words and literal variables.
+cmd
+ls -la /tmp
+echo "a b" 'c d' e\ f
+grep -n 'foo(bar)' file.txt | wc -l
+cat a.txt 2>/dev/null >out.txt
+sort <in.txt >>out.txt
+echo >&2 warn
+echo a; echo b || echo c
+rm -rf ./build && mkdir -p ./build
+echo "$(ls -1 | head -n 2)" done
+echo '#not a comment' # a comment
+echo ~/x "${HOME}/y"
+X=/tmp/a Y=/tmp/b; cp "$X" "$Y"
+X=/tmp/x; echo "X"; rm -r "$X"
+# #646's false asks: a ( and the variable's name in single-quoted text, given to echo.
+X=/tmp/x; echo 'a (b)'; rm -r "$X"
+X=/tmp/x; echo 'drop X here'; rm -r "$X"

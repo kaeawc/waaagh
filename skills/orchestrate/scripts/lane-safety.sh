@@ -135,7 +135,7 @@
 #   more than 2 globbed path parts, unquoted zsh glob syntax (( ), ^, **/, # after a glob character,
 #   ~ past the start), a brace around an unknown variable or beside a quoted brace or comma, and a
 #   word over 4096 characters or 64 braces are refused unexpanded (#387; asked outside a lane).
-#   A check undecided after 6 seconds fails closed (#388): denied in a known lane or for a
+#   A check undecided after 120 seconds fails closed (#388): denied in a known lane or for a
 #   subagent's call, asked elsewhere, well before the hook's 30-second timeout, which blocks it (#570).
 #   Denied only in a known lane (payload agent_id, $WAAAGH_LANE_ROOT, or an active lanes.tsv row
 #   under the state root); in any other linked worktree, the owner's own session, they ask.
@@ -207,6 +207,8 @@
 #   it is used (after any cd), a trailing / kept, so VAR=link/ deletes through the link (#490).
 # Output: nothing (allow; the normal permission flow continues) or one hookSpecificOutput JSON
 #   object with permissionDecision deny|ask and the reason. WAAAGH_LANE_SAFETY=off disables it.
+#   WAAAGH_LANE_SAFETY_DUMP=tokens prints, instead, the words, quoting, assignments and command
+#   positions it judged (lane-safety-dump.sh), for dev/lane-safety-ast-diff.sh (#641).
 # Exit: 0 decided (or not a Bash or edit call); 1 cannot run (no jq, unreadable payload; non-blocking);
 #   2 bad usage: any argument but -h (the hook takes none; exit 2 blocks the call, so a mis-wired
 #   hook is loud rather than silently off).
@@ -371,12 +373,14 @@ user_home() {
 # the literal text. globbed WORD: WORD holds a glob character. deep_glob WORD: one sits before a
 # later `/` (a final part's glob is judged by the directory it lists, check_delete). At most
 # glob_max matches (and brace words) are judged in the whole command (each costs a few forks): more
-# is too many. A timed-out hook must not decide (hooks.json gives it 30 seconds and blocks on a timeout), so the
+# is too many. A timed-out hook must not decide (hooks.json gives it 600 seconds and blocks on a timeout), so the
 # expansion is bounded before it runs (#387 review): the literal word is judged first and a word
 # already refused is never expanded; a word with more than glob_parts_max globbed path parts is
 # refused unexpanded (`/System/*/*/*/*/*/*/*/x` walks the disk for minutes); and once the hook has
-# run hook_budget seconds ($SECONDS), what is left to expand or judge is refused.
-glob_max=100 glob_left=100 glob_parts_max=2 hook_budget=3
+# run hook_budget seconds ($SECONDS; half the deadline, at least 3), what is left to expand or judge
+# is refused.
+glob_max=100 glob_left=100 glob_parts_max=2 hook_budget=$((deadline / 2))
+((hook_budget >= 3)) || hook_budget=3
 globbed() { [[ "$1" == *[*?[]* ]]; }
 deep_glob() { local x=${1#*[*?[]}; [[ "$1" != "$x" && "$x" == */* ]]; }
 over_time() { ((SECONDS >= hook_budget)); }
@@ -1731,7 +1735,7 @@ git_env_note() {
 # name, an arithmetic expression or code in this shell; shells and wrappers (sh -c, env, xargs, find,
 # ssh, nohup...) are left out, so their scripts stay code.
 tokenize() {
-  LC_ALL=C awk -v US="$US" -v OP="$OP" -v NL=$'\035' -v MK="$MK" -v RG="$RG" -v CT="${1:-}" '
+  LC_ALL=C awk -v US="$US" -v OP="$OP" -v NL=$'\035' -v MK="$MK" -v RG="$RG" -v CT="${1:-}" -v QF="${2:-}" '
   BEGIN {
     split("printf echo grep egrep fgrep rg sed awk gawk jq yq cat head tail cut tr sort uniq wc git gh python3 python node perl ruby mkdir touch cp mv rm ln ls diff tee date basename dirname realpath readlink shellcheck actionlint bats curl tar base64 shasum sha256sum xxd od paste comm nl fold column seq sleep mktemp chmod du df file true false :", w, " ")
     for (k in w) SAFE[w[k]] = 1
@@ -1906,7 +1910,8 @@ tokenize() {
       }
       psn = 0
     }
-    if (ntok) put(term "\036" toks "\036" cmdsubs "\036" xf)
+    # QF (the dump, #641): a fifth field, one character per token, 1 when any of it is quoted.
+    if (ntok) put(term "\036" toks "\036" cmdsubs "\036" xf (QF ? "\036" qf : ""))
     else if (term ~ /^(&&|\|\||\||&|;|nl)$/) put("op\036" term "\036\036")
     toks = ""; ntok = 0; cmdsubs = ""; last = ""; xf = ""; qf = ""
   }
@@ -4528,7 +4533,7 @@ analyze_simple() {
 }
 
 # Test hook: stall the checks this many seconds (since the hook started) to exercise the deadline.
-if [[ "${WAAAGH_LANE_SAFETY_TEST_STALL:-}" =~ ^[0-9]$ ]]; then
+if [[ "${WAAAGH_LANE_SAFETY_TEST_STALL:-}" =~ ^[0-9]{1,2}$ ]]; then
   while ((SECONDS < WAAAGH_LANE_SAFETY_TEST_STALL)); do :; done
 fi
 # The tokenizer marks quoted characters with the bytes \021-\031 (and a zsh range with \032), a
@@ -4547,6 +4552,9 @@ elif [[ "$tool" == Bash ]]; then
   t=${cmd//&&/} t=${t//>&/} t=${t//&>/} t=${t//<&/} t=${t//|&/}
   if [[ "$t" == *'&'* ]]; then line_bg=yes; fi
   analyze "$cmd" "$cwd"
+  # WAAAGH_LANE_SAFETY_DUMP=tokens: print what the hook judged instead of a decision (#641).
+  # shellcheck source=lane-safety-dump.sh
+  if [[ "${WAAAGH_LANE_SAFETY_DUMP:-}" == tokens ]]; then . "$(dirname "${BASH_SOURCE[0]}")/lane-safety-dump.sh"; dump_tokens "$cmd"; exit 0; fi
   if ((${#unseen_ev[@]})) && [[ $line_dw == yes ]]; then
     glob_refuse "${unseen_ev[0]}" "it runs code the hook cannot see, and the line also writes or deletes, whose paths that code can change (cd, variables, functions); keep the setup apart from writes and deletions"
   fi
@@ -4567,17 +4575,18 @@ jq -cn --arg d "$decision" --arg r "$um" \
 }
 
 # --- deadline (#387 review, #388) ---------------------------------------------------------------
-# Claude Code gives the hook 30 seconds (hooks.json, #570) and blocks a call whose hook times out,
+# Claude Code gives the hook 600 seconds (hooks.json, #702) and blocks a call whose hook times out,
 # but an older Claude Code without onFailure lets it through. So the checks run in a worker process
-# (lane_main, its output to a file) while a watchdog, which spawns nothing, waits deadline seconds (default 6) and then signals this process,
+# (lane_main, its output to a file) while a watchdog, which spawns nothing, waits deadline seconds (default 120) and then signals this process,
 # its recorded parent ($$, never a pattern). On that signal this process kills the worker (its own
 # recorded PID) and prints the fail-closed decision: deny when the call is a subagent's or the
 # session a known lane (lane_main marks it in the temp dir), ask otherwise. Exactly one decision is
 # printed, and only by this process: the normal path ignores the signal before it prints the
 # worker's decision. Without a temp dir or a FIFO there is no watchdog, and the checks run inline.
-# WAAAGH_LANE_SAFETY_DEADLINE (1-6) shortens the deadline for tests.
-deadline=${WAAAGH_LANE_SAFETY_DEADLINE:-24}
-[[ "$deadline" =~ ^[1-6]$ ]] || deadline=6
+# WAAAGH_LANE_SAFETY_DEADLINE (1-530) changes it; anything else is 120. It is long because a check
+# that needs 0.1 s of processor time can wait 25 s for it on a busy Mac (#702).
+deadline=${WAAAGH_LANE_SAFETY_DEADLINE:-120}
+[[ "$deadline" =~ ^[1-9][0-9]{0,2}$ ]] && ((deadline <= 530)) || deadline=120
 wd=""
 # An unwritable TMPDIR falls back to /tmp, so the deadline still holds.
 if ! { wd=$(mktemp -d "${TMPDIR:-/tmp}/lane-safety.XXXXXX" 2>/dev/null) || wd=$(mktemp -d /tmp/lane-safety.XXXXXX 2>/dev/null); } ||

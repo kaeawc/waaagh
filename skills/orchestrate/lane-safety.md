@@ -150,9 +150,9 @@ deletion's glob word is also judged as the literal path the shell passes when it
 or is quoted, through its symlinks as any literal path is (#542: with `<lane>/[h]x/l -> $HOME`,
 `rm -rf "<lane>/[h]x/l/.ssh"` is denied). The
 literal word is judged first, and a word already refused is never expanded: a hook that runs past
-its 30-second timeout (#570) may not block on an older Claude Code, so a glob that could walk the disk is refused before it runs
+its 600-second timeout (#702) may not block on an older Claude Code, so a glob that could walk the disk is refused before it runs
 (#387). Behind those bounds, a deadline holds for the whole hook (#388): the checks run in a worker
-process, and if they have not decided after 6 seconds the hook stops the worker and fails closed,
+process, and if they have not decided after 120 seconds (`WAAAGH_LANE_SAFETY_DEADLINE`, 1 to 530) the hook stops the worker and fails closed,
 with "the check took too long; split the command or name the paths" (deny in a known lane or for a
 subagent's call, ask otherwise). And `hooks/hooks.json` sets `"onFailure": "block"` on the hook
 (Claude Code v2.1.295 or later), so a hook that fails or times out blocks the call instead of
@@ -244,6 +244,16 @@ an allow (P2), that `X=lit; CMD "$X"` is judged as `CMD lit` (P3), and that a ha
 beside a command never turns an allow into an ask (P4). Findings print as corpus rows (#639).
 `lane-safety-oracle.bats` runs 500 cases of a fixed seed on every pull request; the Lane safety
 oracle workflow runs any seed and count by hand.
+
+AST cross-check (#641): `WAAAGH_LANE_SAFETY_DUMP=tokens` makes the hook print, instead of a
+decision, the words it judged (their role: assignment, command word, argument, redirection; their
+quoting and expansions), the parentheses it read and each top-level assignment's recorded value and
+count. `dev/lane-safety-ast-diff.sh` compares that with `shfmt --to-json` over
+`testdata/lane-safety/ast-cases.tsv` and the corpus (#639): a word split, joined or quoted
+differently, a parenthesis in quotes, or a `$NAME` the hook will not expand though shfmt finds `NAME`
+only in its assignment (the false asks #646 fixed; `--rev cd46b4f` shows them) is a finding.
+`dev-lane-safety-ast-diff.bats` runs it on every pull request with a pinned shfmt; locally shfmt is
+optional, and the check is skipped with a notice without it.
 
 ## Model choice for device lanes
 

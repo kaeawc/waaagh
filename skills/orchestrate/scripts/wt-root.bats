@@ -129,3 +129,90 @@ busy() { printf '9\t%s\n' "$1" >>"$T/spectra-cwds"; }
   ORCHESTRATE_WORKTREE_ROOT="$T/none" run bash -c 'cd "$1" && source "$2/_lib.sh" && orch_worktree_root' _ "$M" "$SCRIPTS"
   [ "$status" -eq 1 ]
 }
+
+@test "add: creates the worktree at the path location on a new branch; prints only the path" {
+  run wr path
+  before=$output
+  run --separate-stderr wr add lane-1 -b feat/x HEAD
+  [ "$status" -eq 0 ]
+  [ "$output" = "$R/lane-1" ]
+  [ "$(git -C "$R/lane-1" rev-parse --abbrev-ref HEAD)" = feat/x ]
+  [[ "$(git -C "$M" worktree list --porcelain)" == *"worktree $R/lane-1"* ]]
+  run wr path
+  [ "$output" = "$before" ]
+  run wr path lane-1
+  [ "$output" = "$R/lane-1" ]
+  # --dir names the checkout, from anywhere
+  run --separate-stderr "$SCRIPTS/wt-root.sh" add lane-2 -b two HEAD --dir "$M"
+  [ "$status" -eq 0 ]
+  [ "$output" = "$R/lane-2" ]
+}
+
+@test "add: refuses a path that exists; --print prints the literal command and creates nothing" {
+  mkdir -p "$R/taken"
+  run wr add taken -b b1 HEAD
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"already exists"* ]]
+  run wr add taken -b b1 HEAD --print
+  [ "$status" -eq 1 ]
+  run wr add fresh -b b1 HEAD --print
+  [ "$status" -eq 0 ]
+  [ "$output" = "git -C '$M' worktree add '$R/fresh' -b b1 HEAD" ]
+  [ ! -e "$R/fresh" ]
+  run git -C "$M" rev-parse --verify -q b1
+  [ "$status" -ne 0 ]
+  # a git failure (unknown base) is exit 1, nothing left
+  run wr add fresh -b b2 nosuchbase
+  [ "$status" -eq 1 ]
+  [ ! -e "$R/fresh" ]
+}
+
+@test "add: usage errors exit 2: bad branch, bad lane, missing parts, jj checkout" {
+  run wr add l -b 'bad..name' HEAD
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"not a valid branch name"* ]]
+  run wr add l -b -x HEAD
+  [ "$status" -eq 2 ]
+  run wr add a/b -b ok HEAD
+  [ "$status" -eq 2 ]
+  run wr add -b ok HEAD
+  [ "$status" -eq 2 ]
+  run wr add l HEAD
+  [ "$status" -eq 2 ]
+  run wr add l -b ok
+  [ "$status" -eq 2 ]
+  run wr add l -b ok HEAD extra
+  [ "$status" -eq 2 ]
+  run wr path l -b ok
+  [ "$status" -eq 2 ]
+  mkdir "$M/.jj"
+  run wr add l -b ok HEAD
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"jj workspace add"* ]]
+  [ ! -e "$R/l" ]
+}
+
+@test "add --print: the line names its checkout and is valid shell under bash 3.2 and 5, quotes included (#728 review)" {
+  # Pasted from another checkout, the line still adds this repository's worktree.
+  git init -q "$T/other"; git -C "$T/other" commit -q --allow-empty -m other
+  run wr add "it's" -b "q'b" HEAD --print
+  [ "$status" -eq 0 ]
+  line=$output
+  for sh in /bin/bash bash; do
+    command -v "$sh" >/dev/null || continue
+    run "$sh" -n -c "$line"
+    [ "$status" -eq 0 ]
+  done
+  (cd "$T/other" && eval "$line") >/dev/null 2>&1
+  [ -d "$R/it's" ]
+  git -C "$M" rev-parse --verify -q "q'b"
+  run git -C "$T/other" rev-parse --verify -q "q'b"
+  [ "$status" -ne 0 ]
+}
+
+@test "add: a lane name with a control character exits 2 (#728 review)" {
+  run wr add "$(printf 'a\nb')" -b b3 HEAD
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"control character"* ]]
+  [ -z "$(ls -A "$R" 2>/dev/null)" ]
+}

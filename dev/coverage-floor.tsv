@@ -37,6 +37,7 @@ skills/orchestrate/scripts/gh-status.sh	99
 skills/orchestrate/scripts/heavy-build-slot.sh	79
 skills/orchestrate/scripts/hive-brain.sh	85
 skills/orchestrate/scripts/hive-launch.sh	85
+skills/orchestrate/scripts/hive-pool.sh	80
 skills/orchestrate/scripts/hold.sh	96
 skills/orchestrate/scripts/host-load.sh	99
 skills/orchestrate/scripts/issue-candidates.sh	94
@@ -45,6 +46,7 @@ skills/orchestrate/scripts/issue-route.sh	95
 skills/orchestrate/scripts/issues-ranked.sh	94
 skills/orchestrate/scripts/job-log.sh	91
 skills/orchestrate/scripts/lane-claim.sh	95
+skills/orchestrate/scripts/lane-safety-dump.sh	99
 skills/orchestrate/scripts/lane-safety-hook.sh	96
 skills/orchestrate/scripts/lane-safety.sh	94
 skills/orchestrate/scripts/learning.sh	98
