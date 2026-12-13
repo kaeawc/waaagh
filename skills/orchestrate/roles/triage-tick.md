@@ -182,7 +182,10 @@ Only when the user asked for an ongoing campaign. The tick is cheap: one snapsho
 reads (run list, PR list, issue list, plus one read per pending re-run).
 
 **Session cron.** `CronCreate` with `*/15 * * * *` and a prompt that launches this role (or runs the
-snapshot inline). Then record it: `"$SCRIPTS/triage-tick.sh" cron --repo <o/r>`. Know its limits:
+snapshot inline). With a PR watch armed under the host's `Monitor` (`pr-watch.sh watch`, SKILL.md
+"Wake on PR events, not ticks", #636), PR changes wake the session on their own: make the cron a
+long heartbeat instead, `*/30 * * * *` or slower, and run this role whenever the watch prints a
+line. Then record it: `"$SCRIPTS/triage-tick.sh" cron --repo <o/r>`. Know its limits:
 - it fires only while the REPL is idle, so a long turn delays the tick;
 - it dies with the session;
 - a recurring session cron expires after 7 days. The snapshot's `cron` line counts down and raises

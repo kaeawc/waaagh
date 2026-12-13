@@ -60,6 +60,7 @@ skills/orchestrate/scripts/pr-footer.sh	99
 skills/orchestrate/scripts/pr-intake.sh	92
 skills/orchestrate/scripts/pr-merge.sh	97
 skills/orchestrate/scripts/pr-ready.sh	98
+skills/orchestrate/scripts/pr-watch.sh	95
 skills/orchestrate/scripts/push-verify.sh	80
 skills/orchestrate/scripts/regen-merge.sh	94
 skills/orchestrate/scripts/registry-merge.sh	94
