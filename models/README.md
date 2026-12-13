@@ -99,7 +99,7 @@ rolling pre-release whose jar changes; locally, any 1.8.0 or later jar works:
 
 ```sh
 mkdir -p .tools/tla-1.8.0
-gh release download toolchain-tla2tools-1.8.0-20261206 --repo kaeawc/waaagh --pattern tla2tools.jar --dir .tools/tla-1.8.0
+gh release download toolchain-tla2tools-1.8.0-20261206 --repo tinkworks/waaagh --pattern tla2tools.jar --dir .tools/tla-1.8.0
 models/mkdir-lock/check.sh MkdirLock.cfg      # or TLA2TOOLS=/path/to/tla2tools.jar
 ```
 

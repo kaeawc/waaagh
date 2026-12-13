@@ -55,24 +55,24 @@ Run these in order, signed in to `gh` and `fly`. None of them prints a secret.
 2. Create the `production` environment, which only main may use.
 
    ```bash
-   printf '{"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}' | gh api -X PUT repos/kaeawc/waaagh/environments/production --input - --silent
+   printf '{"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}' | gh api -X PUT repos/tinkworks/waaagh/environments/production --input - --silent
    ```
 
    ```bash
-   gh api -X POST repos/kaeawc/waaagh/environments/production/deployment-branch-policies -f name=main --silent
+   gh api -X POST repos/tinkworks/waaagh/environments/production/deployment-branch-policies -f name=main --silent
    ```
 
 3. Create a deploy token that can only touch this app, straight into the environment. It lasts a
    year.
 
    ```bash
-   fly tokens create deploy --app waaagh --expiry 8760h | gh secret set FLY_API_TOKEN --env production -R kaeawc/waaagh
+   fly tokens create deploy --app waaagh --expiry 8760h | gh secret set FLY_API_TOKEN --env production -R tinkworks/waaagh
    ```
 
 4. Deploy. The next merge to main does it; or re-run the last Deploy run, which had no token:
 
    ```bash
-   gh run rerun -R kaeawc/waaagh "$(gh run list -R kaeawc/waaagh -w deploy.yml -L 1 --json databaseId -q '.[0].databaseId')"
+   gh run rerun -R tinkworks/waaagh "$(gh run list -R tinkworks/waaagh -w deploy.yml -L 1 --json databaseId -q '.[0].databaseId')"
    ```
 
    When it has finished:
@@ -113,7 +113,7 @@ Run these in order, signed in to `gh` and `fly`. None of them prints a secret.
 7. Let people report a security problem privately:
 
    ```bash
-   gh api -X PUT repos/kaeawc/waaagh/private-vulnerability-reporting --silent
+   gh api -X PUT repos/tinkworks/waaagh/private-vulnerability-reporting --silent
    ```
 
 On GitHub, also require the `ci` check on main, and under Settings, Actions, General choose

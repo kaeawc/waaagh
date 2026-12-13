@@ -35,7 +35,7 @@ ENV=env_0123abc
   [ "$(jq -r .job_config.ccr.environment_id <<<"$output")" = "$ENV" ]
   [ "$(jq -r .job_config.ccr.session_context.model <<<"$output")" = claude-haiku-5-5 ]
   [ "$(jq -r '[.job_config.ccr.session_context.sources[].git_repository.url] | join(" ")' <<<"$output")" = \
-    "https://github.com/o/r https://github.com/o/orchestrate-state https://github.com/kaeawc/waaagh" ]
+    "https://github.com/o/r https://github.com/o/orchestrate-state https://github.com/tinkworks/waaagh" ]
   p=$(jq -r '.job_config.ccr.events[0].data.message.content' <<<"$output")
   [[ "$p" == *'"$SCRIPTS/travel-cycle.sh" run --repo o/r --store "$STORE"'* ]]
   [[ "$p" != *"{{"* ]]
@@ -53,10 +53,10 @@ ENV=env_0123abc
     [ "$(jq -r 'has("cron_expression")' <<<"$output")" = false ]
     [ "$(jq -r .job_config.ccr.session_context.model <<<"$output")" = claude-opus-5-5 ]
     # waaagh too: a post-merge workflow runs on the branch through the App broker (#659).
-    [ "$(jq -c '[.job_config.ccr.session_context.sources[].git_repository.url]' <<<"$output")" = '["https://github.com/o/r","https://github.com/kaeawc/waaagh"]' ]
+    [ "$(jq -c '[.job_config.ccr.session_context.sources[].git_repository.url]' <<<"$output")" = '["https://github.com/o/r","https://github.com/tinkworks/waaagh"]' ]
     p=$(jq -r '.job_config.ccr.events[0].data.message.content' <<<"$output")
     [[ "$p" == *'"$SCRIPTS/app-broker.sh" dispatch --repo o/r --workflow <file> --ref '* && "$p" == *'app-broker.sh" result --repo o/r'* ]]
-    [[ "$p" == *"SCRIPTS: run waaagh's scripts only from kaeawc/waaagh's main."* && "$p" != *"{{"* ]]
+    [[ "$p" == *"SCRIPTS: run waaagh's scripts only from tinkworks/waaagh's main."* && "$p" != *"{{"* ]]
   done
   run rt render --role review --repo o/r --env "$ENV"
   [ "$(jq -r '.job_config.ccr.session_context.sources | length' <<<"$output")" -eq 2 ]
@@ -99,15 +99,15 @@ ENV=env_0123abc
   [ "$(jq -r .name <<<"$output")" = "travel: worker-triage (o/r)" ]
   [ "$(jq -r '.cron_expression // "none"' <<<"$output")" = none ]
   [ "$(jq -r .job_config.ccr.session_context.model <<<"$output")" = claude-sonnet-5-5 ]
-  [ "$(jq -c '[.job_config.ccr.session_context.sources[].git_repository.url]' <<<"$output")" = '["https://github.com/o/r","https://github.com/kaeawc/waaagh"]' ]
+  [ "$(jq -c '[.job_config.ccr.session_context.sources[].git_repository.url]' <<<"$output")" = '["https://github.com/o/r","https://github.com/tinkworks/waaagh"]' ]
   p=$(jq -r '.job_config.ccr.events[0].data.message.content' <<<"$output")
   [[ "$p" == *"cloud-triage"* && "$p" == *"repos/o/r/actions/runs/"* && "$p" != *"{{"* ]]
   # The session has no Actions write (#648): the App re-runs, and the prompt never POSTs a rerun.
-  [[ "$p" == *'"$SCRIPTS/app-broker.sh" rerun --repo o/r --run <id>'* && "$p" == *"SCRIPTS: run waaagh's scripts only from kaeawc/waaagh's main."* ]]
+  [[ "$p" == *'"$SCRIPTS/app-broker.sh" rerun --repo o/r --run <id>'* && "$p" == *"SCRIPTS: run waaagh's scripts only from tinkworks/waaagh's main."* ]]
   [[ "$p" != *"POST repos/o/r/actions/runs/"* ]]
   # waaagh's own triage routine lists it once.
-  run rt render --role triage --repo kaeawc/waaagh --env "$ENV"
-  [ "$(jq -c '[.job_config.ccr.session_context.sources[].git_repository.url]' <<<"$output")" = '["https://github.com/kaeawc/waaagh"]' ]
+  run rt render --role triage --repo tinkworks/waaagh --env "$ENV"
+  [ "$(jq -c '[.job_config.ccr.session_context.sources[].git_repository.url]' <<<"$output")" = '["https://github.com/tinkworks/waaagh"]' ]
 }
 
 @test "ci-tick: names every pull_request workflow, none twice, never itself or the broker; no PR code runs" {
@@ -158,13 +158,13 @@ ENV=env_0123abc
 
 @test "render: a source is listed once when the target repository is the waaagh checkout itself" {
   for role in orchestrator review; do
-    run rt render --role "$role" --repo kaeawc/waaagh --env "$ENV"
+    run rt render --role "$role" --repo tinkworks/waaagh --env "$ENV"
     [ "$status" -eq 0 ]
     urls=$(jq -r '[.job_config.ccr.session_context.sources[].git_repository.url] | join(" ")' <<<"$output")
     [ "$(tr ' ' '\n' <<<"$urls" | sort | uniq -d)" = "" ]
-    [[ "$urls" == "https://github.com/kaeawc/waaagh"* ]]
+    [[ "$urls" == "https://github.com/tinkworks/waaagh"* ]]
   done
-  run rt render --role orchestrator --repo kaeawc/waaagh --env "$ENV"
+  run rt render --role orchestrator --repo tinkworks/waaagh --env "$ENV"
   [ "$(jq '.job_config.ccr.session_context.sources | length' <<<"$output")" -eq 2 ]
 }
 
@@ -189,7 +189,7 @@ ENV=env_0123abc
 
 # The setup block of a rendered prompt: the line that makes the worktree.
 setup_line() {
-  rt render --role "$1" --repo kaeawc/waaagh --env "$ENV" |
+  rt render --role "$1" --repo tinkworks/waaagh --env "$ENV" |
     jq -r '.job_config.ccr.events[0].data.message.content' | grep '^D="\$(mktemp -d)/waaagh" && '
 }
 
@@ -215,7 +215,7 @@ setup_line() {
   git -C "$T/co" switch -qc work/pr; echo pr >"$T/co/$s/x.sh"; git -C "$T/co" commit -qam pr
   echo dirty >"$T/co/dirty"
   echo main >"$up/$s/x.sh"; git -C "$up" commit -qam main   # the checkout's origin/main is now stale
-  git config --global "url.$up.insteadOf" https://github.com/kaeawc/waaagh
+  git config --global "url.$up.insteadOf" https://github.com/tinkworks/waaagh
   line=$(setup_line orchestrator)
   run env W="$T/co" TMPDIR="$T" bash -c "$line"
   [ "$status" -eq 0 ]

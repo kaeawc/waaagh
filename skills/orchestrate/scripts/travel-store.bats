@@ -13,18 +13,18 @@ setup() {
   git clone -q "$T/store.git" "$T/b" 2>/dev/null
   export ORCHESTRATE_NOW=1795200000   # 2026-11-21T...
 }
-ts() { local d=$1; shift; "$SCRIPTS/travel-store.sh" "$@" --store "$T/$d" --repo kaeawc/waaagh; }
+ts() { local d=$1; shift; "$SCRIPTS/travel-store.sh" "$@" --store "$T/$d" --repo tinkworks/waaagh; }
 lease_of() { git -C "$T/$1" show origin/main:kaeawc__waaagh/LEASE 2>/dev/null || true; }
 
 @test "mode defaults to local; set-mode writes, journals and pushes it" {
   run ts a mode
   [ "$output" = local ]
-  run "$SCRIPTS/travel-store.sh" set-mode traveling --store "$T/a" --repo kaeawc/waaagh
+  run "$SCRIPTS/travel-store.sh" set-mode traveling --store "$T/a" --repo tinkworks/waaagh
   [ "$status" -eq 0 ]
   run ts b mode
   [ "$output" = traveling ]
   [[ "$(cat "$T/b/kaeawc__waaagh/journal.tsv")" == *$'\thost\tmode\ttraveling' ]]
-  run "$SCRIPTS/travel-store.sh" set-mode away --store "$T/a" --repo kaeawc/waaagh
+  run "$SCRIPTS/travel-store.sh" set-mode away --store "$T/a" --repo tinkworks/waaagh
   [ "$status" -eq 2 ]
 }
 
@@ -71,7 +71,7 @@ remote_file() { git -C "$T/store.git" show "main:$1"; }
 }
 
 @test "a lease another run took during the race is never overwritten" {
-  on_push b "$(other 'lease take --holder cloud-run:1' kaeawc/waaagh)"
+  on_push b "$(other 'lease take --holder cloud-run:1' tinkworks/waaagh)"
   run ts b lease take --holder cloud-run:2
   [ "$status" -eq 4 ]
   [[ "$output" == *"held by cloud-run:1 until "* ]]
@@ -81,7 +81,7 @@ remote_file() { git -C "$T/store.git" show "main:$1"; }
   # The same for a release: the lease expired and was taken while this run was pushing.
   export ORCHESTRATE_NOW=$((ORCHESTRATE_NOW + 6000))
   ts b lease take --holder cloud-run:2
-  on_push b "ORCHESTRATE_NOW=$((ORCHESTRATE_NOW + 6000)) $(other 'lease take --holder cloud-run:3' kaeawc/waaagh)"
+  on_push b "ORCHESTRATE_NOW=$((ORCHESTRATE_NOW + 6000)) $(other 'lease take --holder cloud-run:3' tinkworks/waaagh)"
   run ts b lease release --holder cloud-run:2
   [ "$status" -eq 4 ]
   [[ "$(remote_file kaeawc__waaagh/LEASE)" == "holder=cloud-run:3 "* ]]
@@ -211,12 +211,12 @@ remote_file() { git -C "$T/store.git" show "main:$1"; }
 }
 
 @test "usage" {
-  run "$SCRIPTS/travel-store.sh" lease take --store "$T/a" --repo kaeawc/waaagh
+  run "$SCRIPTS/travel-store.sh" lease take --store "$T/a" --repo tinkworks/waaagh
   [ "$status" -eq 2 ]
-  run "$SCRIPTS/travel-store.sh" mode --store "$T/nope" --repo kaeawc/waaagh
+  run "$SCRIPTS/travel-store.sh" mode --store "$T/nope" --repo tinkworks/waaagh
   [ "$status" -eq 2 ]
   run "$SCRIPTS/travel-store.sh" mode --store "$T/a"
   [ "$status" -eq 2 ]
-  run "$SCRIPTS/travel-store.sh" lease take --holder h --ttl 0 --store "$T/a" --repo kaeawc/waaagh
+  run "$SCRIPTS/travel-store.sh" lease take --holder h --ttl 0 --store "$T/a" --repo tinkworks/waaagh
   [ "$status" -eq 2 ]
 }

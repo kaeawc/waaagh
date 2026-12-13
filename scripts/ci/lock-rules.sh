@@ -23,7 +23,7 @@ if git rev-parse --verify --quiet "$base^{commit}" >/dev/null && git diff --quie
   exit 0
 fi
 
-bin=$(scripts/ci/pinned-binary.sh kaeawc/lock-rules) || {
+bin=$(scripts/ci/pinned-binary.sh tinkworks/lock-rules) || {
   rc=$?
   [[ $rc == 3 ]] || exit "$rc"
   echo "::error title=lock-rules didn't run::infrastructure failure, not your change: could not download lock-rules, so Cargo.lock wasn't checked. Rerun this job"

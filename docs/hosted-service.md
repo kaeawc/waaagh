@@ -7,8 +7,8 @@ database, in place of shell scripts on one Mac. It watches every repository, sen
 decides what may merge, and asks the owner what only they can decide. You reach it from a web app, a
 command line, Slack, and any agent that speaks MCP.
 
-It starts as a full copy of the [rust-build](https://github.com/kaeawc/rust-build) template. The GitHub
-part is a library that [mek](https://github.com/kaeawc/mek), the CI service, depends on.
+It starts as a full copy of the [rust-build](https://github.com/tinkworks/rust-build) template. The GitHub
+part is a library that [mek](https://github.com/tinkworks/mek), the CI service, depends on.
 
 ## Why
 

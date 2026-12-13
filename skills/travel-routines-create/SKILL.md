@@ -1,6 +1,6 @@
 ---
 name: travel-routines-create
-description: "Create the five waaagh traveling-mode cloud routines (orchestrator, worker-implement, worker-repair, worker-review, worker-triage) for one or more GitHub repositories, disabled, with their GitHub webhook triggers, after checking or installing what they need: the GitHub App and its secrets, the App broker workflow (the kaeawc/waaagh actions/app-broker composite action), the ci-tick workflow, the briefs, the labels, the state store and a cloud environment. USE WHEN the user wants to set up traveling mode, cloud routines or the cloud orchestrator for a repository, or to recreate routines that were torn down."
+description: "Create the five waaagh traveling-mode cloud routines (orchestrator, worker-implement, worker-repair, worker-review, worker-triage) for one or more GitHub repositories, disabled, with their GitHub webhook triggers, after checking or installing what they need: the GitHub App and its secrets, the App broker workflow (the tinkworks/waaagh actions/app-broker composite action), the ci-tick workflow, the briefs, the labels, the state store and a cloud environment. USE WHEN the user wants to set up traveling mode, cloud routines or the cloud orchestrator for a repository, or to recreate routines that were torn down."
 ---
 
 # Create the traveling-mode routines

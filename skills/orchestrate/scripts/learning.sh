@@ -24,7 +24,7 @@
 #   retire    --id ID --note TEXT   drop a rule nothing replaces; history.log keeps one line
 #   upstream  --id ID [--create]    a global learning as a waaagh doctrine issue: print the title
 #             and body, or with --create open it on ORCHESTRATE_UPSTREAM_REPO (default
-#             kaeawc/waaagh) and record its URL in the learning. Already upstreamed: print the URL.
+#             tinkworks/waaagh) and record its URL in the learning. Already upstreamed: print the URL.
 #   import    --memory-dir DIR [--roles R] [--apply]   Claude Code feedback memories as learnings
 #             (#421): every DIR/*.md with `type: feedback` and its rule, **Why:** and **How to
 #             apply:** parts, except MEMORY.md and superseded ones (SUPERSEDED in its description
@@ -334,7 +334,7 @@ EOF
     [[ "$(fm "$f" scope)" == global ]] || refuse "$id is repo-specific; only global learnings go upstream"
     url=$(fm "$f" upstream)
     if [[ -n "$url" ]]; then echo "upstreamed: $url"; exit 0; fi
-    up=${ORCHESTRATE_UPSTREAM_REPO:-kaeawc/waaagh}
+    up=${ORCHESTRATE_UPSTREAM_REPO:-tinkworks/waaagh}
     ititle="Doctrine: $(fm "$f" title)"
     body="A campaign on another repository learned this, and it applies to every repository. Proposed as a waaagh doctrine change.
 

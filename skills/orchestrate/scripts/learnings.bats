@@ -15,7 +15,7 @@ setup() {
 #!/usr/bin/env bash
 printf '%s\n' "$1 $2 $3 $4" >>"$FX/calls"
 case "$1 $2" in
-  "issue create") [ ! -f "$FX/create-fail" ] || exit 1; echo "https://github.com/kaeawc/waaagh/issues/321" ;;
+  "issue create") [ ! -f "$FX/create-fail" ] || exit 1; echo "https://github.com/tinkworks/waaagh/issues/321" ;;
   *) echo "unexpected gh call: $*" >&2; exit 9 ;;
 esac
 STUB
@@ -134,18 +134,18 @@ FREEZE=2026-11-08-merge-freeze-messages-can-expire-undelivered
   add "Merge freeze messages can expire undelivered" global merge-bot
   run L upstream --id "$FREEZE"
   [ "$status" -eq 0 ]
-  [[ "$output" == "repo: kaeawc/waaagh"* ]]
+  [[ "$output" == "repo: tinkworks/waaagh"* ]]
   [[ "$output" == *"title: Doctrine: Merge freeze messages can expire undelivered"* ]]
   [[ "$output" == *"waaagh:learning id=$FREEZE"* ]]
   [ ! -f "$FX/calls" ]
   run L upstream --id "$FREEZE" --create
   [ "$status" -eq 0 ]
-  [ "$output" = "upstreamed: https://github.com/kaeawc/waaagh/issues/321" ]
-  grep -qx "upstream: https://github.com/kaeawc/waaagh/issues/321" "$STATE/learnings/$FREEZE.md"
+  [ "$output" = "upstreamed: https://github.com/tinkworks/waaagh/issues/321" ]
+  grep -qx "upstream: https://github.com/tinkworks/waaagh/issues/321" "$STATE/learnings/$FREEZE.md"
   [ "$(jq -r .state "$STATE/ops/upstream-$FREEZE.json")" = done ]
-  grep -q "upstream https://github.com/kaeawc/waaagh/issues/321" "$STATE/learnings/INDEX.md"
+  grep -q "upstream https://github.com/tinkworks/waaagh/issues/321" "$STATE/learnings/INDEX.md"
   run L upstream --id "$FREEZE" --create
-  [ "$output" = "upstreamed: https://github.com/kaeawc/waaagh/issues/321" ]
+  [ "$output" = "upstreamed: https://github.com/tinkworks/waaagh/issues/321" ]
   [ "$(wc -l <"$FX/calls")" -eq 1 ]
   run L status
   [[ "$output" == *"global_not_upstreamed=0"* ]]

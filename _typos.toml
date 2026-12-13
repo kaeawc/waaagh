@@ -5,7 +5,7 @@ locale = "en-us"
 [default.extend-words]
 # This project.
 waaagh = "waaagh"
-# The CI service, kaeawc/mek.
+# The CI service, tinkworks/mek.
 mek = "mek"
 # flate2, the compression crate.
 flate = "flate"
