@@ -71,6 +71,19 @@ add() { "$SCRIPTS/lane-claim.sh" add --worktree "$1" --branch "work/$2-x" --issu
   [[ "$output" == *"ORCHESTRATE_LANE_CLAIM_WAIT must be whole seconds"* ]]
 }
 
+@test "set changes only the active row of a key used again; an ended row keeps its status" {
+  printf 'wt-a\twork/1-a\t1\ta.ts\t-\tmerged\nwt-a\twork/2-a\t2\ta.ts\t-\tactive\n' >"$STATE/lanes.tsv"
+  run "$SCRIPTS/lane-claim.sh" set --worktree wt-a --status abandoned --repo o/r
+  [ "$status" -eq 0 ]
+  [ "$output" = "lane wt-a: abandoned" ]
+  [ "$(cut -f6 "$STATE/lanes.tsv")" = $'merged\nabandoned' ]
+  run "$SCRIPTS/lane-claim.sh" set --worktree wt-a --status done --repo o/r
+  [ "$status" -eq 3 ]
+  [ "$output" = "no active lane wt-a" ]
+  [ "$(cut -f6 "$STATE/lanes.tsv")" = $'merged\nabandoned' ]
+  [ ! -e "$STATE/lanes.tsv.tmp" ]
+}
+
 @test "a .lanes.lock whose holder's pid is dead is broken by the next add, however fresh (#520)" {
   stub_gh_prs
   sh -c 'exit 0' &

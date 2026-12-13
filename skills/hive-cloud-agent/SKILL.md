@@ -50,7 +50,8 @@ the sign-in expired or was revoked under Settings → Developer → Connected ap
 - **One issue per worker.** Cost grows with session length (cache reads are most of every turn), so
   a worker that chains several issues costs far more per PR than several single-issue workers.
   Chain issues from the orchestrator, end the worker once its PR is open and green, and give
-  shepherding (CI waits, rebases, review replies) to a fresh, cheaper worker.
+  shepherding (CI waits, rebases, review replies) to a fresh, cheaper worker launched with the PR
+  number. `hive-launch.sh one-issue` refuses a brief that names more than one issue (Launch, step 3).
 - **Fresh workers, never reused.** A worker does one task and is then archived. New work, a
   follow-up, or a repair of a PR whose worker has ended goes to a new worker launched from the
   repository's Snapshot, never to an idle worker (no `queue` of a new task, no `hive_resume_session`
@@ -97,8 +98,27 @@ the sign-in expired or was revoked under Settings → Developer → Connected ap
    current learnings. Any other Brains the owner keeps for every worker (an operating-model Brain)
    are listed in `~/.claude/orchestrate/hive/brains.tsv` (`name<TAB>id`, one per line). Every
    worker also gets Hive's standing Workers instructions, so the brief need not repeat them.
-3. **Launch** with `hive_launch_session`:
-   - `goal`: the brief (above). `repoUrl`: `https://github.com/OWNER/REPO`.
+3. **Check the brief, then launch.** Write the brief to a file and run the launch checks:
+   ```bash
+   "$SCRIPTS/hive-launch.sh" one-issue --brief brief.md        # exit 3: names more than one issue
+   "$SCRIPTS/hive-launch.sh" context-pack --read read.txt --avoid avoid.txt \
+     --issue-body issue.md --checkout <local checkout>         # paste its output into the brief
+   "$SCRIPTS/hive-launch.sh" snapshot-check --repo OWNER/REPO --checkout <local checkout>
+   ```
+   - `one-issue` exit 3: split the brief, one worker per issue. Pass `--allow-multi` only when the
+     owner chose to chain those issues in one worker.
+   - **Context pack**, not a project map: `read.txt` holds the 3 to 8 files to read first (from the
+     issue, and from `hive_find_sessions {file}` for the files earlier workers touched on the same
+     work), `avoid.txt` the files to stay off (other lanes' claimed files, generated files);
+     `--issue-body` adds every backticked path in the issue's text. Never tell a worker to read a
+     whole AGENTS.md or project map first.
+   - `snapshot-check` `stale=yes` (a warning on stderr): the lockfiles or toolchain pins moved since
+     the Snapshot was built, so every worker catches up at launch. Launch anyway when it is one
+     worker, and rebuild the Snapshot (Repository Snapshots) before launching several. `stale=never`:
+     no Snapshot recorded for the repository (build one, or record the one Hive lists).
+
+   Then launch with `hive_launch_session`:
+   - `goal`: the brief (above), with the context pack. `repoUrl`: `https://github.com/OWNER/REPO`.
    - `name`: the convention in `organize-hive-worker` (default `OWNER/REPO#<issue>: <short
      title>`), so `hive_workers` lists are readable and no rename is needed later.
    - `branch`: `work/<issue>-<slug>`, the waaagh lane convention.
@@ -143,6 +163,10 @@ Hive), so build it by hand and check it:
 2. When it reports every tool present, `hive_create_snapshot {sessionId, name}`. Name it
    `<repo>-<YYYY-MM-DD>`. Wait for `ready` in `hive_list_snapshots` (a few minutes for GBs); a
    capture with only a few files (KB, not GB) means the machine had lost its install: rebuild it.
+   Then record it with the hash of the lockfiles, toolchain pins and setup files it was built from,
+   from a local checkout at the commit the worker set up:
+   `"$SCRIPTS/hive-launch.sh" snapshot-record --repo OWNER/REPO --id <snapshot id> --checkout <dir>`
+   (`<state root>/hive/snapshots.tsv`, one row per repository).
 3. Set it to start the repository's workers: Hive → Settings → Computers → Snapshots → the
    Snapshot's **Repositories…** → tick the repository → **Save** (no API; Claude in Chrome). Leave
    the account **Default** on the plain base image, so other repositories don't carry this one's
@@ -153,7 +177,8 @@ Hive), so build it by hand and check it:
    the user's go-ahead).
 
 Rebuild when the setup file, the pinned toolchain or the lockfiles' dependencies change enough
-that workers spend minutes catching up.
+that workers spend minutes catching up: `hive-launch.sh snapshot-check` says `stale=yes` and warns
+at every launch until the rebuilt Snapshot is recorded.
 
 ## Follow, answer, steer
 
