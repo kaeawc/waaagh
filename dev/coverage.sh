@@ -6,7 +6,7 @@
 # Usage: dev/coverage.sh [-j N] [FILE.bats...]
 #        dev/coverage.sh --changed [BASE] [-j N]
 #        dev/coverage.sh --check FLOOR [--resultset FILE]
-#        dev/coverage.sh --shard K/N [-j N]
+#        dev/coverage.sh --shard K/N        (one suite per bashcov, so -j has no effect)
 #        dev/coverage.sh --merge DIR...
 #        dev/coverage.sh --weights LOG...
 #   -j N        suites to run at once (passed to dev/test.sh; default 1). Keep 1: bashcov reads
@@ -457,7 +457,8 @@ if [[ -n "$shard" ]]; then
   if compgen -G "$parts/*.json" >/dev/null; then
     mkdir -p coverage
     merge_resultsets coverage/.resultset.json "dev/coverage.sh --shard $shard" "$parts"/*.json ||
-      { echo "dev/coverage.sh: cannot read a suite's resultset as a bashcov resultset" >&2; exit 4; }
+      { rm -f coverage/.resultset.json; mv "$log" coverage/test.log; log=""
+        echo "dev/coverage.sh: cannot read a suite's resultset as a bashcov resultset (see coverage/test.log)" >&2; exit 4; }
   fi
   rm -rf "$parts"
   parts=""
