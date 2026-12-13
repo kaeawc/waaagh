@@ -269,6 +269,55 @@ teardown() { release a; release b; }
   [ "$(cat "$T/out")" = lane ]
 }
 
+# repo_dir DIR SLUG...: a checkout at DIR with one github.com remote per SLUG.
+repo_dir() {
+  local d=$1 i=0 s
+  shift
+  git init -q "$d"
+  for s in "$@"; do git -C "$d" remote add "r$i" "https://github.com/$s.git"; i=$((i + 1)); done
+}
+
+@test "a host claim made from one repo's checkout, or from none, holds a boot in another repo's (#626)" {
+  DL="$SCRIPTS/device-lock.sh"
+  unset ORCHESTRATE_DEVICE_LOCK_DIR
+  export ORCHESTRATE_STATE_DIR="$T/state"
+  repo_dir "$T/a" o/a; repo_dir "$T/b" o/b; mkdir -p "$T/none"
+  (cd "$T/a" && "$DL" claim --name measure --no-pid --host >/dev/null)
+  cd "$T/b"
+  run boot --wait 0 -- bash -c 'echo booted'
+  [ "$status" -eq 75 ]
+  [[ "$output" == *"the whole-host device claim of measure to end"* ]]
+  (cd "$T/a" && "$DL" release --name measure >/dev/null)
+  (cd "$T/none" && "$DL" claim --name measure2 --no-pid --host >/dev/null)
+  run boot --wait 0 -- bash -c 'echo booted'
+  [ "$status" -eq 75 ]
+  [[ "$output" == *"the whole-host device claim of measure2 to end"* ]]
+  (cd "$T/none" && "$DL" release --name measure2 >/dev/null)
+  run boot --wait 0 -- bash -c 'echo booted'
+  [ "$output" = booted ]
+}
+
+@test "a waiting boot resolves the lock files once: no repo lookup (gh) per poll (#626)" {
+  DL="$SCRIPTS/device-lock.sh"
+  unset ORCHESTRATE_DEVICE_LOCK_DIR
+  export ORCHESTRATE_STATE_DIR="$T/state"
+  # Two remotes: the repo comes from gh, a stub that counts its calls.
+  repo_dir "$T/b" o/b o/b-fork; mkdir -p "$T/bin" "$T/none"
+  cat >"$T/bin/gh" <<STUB
+#!/bin/sh
+echo "\$*" >>"$T/gh.calls"
+echo '{"nameWithOwner":"o/b"}'
+STUB
+  chmod +x "$T/bin/gh"
+  (cd "$T/none" && "$DL" claim --name measure --no-pid --host >/dev/null)
+  cd "$T/b"
+  PATH="$T/bin:$PATH" run boot --wait 1 -- bash -c 'echo booted'
+  [ "$status" -eq 75 ]
+  [[ "$output" == *"the whole-host device claim of measure to end"* ]]
+  [ "$(wc -l <"$T/gh.calls" | tr -d ' ')" -eq 1 ]
+  [ -d "$T/state/o__b" ]
+}
+
 @test "usage, and the briefs and docs send device boots through the gate" {
   run "$SCRIPTS/boot-slot.sh"
   [ "$status" -eq 2 ]
