@@ -60,7 +60,7 @@ Every routine:
 
 - is created with `clear_mcp_connections: true`;
 - has the target repository as a source;
-- has kaeawc/waaagh as a source, and the orchestrator also has the state store;
+- has tinkworks/waaagh as a source, and the orchestrator also has the state store;
 - runs `$SCRIPTS` from a detached worktree of waaagh's `main`, made at the start of the run, never
   from the checkout: a run that a PR event starts in waaagh can find that PR's branch checked out.
 
@@ -186,7 +186,7 @@ is `waaagh-bot`, installed on each target repository; the store does not need it
 
 - **Where.** One `app-broker.yml` workflow in each target repository, printed by
   `app-broker.sh workflow` from `skills/orchestrate/templates/app-broker.yml`. Its one step is the
-  `kaeawc/waaagh/actions/app-broker` composite action, pinned to a waaagh commit, which holds all
+  `tinkworks/waaagh/actions/app-broker` composite action, pinned to a waaagh commit, which holds all
   the checks below. waaagh's own copy runs the action from its checkout. There is no central
   broker. The pin reads `@<sha> # vX.Y.Z`, the newest waaagh release tag. The Release tag
   workflow cuts the next tag when the action changes on main (`dev/release-tag.sh`, #359), and each

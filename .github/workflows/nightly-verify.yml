@@ -168,7 +168,7 @@ jobs:
     timeout-minutes: 45
     env:
       # The same toolchain as models.yml (the pinned jar and its checksum; refresh both together).
-      TLA2TOOLS_URL: https://github.com/kaeawc/waaagh/releases/download/toolchain-tla2tools-1.8.0-20261206/tla2tools.jar
+      TLA2TOOLS_URL: https://github.com/tinkworks/waaagh/releases/download/toolchain-tla2tools-1.8.0-20261206/tla2tools.jar
       TLA2TOOLS_SHA256: 28db9aefb82351b746c3d87cfab58a9c82ae704ebcc9ee7544b79e68462d6f1b
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

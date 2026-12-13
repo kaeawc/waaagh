@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Cut waaagh's next release tag (vX.Y.Z) on HEAD, locally (#359). Consumers pin the App broker
-# action as `kaeawc/waaagh/actions/app-broker@<sha> # vX.Y.Z` (app-broker.sh workflow), so their
+# action as `tinkworks/waaagh/actions/app-broker@<sha> # vX.Y.Z` (app-broker.sh workflow), so their
 # Dependabot (github-actions) bumps the pin to each new tag. The Release tag workflow runs this when
 # actions/app-broker changes on main, then pushes the tag and creates its GitHub release.
 #

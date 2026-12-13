@@ -7,7 +7,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
-repository = "https://github.com/kaeawc/waaagh"
+repository = "https://github.com/tinkworks/waaagh"
 keywords = ["http", "tls", "server", "cli"]
 categories = ["network-programming", "web-programming::http-server", "command-line-utilities"]
 # A service, not a library: nothing here goes to crates.io.

@@ -48,7 +48,7 @@ jobs:
       # kept, pinned by its checksum, as an asset of a pre-release of this repository instead. To refresh the
       # toolchain: upload the new jar to a new `toolchain-*` release here, then bump this URL and
       # the sha256 (and the pin in docs/formal-verification.md).
-      TLA2TOOLS_URL: https://github.com/kaeawc/waaagh/releases/download/toolchain-tla2tools-1.8.0-20261206/tla2tools.jar
+      TLA2TOOLS_URL: https://github.com/tinkworks/waaagh/releases/download/toolchain-tla2tools-1.8.0-20261206/tla2tools.jar
       TLA2TOOLS_SHA256: 28db9aefb82351b746c3d87cfab58a9c82ae704ebcc9ee7544b79e68462d6f1b
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

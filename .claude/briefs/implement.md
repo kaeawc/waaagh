@@ -1,5 +1,5 @@
 <!-- waaagh-brief implement v5. Installed by waaagh's cloud-dispatch.sh briefs install; change it only by PR. -->
-# Cloud lane: implement one issue in kaeawc/waaagh
+# Cloud lane: implement one issue in tinkworks/waaagh
 
 The one-line prompt that sent you here names the issue (#N), your branch (`work/N-auto`) and,
 sometimes, fixtures URLs. Below, N and BRANCH mean those values. One pass: you cannot message the

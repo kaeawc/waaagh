@@ -102,7 +102,7 @@ render() {
   cat <<'INTRO'
 # waaagh operations
 
-Operational learnings from waaagh campaigns (https://github.com/kaeawc/waaagh): owner rules, hazards and
+Operational learnings from waaagh campaigns (https://github.com/tinkworks/waaagh): owner rules, hazards and
 procedural fixes found while running parallel agent lanes. Each has a rule, why it exists and how to
 apply it. Apply a repository's section when working in that repository, and the global section everywhere.
 

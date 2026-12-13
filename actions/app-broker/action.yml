@@ -1,4 +1,4 @@
-# waaagh App broker as a composite action (kaeawc/waaagh#268). A repository's app-broker workflow
+# waaagh App broker as a composite action (tinkworks/waaagh#268). A repository's app-broker workflow
 # (skills/orchestrate/templates/app-broker.yml, rendered by `app-broker.sh workflow`) runs it on a
 # `repository_dispatch` event of type app-broker, or on a manual workflow_dispatch. It acts as the
 # repository's GitHub App for a cloud session that must never see the App's key:
