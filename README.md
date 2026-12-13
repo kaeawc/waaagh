@@ -179,6 +179,7 @@ dev/test.sh --bashcov-shellopts   # the same with bashcov's exported errexit/nou
 git config core.hooksPath dev/githooks   # the pre-push check, dev/pre-push.sh: only what the push affects, 120 s cap
 dev/coverage.sh             # line coverage per script (needs: gem install bashcov)
 dev/lane-safety-oracle.sh --cases 2000 --seed 7   # generated commands vs lane-safety.sh, allowed ones run in a sandbox (#490)
+dev/lane-safety-spec.sh     # lane-safety.md's example commands are corpus rows (testdata/lane-safety/) the hook agrees with (#640); --fix-lines after a doc edit
 dev/coverage.sh skills/orchestrate/scripts/job-log.bats   # only these suites: partial numbers, said so
 dev/coverage.sh --changed   # only the suites naming scripts changed vs origin/main, then their floors (a lane's check: seconds to a few minutes; a full run is ~20 min)
 dev/coverage.sh --check dev/coverage-floor.tsv   # floors vs the last run; CI runs them on main and on PRs that change scripts (coverage.yml)
@@ -191,8 +192,8 @@ Every suite isolates its state under `$BATS_TEST_TMPDIR`, so suites can run in p
 `dev/test.sh -j "$(nproc)" --bashcov-shellopts`. The pre-push hook (`dev/githooks/pre-push`, #642) runs
 `dev/pre-push.sh` on the pushed range: shellcheck on the changed scripts, the stale-model guard (a
 `model-unaffected: <reason>` line in a commit message counts), the configurations of the affected
-models measured at 30 s or less, the changed scripts' own suites (`X.sh` to `X*.bats`) and, once it
-exists, the lane-safety corpus gate. A tree that passed, or one with a `validate.sh` PASS, is
+models measured at 30 s or less, the changed scripts' own suites (`X.sh` to `X*.bats`) and, when
+lane-safety changed, the corpus gate (the spec lint now, the replay once it exists). A tree that passed, or one with a `validate.sh` PASS, is
 skipped; past 120 s the push goes through and names what it left to CI. `WAAAGH_PREPUSH=skip` skips it. `cli-contract.bats` holds every script to the same command line: `-h`
 prints exactly its header comment, and an unknown flag exits 2 before any GitHub call.
 

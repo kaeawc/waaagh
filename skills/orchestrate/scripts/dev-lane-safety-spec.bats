@@ -1,0 +1,185 @@
+#!/usr/bin/env bats
+# dev/lane-safety-spec.sh (#640): every example command of lane-safety.md is a corpus row tagged
+# spec:<line>, and lane-safety.sh agrees with each. The real contract, corpus and hook must pass;
+# small docs, corpora and stub hooks show each finding: an example with no row, a row whose example
+# moved or went, a disagreement, a known disagreement filed and one the hook has since fixed.
+# Run: bats dev-lane-safety-spec.bats
+
+setup() {
+  load test_helper
+  SCRIPTS="$(cd "$(dirname "$BATS_TEST_FILENAME")" && pwd)"
+  ROOT="$(cd "$SCRIPTS/../../.." && pwd)"
+  LINT=$ROOT/dev/lane-safety-spec.sh
+  T=$BATS_TEST_TMPDIR
+  unset LANE_SAFETY
+  # A small contract: an example per verdict, a fragment, an option, a span over two lines.
+  cat >"$T/doc.md" <<'EOF'
+# Contract
+`rm -rf ~` is denied, and `rm -r` is a fragment; `-mindepth 1` an option.
+| `echo x \| tee <lane>/f` | allow |
+In a lane `rm -rf ../x` is denied, as is ``find . -name '*' -delete``, and `kill
+4242` is allowed. `xargs rm ...` asks outside a lane.
+EOF
+  printf '# spans that are no example\nrm -r\n' >"$T/frags"
+  {
+    printf '# cmd\tcwd\texpected\trule\tsource\n'
+    printf 'rm -rf ~\tmain\tdeny\trm-protected\tspec:2\n'
+    printf 'echo x | tee <lane>/f\tlane\tallow\ttee\tspec:3\n'
+    printf 'rm -rf ../x\tlane\tdeny\trm-lane\tspec:4\n'
+    printf "find . -name '*' -delete\tlane\tdeny\tfind-delete\tspec:4\n"
+    printf 'kill 4242\tlane\tallow\tkill-literal\tspec:4\n'
+    printf 'xargs rm -f\tmain\task\txargs-rm\tspec:5\n'
+    printf 'a row from elsewhere\tlane\tallow\tother\toracle\n'
+  } >"$T/corpus.tsv"
+}
+
+lint() { run "$LINT" --doc "$T/doc.md" --corpus "$T/corpus.tsv" --fragments "$T/frags" --known "$T/known.tsv" -j 2 "$@"; }
+
+# stub NAME DECISION: a hook that answers DECISION (allow: no output) to every command.
+stub() {
+  if [[ "$2" == allow ]]; then printf '#!/bin/sh\ncat >/dev/null\n' >"$T/$1"
+  else printf '#!/bin/sh\ncat >/dev/null\nprintf %%s "{\\"hookSpecificOutput\\":{\\"permissionDecision\\":\\"%s\\"}}"\n' "$2" >"$T/$1"; fi
+  chmod +x "$T/$1"
+}
+
+@test "the real contract: every example has a row and the hook agrees with each" {
+  # Under bashcov's xtrace each hook call is slow: the coverage job checks the rows, not the hook.
+  if [[ "${SHELLOPTS:-}" == *xtrace* ]]; then
+    run "$LINT" --no-judge
+    echo "$output"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *" spec rows, not judged; 0 findings"* ]]
+    return
+  fi
+  run "$LINT"
+  echo "$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"lane-safety-spec: "*" spec rows, 0 disagreements, "*"; 0 findings"* ]]
+}
+
+@test "--no-judge: the rows against the doc only, no hook call" {
+  printf '#!/bin/sh\nexit 3\n' >"$T/broken"; chmod +x "$T/broken"
+  LANE_SAFETY=$T/broken lint --no-judge
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"7 spans, 6 spec rows, not judged; 0 findings"* ]]
+  printf 'Also `rm -rf /` is denied.\n' >>"$T/doc.md"
+  LANE_SAFETY=$T/broken lint --no-judge
+  [ "$status" -eq 1 ]
+  [[ "$output" == *'spec:6: no corpus row for the example `rm -rf /`'* ]]
+}
+
+@test "--list: code spans holding a blank, options left out, a line break one blank, \\| a pipe" {
+  lint --list
+  [ "$status" -eq 0 ]
+  [ "$output" = "$(printf '2\trm -rf ~\n2\trm -r\n3\techo x | tee <lane>/f\n4\trm -rf ../x\n4\tfind . -name '"'*'"' -delete\n4\tkill 4242\n5\txargs rm ...')" ]
+}
+
+@test "the small contract passes with the real hook" {
+  lint
+  echo "$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"6 spec rows, 0 disagreements"* ]]
+}
+
+@test "an example with no row fails, naming its line; a fragment needs none" {
+  printf 'Also `rm -rf /` is denied, and `touch x` is a fragment.\n' >>"$T/doc.md"
+  printf 'touch x\n' >>"$T/frags"
+  lint
+  [ "$status" -eq 1 ]
+  [[ "$output" == *'spec:6: no corpus row for the example `rm -rf /`'* ]]
+  [[ "$output" != *'touch x'* ]]
+  [[ "$output" == *"1 findings"* ]]
+}
+
+@test "a row whose example moved names the line it is on now, and --fix-lines moves it" {
+  sed -i.bak '1a\
+A new line.' "$T/doc.md"
+  lint
+  [ "$status" -eq 1 ]
+  [[ "$output" == *'corpus.tsv:2: spec:2 holds no span of the row`s command `rm -rf ~` (it is on line 3 now; --fix-lines moves it)'* ]]
+  [[ "$output" == *'spec:3: no corpus row for the example `rm -rf ~`'* ]]
+  lint --fix-lines
+  echo "$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"moved 6 rows"* ]]
+  grep -q $'^rm -rf ~\tmain\tdeny\trm-protected\tspec:3$' "$T/corpus.tsv"
+  grep -q $'^a row from elsewhere\tlane\tallow\tother\toracle$' "$T/corpus.tsv"
+}
+
+@test "a row whose example is gone from the doc fails; a fragment anchors only a whole match" {
+  printf 'rm -r -f x\tlane\tallow\trm\tspec:2\n' >>"$T/corpus.tsv"
+  printf 'rm -r\tlane\tallow\trm\tspec:2\n' >>"$T/corpus.tsv"
+  lint
+  [ "$status" -eq 1 ]
+  [[ "$output" == *'corpus.tsv:9: spec:2 holds no span of the row`s command `rm -r -f x` (the example is gone from the doc)'* ]]
+  [[ "$output" != *'corpus.tsv:10:'* ]]
+}
+
+@test "a hook that disagrees fails with each row; a filed disagreement passes; a fixed one fails" {
+  stub allow allow
+  LANE_SAFETY=$T/allow lint
+  [ "$status" -eq 1 ]
+  [[ "$output" == *'corpus.tsv:2: spec:2 (main) `rm -rf ~`: doc says deny, the hook says allow [rm-protected]'* ]]
+  [[ "$output" == *'corpus.tsv:7: spec:5 (main) `xargs rm -f`: doc says ask, the hook says allow [xargs-rm]'* ]]
+  [[ "$output" == *"4 disagreements"* ]]
+  [[ "$output" != *'tee <lane>/f`: doc'* && "$output" != *'from elsewhere'* ]]
+  {
+    printf 'spec:2\tmain\trm -rf ~\tallow\t#9001\n'
+    printf 'spec:4\tlane\trm -rf ../x\tallow\t#9002\n'
+    printf "spec:4\tlane\tfind . -name '*' -delete\tallow\t#9003\n"
+    printf 'spec:5\tmain\txargs rm -f\tallow\t#9004\n'
+  } >"$T/known.tsv"
+  LANE_SAFETY=$T/allow lint
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'known: spec:2 (main) `rm -rf ~`: doc says deny, hook says allow (#9001)'* ]]
+  [[ "$output" == *"0 disagreements, 4 known"* ]]
+  # The real hook agrees with all four: each known entry is now stale.
+  lint
+  [ "$status" -eq 1 ]
+  [[ "$output" == *'corpus.tsv:2: spec:2 (main) `rm -rf ~`: the hook now agrees (deny); drop it from the known file (#9001)'* ]]
+  [[ "$output" == *"4 findings"* ]]
+}
+
+@test "a hook that fails is a disagreement, never an allow" {
+  printf '#!/bin/sh\nexit 3\n' >"$T/broken"; chmod +x "$T/broken"
+  LANE_SAFETY=$T/broken lint
+  [ "$status" -eq 1 ]
+  [[ "$output" == *'`kill 4242`: doc says allow, the hook says error'* ]]
+}
+
+@test "a row with an unknown cwd class or decision, or no rule id, fails" {
+  printf 'rm -rf ~\thome\tdeny\tx\tspec:2\n' >>"$T/corpus.tsv"
+  printf 'rm -rf ~\tmain\tmaybe\tx\tspec:2\n' >>"$T/corpus.tsv"
+  printf 'rm -rf ~\tmain\tdeny\t\tspec:2\n' >>"$T/corpus.tsv"
+  lint
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"corpus.tsv:9: unknown cwd class 'home'"* ]]
+  [[ "$output" == *"corpus.tsv:10: unknown decision 'maybe'"* ]]
+  [[ "$output" == *"corpus.tsv:11: no rule id"* ]]
+}
+
+@test "the fixture: <lane> and <checkout> are paths, and @plain and @brackets pick their sandboxes" {
+  printf 'Spans: `rm -rf <lane>/hm/.ssh`, `find <lane> -exec rm -rf {}/build \\;`, `rm -rf "<lane>/[h]x/l/.ssh"`, `ln -s <checkout> nl`.\n' >>"$T/doc.md"
+  {
+    printf 'rm -rf <lane>/hm/.ssh\tlane\tdeny\tsymlink\tspec:6\n'
+    # {}/build reaches hm/build, which is $HOME/build, in the lane with links out; not in a plain one.
+    printf 'find <lane> -exec rm -rf {}/build \\;\tlane\tallow\tfind@plain\tspec:6\n'
+    printf 'find <lane> -exec rm -rf {}/build \\;\tlane\tdeny\tfind\tspec:6\n'
+    printf 'rm -rf "<lane>/[h]x/l/.ssh"\tlane\tdeny\tglob-literal@brackets\tspec:6\n'
+    printf 'ln -s <checkout> nl\tlane\tdeny\tln\tspec:6\n'
+  } >>"$T/corpus.tsv"
+  lint
+  echo "$output"
+  [ "$status" -eq 0 ]
+}
+
+@test "usage: an unknown flag, a missing file or a bad -j exits 2" {
+  run "$LINT" --frob
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"unknown argument: --frob"* ]]
+  run "$LINT" --doc "$T/nope.md"
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"no such file"* ]]
+  run "$LINT" -j 0
+  [ "$status" -eq 2 ]
+}
