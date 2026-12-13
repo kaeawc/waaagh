@@ -4,7 +4,7 @@
 # (exit 3). The flock guard (#503): a SIGKILLed holder's flock frees at once, concurrent claimers,
 # foreign releases, empty lock files, leftover guard dirs (live, reused, dead, pid-less), and no
 # child keeps the flock. Per-device locks (#563): disjoint claims, host versus device, status,
-# dead-PID reclaim, record and release per lock.
+# dead-PID reclaim, record and release per lock. The split host claim (#626, #727).
 # Run: bats scripts/device-lock-gaps.bats
 
 setup() {
@@ -718,4 +718,47 @@ pre626() {
   [ "$output" = released ]
   [ ! -e "$ORCHESTRATE_STATE_DIR/host-claim.lock" ]
   [ ! -e "$ORCHESTRATE_STATE_DIR/o__a/device.lock" ]
+}
+
+@test "status naming a repo's lock file in a dir not created yet sees the host claim, and creates nothing (#727)" {
+  dl claim --name measure --no-pid --host --repo o/a
+  [ "$status" -eq 0 ]
+  dl status --host --path "$ORCHESTRATE_STATE_DIR/o__c/device.lock"
+  [[ "$output" == "held name=measure pid=0 age="*" live=yes" ]]
+  dl status --path "$ORCHESTRATE_STATE_DIR/o__c/device.lock"
+  [[ "$output" == "held name=measure pid=0 age="*" live=yes" ]]
+  [ ! -e "$ORCHESTRATE_STATE_DIR/o__c" ]
+  dl where --path "$ORCHESTRATE_STATE_DIR/o__c/device.lock"
+  [ "$output" = "path $ORCHESTRATE_STATE_DIR/o__c/device.lock"$'\n'"host $ORCHESTRATE_STATE_DIR/host-claim.lock" ]
+  [ ! -e "$ORCHESTRATE_STATE_DIR/o__c" ]
+}
+
+@test "a release leaves another repo's lock that is not a copy of its claim, and a copy under a busy guard (#727)" {
+  dl claim --name measure --no-pid --host --repo o/a
+  [ "$status" -eq 0 ]
+  tok=$(sed -n 's/^token //p' <<<"$output")
+  dl claim --name lane-b --no-pid --device emulator-5554 --repo o/b
+  [ "$status" -eq 3 ]
+  dl claim --name lane-c --no-pid --device emulator-5554 --repo o/c
+  [ "$status" -eq 3 ]
+  B="$ORCHESTRATE_STATE_DIR/o__b/device.lock" C="$ORCHESTRATE_STATE_DIR/o__c/device.lock"
+  [ "$(tail -n 1 "$B")" = copy=host-claim ]
+  [ "$(tail -n 1 "$C")" = copy=host-claim ]
+  # In o__b, an older copy has put its new lock (a new token) where the copy was; o__c's guard is
+  # held by a live older copy.
+  printf '%s 2026-09-28T00:00:00Z old\ntoken=newtok start=\ncopy=host-claim\n' "$$" >"$B"
+  mkdir "$C.guard"
+  printf '%s\n' "$$" >"$C.guard/pid"
+  dl release --token "$tok"
+  [ "$output" = released ]
+  [ "$(sed -n 2p "$B")" = "token=newtok start=" ]
+  [ -e "$C" ]
+  [ "$(cat "$C.guard/pid")" = "$$" ]
+  [ ! -e "$B.guard" ]
+  # Once the guard is free, that repo's next status removes the leftover copy.
+  rm "$C.guard/pid"
+  rmdir "$C.guard"
+  dl status --repo o/c
+  [ "$output" = free ]
+  [ ! -e "$C" ]
 }

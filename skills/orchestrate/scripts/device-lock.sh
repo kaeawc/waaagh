@@ -130,8 +130,8 @@
 # has run since, it claims no device and no host; in other repos it does not see the claim (it
 # never saw another repo's). This copy reads a copy as a stand-in, never a holder: it is rewritten
 # when the host lock changes (a record) and removed when the claim ends (the release removes every
-# copy of its token under the state root; a dead claimant's goes at that repo's next guarded run,
-# status or check). Residual: an older copy run under the claimant's own --name may record into,
+# copy of its token under the state root, each holding that repo's <path>.guard too; one whose
+# guard is busy, and a dead claimant's, goes at that repo's next guarded run, status or check). Residual: an older copy run under the claimant's own --name may record into,
 # re-claim or release the copy, not the host file. Never kills any process.
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
@@ -208,12 +208,19 @@ if [[ -z "$path" ]]; then
 fi
 # A path in the state root's own layout (<state root>/device.lock or <state root>/<dir>/device.lock,
 # as --path, --state-dir or ORCHESTRATE_DEVICE_LOCK_DIR may name it) still has the host claim in
-# <state root>/host-claim.lock, so a caller naming a repo's file sees the host claim (#626).
+# <state root>/host-claim.lock, so a caller naming a repo's file sees the host claim (#626), even
+# a repo dir not created yet (its parent is resolved instead; nothing is created, #727).
 if [[ -z "$hpath" && "${path##*/}" == device.lock ]]; then
   d=$(orch_state_root)
-  if [[ -d "$d" && -d "${path%/*}" ]]; then
-    rp=$(cd -P "$d" && pwd) pp=$(cd -P "${path%/*}" && pwd)
-    if [[ "$pp" == "$rp" || "${pp%/*}" == "$rp" ]]; then hpath="${d%/}/host-claim.lock"; fi
+  pd=${path%/*}
+  if [[ -d "$d" ]]; then
+    rp=$(cd -P "$d" && pwd) pp=""
+    if [[ -d "$pd" ]]; then
+      pp=$(cd -P "$pd" && pwd)
+    elif [[ "$pd" == */* && -d "${pd%/*}" && "${pd##*/}" != . && "${pd##*/}" != .. && -n "${pd##*/}" ]]; then
+      pp=$(cd -P "${pd%/*}" && pwd)/${pd##*/}
+    fi
+    if [[ -n "$pp" && ( "$pp" == "$rp" || "${pp%/*}" == "$rp" ) ]]; then hpath="${d%/}/host-claim.lock"; fi
   fi
 fi
 [[ -n "$hpath" ]] || hpath=$path
@@ -512,15 +519,27 @@ sync_marker() {
   rm -f "$tmp" 9>&- 2>/dev/null || true
 }
 # drop_copies T (split, under the guard, the host claim T just released): remove the copies of it
-# that runs in other repos left in their <path> (this one's goes in sync_marker), while each still
-# reads as judged.
+# that runs in other repos left in their <path> (this one's goes in sync_marker). The host flock
+# keeps this copy's runs there out, not an older copy's, which takes only that repo's
+# <path>.guard: so each copy is judged and removed holding that guard too (one mkdir, no wait),
+# with this run's pid and start in it as take_guard writes them, and an older copy's new lock in
+# place of a dead claimant's copy is never removed (#727). A busy guard leaves the copy for that
+# repo's next guarded run, status or check.
 drop_copies() {
-  local f d=${hpath%/*}
+  local f g d=${hpath%/*}
   [[ -n "$1" ]] || return 0
   for f in "$d"/device.lock "$d"/*/device.lock; do
     [[ -e "$f" && "$f" != "$path" ]] || continue
     lk=$f
-    if read_lock && [[ "$h_copy" == yes && "$h_token" == "$1" ]] && lock_unchanged; then rm -f "$f" 9>&-; fi
+    read_lock && [[ "$h_copy" == yes && "$h_token" == "$1" ]] || continue
+    g=$f.guard
+    mkdir "$g" 9>&- 2>/dev/null || continue
+    if { printf '%s\n' "$mystart" >"$g/start" && printf '%s\n' "$$" >"$g/pid"; } 2>/dev/null &&
+      read_lock && [[ "$h_copy" == yes && "$h_token" == "$1" ]]; then
+      rm -f "$f" 9>&-
+    fi
+    rm -f "$g/pid" "$g/start" 9>&-
+    rmdir "$g" 9>&- 2>/dev/null || true
   done
 }
 # stale_marker: 0 when <path> holds a stand-in that is not the one wanted (the device locks or
