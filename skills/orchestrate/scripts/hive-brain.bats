@@ -61,6 +61,21 @@ EOF
   [[ "$output" == *"Local rule A"* && "$output" != *"Global rule B"* ]]
 }
 
+@test "a name linked to a campaign dir (#667) is rendered and counted once, and --repo by it still works" {
+  learn kaeawc__simee 2026-11-08-global-t "T1" global
+  learn kaeawc__simee 2026-11-08-local-t "L1" repo
+  ln -s kaeawc__simee "$ORCHESTRATE_STATE_DIR/auto-mobile-oss__simee"
+  run H render
+  [ "$status" -eq 0 ]
+  [ "$(grep -c '^### T1$' <<<"$output")" = 1 ]
+  [ "$(grep -c '^### L1$' <<<"$output")" = 1 ]
+  [[ "$output" == *"_From kaeawc/simee._"* && "$output" != *auto-mobile-oss* ]]
+  run H status
+  [[ "$output" == *"learnings=2"* ]]
+  run H render --repo auto-mobile-oss/simee
+  [ "$(grep -c '^### L1$' <<<"$output")" = 1 ]
+}
+
 @test "render refuses a learning that looks like a credential" {
   learn o__a 2026-11-08-leak "Leaky" repo "Use ghp_abcdefghijklmnopqrstuvwxyz0123456789 to push."
   run H render
