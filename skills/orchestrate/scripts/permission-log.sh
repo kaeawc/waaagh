@@ -54,7 +54,7 @@ ro_shapes=" ls pwd cat head tail wc grep which stat du df diff cmp date whoami u
 ro_shapes=${ro_shapes//$'\n'/ }
 
 # Read-only shapes whose rule also permits writing a file; suggest says so on the rule's line.
-output_shapes=" git_diff git_log git_show "
+output_shapes=" git_diff git_log git_show git_blame git_shortlog "
 
 # Never suggested, whatever ro_shapes says: each would allow running anything.
 never=" bash sh zsh dash fish ksh csh tcsh python python3 node deno ruby perl php lua osascript awk
@@ -385,6 +385,8 @@ suggest() {
     is_never "$shape" && continue
     if [[ "$output_shapes" == *" $(key "$shape") "* ]]; then
       printf '%s\tBash(%s:*)\t# also permits --output=FILE, which writes a file\n' "$count" "$shape"
+    elif [[ "$shape" == "gh "* ]]; then
+      printf '%s\tBash(%s:*)\t# also permits --web, which opens a browser, and -R for any repository\n' "$count" "$shape"
     else
       printf '%s\tBash(%s:*)\n' "$count" "$shape"
     fi

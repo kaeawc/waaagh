@@ -319,7 +319,7 @@ EOF
 @test "suggest: never a shape whose read-only use has a flag that runs a command or writes a file; git diff, log and show warn" {
   mkdir -p "${LOG%/*}"
   for s in rg tree file "jj status" "jj log" "jj diff" "jj show" "kubectl get" "kubectl describe" "kubectl logs" "cargo tree" \
-    "git diff" "git log" "git show" "git status"; do
+    "git diff" "git log" "git show" "git blame" "git shortlog" "git status" "gh pr view"; do
     printf '2025-12-13T00:00:00Z\tBash\t%s\n' "$s"
   done >"$LOG"
   run "$S" suggest
@@ -327,11 +327,12 @@ EOF
   for bad in rg tree file jj kubectl "cargo tree"; do
     if [[ "$output" == *"($bad"* ]]; then echo "suggested: $bad"; false; fi
   done
-  for s in diff log show; do
+  for s in diff log show blame shortlog; do
     [[ "$output" == *$'1\tBash(git '"$s"$':*)\t# also permits --output=FILE, which writes a file'* ]]
   done
   [[ "$output" == *$'1\tBash(git status:*)\n'* || "$output" == *$'1\tBash(git status:*)' ]]
   [[ "$output" != *"git status:*)"$'\t'* ]]
+  [[ "$output" == *$'1\tBash(gh pr view:*)\t# also permits --web, which opens a browser, and -R for any repository'* ]]
 }
 
 @test "no log yet: report and suggest say so with no rows" {
