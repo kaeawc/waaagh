@@ -65,16 +65,14 @@ paths = [
 
 # The job `scripts` of test.yml: the plugin's bats suites, ShellCheck, the manifests and the spectra
 # contract. Besides the plugin's own files, the suites read README.md, two docs, the settings,
-# .mcp.json, the plugin manifests and some workflows; its first step runs the planner.
+# .mcp.json, the plugin manifests, .gitattributes and every workflow (lint-workflow.bats checks the
+# pins of each); its first step runs the planner.
 [check.scripts]
 paths = [
     ".claude-plugin/**",
     ".claude/**",
-    ".github/workflows/app-broker.yml",
-    ".github/workflows/coverage.yml",
-    ".github/workflows/lint.yml",
-    ".github/workflows/release-tag.yml",
-    ".github/workflows/test.yml",
+    ".gitattributes",
+    ".github/workflows/*.yml",
     ".local/**",
     ".mcp.json",
     "README.md",
