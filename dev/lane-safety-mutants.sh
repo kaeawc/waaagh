@@ -3,8 +3,9 @@
 # refusal in a copy of the hook, the gate runs against the copy, and a mutant the gate still passes
 # (a survivor) is a refusal no test pins down. The real file is never edited.
 #
-# Sites: every call of deny, ask, lane_deny or glob_refuse followed by a quoted or $ argument, on a
-# line that is not a comment (the regex in sites() below). A site's id is the function it is in and
+# Sites: every call of deny, ask, lane_deny or glob_refuse followed by a quoted or $ argument, or by
+# a rule id (#638: a hyphenated lowercase word, `deny ls-x "msg"`) and then one, on a line that is not
+# a comment (the regex in sites() below). Mutations replace only the function's name: the id stays. A site's id is the function it is in and
 # its ordinal there (check_delete.3; "main" outside any function), so ids survive edits elsewhere in
 # the file. Mutations per site:
 #   drop    the call becomes `:`, so the refusal is never recorded (deny or ask turns into allow)
@@ -107,7 +108,7 @@ sites() {
       elsif ($l =~ /^\}/) { $fn = "main"; next }
       if ($l !~ /^\s*#/) {
         (my $txt = $l) =~ s/^\s+//; $txt =~ s/\t/ /g; $txt = substr($txt, 0, 100);
-        while ($l =~ /(?<![^\s;&|({)])(deny|ask|lane_deny|glob_refuse)(?= +["\$])/g) {
+        while ($l =~ /(?<![^\s;&|({)])(deny|ask|lane_deny|glob_refuse)(?= +(?:[a-z][a-z0-9]*(?:-[a-z0-9]+)+ +)?["\$])/g) {
           my ($w, $c) = ($1, $-[1]); my $id = "$fn." . ++$k{$fn};
           print join("\t", "$id:drop", $ln, $c, "drop", $w, "$w dropped (allow): $txt"), "\n";
           print join("\t", "$id:weaken", $ln, $c, "weaken", $w, "$w made ask: $txt"), "\n" if $w ne "ask" && $w ne "glob_refuse";
