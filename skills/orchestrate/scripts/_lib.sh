@@ -168,11 +168,97 @@ orch_advisory_checks() {
 orch_state_dir() { local _orch_sd; orch_state_dir_into _orch_sd "$1"; echo "$_orch_sd"; }
 # orch_state_dir_into VAR OWNER/REPO: VAR=$(orch_state_dir OWNER/REPO) with no subshell. Like it, a
 # failed mkdir is reported on stderr and is not an error.
+# One dir per repository, not per name (#667): a transferred or renamed repository answers to two
+# names, and each name would otherwise split the campaign. A dir may hold `repo-id` (the GitHub
+# repository id). An existing dir is returned with no gh call; a name linked to another dir
+# (OLD__NAME, a relative symlink in the state root) returns the dir it links to. Only when a new
+# dir would be made, and the state root already holds another OWNER__REPO dir, is the id read once
+# (gh-read.sh, `gh api repos/OWNER/REPO`); a sibling without `repo-id` whose REPO part is the same
+# (a transfer) has its id read and pinned too. A sibling with that id is used: the new name becomes
+# a symlink to it and one line on stderr says so. Otherwise the dir is made and the id pinned. A
+# failed lookup (offline, auth, rate limit) makes the dir as before, with no `repo-id`. A dir made
+# without one is pinned later by orch_default_branch, from the answer it reads anyway. Two dirs
+# with one id are reported once on stderr (marker <state root>/.repo-id-dup-<id>).
 orch_state_dir_into() {
-  local _orch_sdr
+  local _orch_sdr _orch_sdn _orch_sdl
   orch_state_root_into _orch_sdr
-  printf -v "$1" '%s' "$_orch_sdr/${2//\//__}"
-  if [[ ! -d "$_orch_sdr/${2//\//__}" ]]; then mkdir -p "$_orch_sdr/${2//\//__}" || true; fi
+  _orch_sdn=${2//\//__}
+  if [[ -d "$_orch_sdr/$_orch_sdn" ]]; then
+    if [[ -L "$_orch_sdr/$_orch_sdn" ]] && _orch_sdl=$(readlink "$_orch_sdr/$_orch_sdn") && [[ "$_orch_sdl" != */* ]]; then
+      _orch_sdn=$_orch_sdl
+    fi
+    printf -v "$1" '%s' "$_orch_sdr/$_orch_sdn"
+    return 0
+  fi
+  _orch_state_dir_create "$1" "$_orch_sdr" "$_orch_sdn" "$2"
+}
+# _orch_state_dir_create VAR ROOT NAME OWNER/REPO: orch_state_dir_into's path for a dir that is not there yet.
+_orch_state_dir_create() {
+  local _orch_root=$2 _orch_name=$3 _orch_slug=$4 _orch_id="" _orch_d _orch_b _orch_sid _orch_hit="" _orch_hits=0 _orch_any=no
+  if [[ "$_orch_slug" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+    for _orch_d in "$_orch_root"/*__*; do
+      if [[ -d "$_orch_d" && ! -L "$_orch_d" ]]; then _orch_any=yes; break; fi
+    done
+  fi
+  if [[ "$_orch_any" == yes ]] && _orch_id=$(_orch_repo_id_lookup "$_orch_slug"); then
+    for _orch_d in "$_orch_root"/*__*; do
+      [[ -d "$_orch_d" && ! -L "$_orch_d" ]] || continue
+      _orch_b=${_orch_d##*/} _orch_sid=""
+      read -r _orch_sid 2>/dev/null <"$_orch_d/repo-id" || true
+      if [[ -z "$_orch_sid" && "${_orch_b#*__}" == "${_orch_slug#*/}" ]] &&
+        _orch_sid=$(_orch_repo_id_lookup "${_orch_b%%__*}/${_orch_b#*__}"); then
+        _orch_repo_id_pin "$_orch_root" "$_orch_d" "$_orch_sid"
+      fi
+      if [[ "$_orch_sid" == "$_orch_id" ]]; then
+        _orch_hits=$((_orch_hits + 1))
+        [[ -n "$_orch_hit" ]] || _orch_hit=$_orch_b
+      fi
+    done
+    ((_orch_hits < 2)) || _orch_repo_id_dup_warn "$_orch_root" "$_orch_id"
+    if [[ -n "$_orch_hit" ]] && ln -s "$_orch_hit" "$_orch_root/$_orch_name" 2>/dev/null; then
+      echo "orch_state_dir: $_orch_slug is repository $_orch_id, whose campaign state is in $_orch_root/$_orch_hit: using it ($_orch_name links there)" >&2
+      printf -v "$1" '%s' "$_orch_root/$_orch_hit"
+      return 0
+    fi
+  fi
+  if [[ -d "$_orch_root/$_orch_name" ]]; then orch_state_dir_into "$1" "$_orch_slug"; return 0; fi   # made meanwhile
+  printf -v "$1" '%s' "$_orch_root/$_orch_name"
+  mkdir -p "$_orch_root/$_orch_name" || return 0
+  [[ -z "$_orch_id" ]] || _orch_repo_id_pin "$_orch_root" "$_orch_root/$_orch_name" "$_orch_id"
+}
+# _orch_repo_id_lookup OWNER/REPO -> the repository id (one bounded gh-read.sh call); 1 when unknown.
+_orch_repo_id_lookup() {
+  local _orch_i
+  _orch_i=$(orch_run gh-read.sh --tries 2 --budget 15 --timeout 10 -- api "repos/$1" --jq .id 2>/dev/null) || return 1
+  [[ "$_orch_i" =~ ^[0-9]+$ ]] || return 1
+  echo "$_orch_i"
+}
+# _orch_repo_id_pin ROOT DIR ID: write DIR/repo-id (unless it is there) and report, once, another dir with ID.
+_orch_repo_id_pin() {
+  local _orch_d _orch_sid
+  [[ "$3" =~ ^[0-9]+$ && ! -s "$2/repo-id" ]] || return 0
+  if printf '%s\n' "$3" >"$2/repo-id.tmp.$$" 2>/dev/null; then
+    mv "$2/repo-id.tmp.$$" "$2/repo-id" 2>/dev/null || rm -f "$2/repo-id.tmp.$$"
+  fi
+  for _orch_d in "$1"/*__*; do
+    [[ -d "$_orch_d" && ! -L "$_orch_d" && "${_orch_d##*/}" != "${2##*/}" ]] || continue
+    _orch_sid=""
+    read -r _orch_sid 2>/dev/null <"$_orch_d/repo-id" || true
+    if [[ "$_orch_sid" == "$3" ]]; then _orch_repo_id_dup_warn "$1" "$3"; return 0; fi
+  done
+}
+# _orch_repo_id_dup_warn ROOT ID: say once (marker ROOT/.repo-id-dup-ID) which dirs share repository ID.
+_orch_repo_id_dup_warn() {
+  local _orch_d _orch_sid _orch_names=""
+  [[ ! -e "$1/.repo-id-dup-$2" ]] || return 0
+  for _orch_d in "$1"/*__*; do
+    [[ -d "$_orch_d" && ! -L "$_orch_d" ]] || continue
+    _orch_sid=""
+    read -r _orch_sid 2>/dev/null <"$_orch_d/repo-id" || true
+    [[ "$_orch_sid" != "$2" ]] || _orch_names+=" ${_orch_d##*/}"
+  done
+  echo "orch_state_dir: repository $2 has more than one campaign state dir in $1:$_orch_names; merge them into one and link the other name to it" >&2
+  : >"$1/.repo-id-dup-$2" 2>/dev/null || true
 }
 
 # orch_git_net GIT-ARGS...: `git GIT-ARGS` for a network operation (fetch, push, pull, ls-remote)
@@ -363,9 +449,10 @@ orch_gh_refused() {
 # cached in <state dir>/<owner>__<repo>/.default-branch (one line: written-at epoch, host, branch) and
 # reused for ORCHESTRATE_DEFAULT_BRANCH_TTL seconds (default 3600; 0 or non-numeric = always ask)
 # while the host (GH_HOST, default github.com) matches. The state dir is only read, never created,
-# for a hit; an empty or null answer is never cached; a failed write is not an error (#518).
+# for a hit; an empty or null answer is never cached; a failed write is not an error (#518). The
+# same answer's id pins an existing state dir that has no `repo-id` yet (orch_state_dir_into, #667).
 orch_default_branch() {
-  local root host="${GH_HOST:-github.com}" ttl="${ORCHESTRATE_DEFAULT_BRANCH_TTL:-3600}" now t h b branch
+  local root host="${GH_HOST:-github.com}" ttl="${ORCHESTRATE_DEFAULT_BRANCH_TTL:-3600}" now t h b branch id=""
   orch_state_root_into root
   local dir="$root/${1//\//__}"
   local cache="$dir/.default-branch"
@@ -375,11 +462,13 @@ orch_default_branch() {
     echo "$b"
     return
   fi
-  branch=$(gh api "repos/$1" | jq -r .default_branch) || return
+  branch=$(gh api "repos/$1" | jq -r '.default_branch, (.id // "" | tostring)') || return
+  if [[ "$branch" == *$'\n'* ]]; then id=${branch#*$'\n'} branch=${branch%%$'\n'*}; fi
   if [[ "$ttl" =~ ^[0-9]+$ && "$ttl" != 0 && -n "$branch" && "$branch" != null ]] &&
     mkdir -p "$dir" 2>/dev/null && printf '%s %s %s\n' "$now" "$host" "$branch" >"$cache.tmp.$$" 2>/dev/null; then
     mv "$cache.tmp.$$" "$cache" 2>/dev/null || rm -f "$cache.tmp.$$"
   fi
+  [[ ! -d "$dir" || -L "$dir" || -z "$id" ]] || _orch_repo_id_pin "$root" "$dir" "$id"
   echo "$branch"
 }
 
