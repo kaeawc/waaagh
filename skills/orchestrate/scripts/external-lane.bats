@@ -21,6 +21,11 @@ STUB
   export PATH="$BATS_TEST_TMPDIR/bin:$PATH"
 }
 
+# A test that failed while a reserve waited on its gate ($T/go): let it go, so nothing outlives it.
+teardown() {
+  if [ -p "$BATS_TEST_TMPDIR/go" ] && [ -e "$BATS_TEST_TMPDIR/blocked" ]; then echo go >"$BATS_TEST_TMPDIR/go"; fi
+}
+
 ext() { "$SCRIPTS/external-lane.sh" "$@" --repo o/r; }
 reserve() { ext reserve --issues "$1" --branch "work/${1%%,*}-x" "${@:2}"; }
 
@@ -187,6 +192,97 @@ reserve() { ext reserve --issues "$1" --branch "work/${1%%,*}-x" "${@:2}"; }
   [ "$(grep -c $'^ext:pending-7\t.*\tactive$' "$STATE/lanes.tsv")" -eq 1 ]
   run ext reconcile --live "$BATS_TEST_TMPDIR/live" --ttl 0
   [ "$status" -eq 2 ]
+}
+
+@test "reconcile --apply waits for a reserve holding the dispatch lock, then sees its fresh row (#738)" {
+  local T="$BATS_TEST_TMPDIR" rpid cpid
+  reserve 7
+  printf 'conv-z\n' >"$T/live"
+  mkfifo "$T/entered" "$T/go"
+  # The first open-PR read (inside the reserve's claim, under the dispatch lock) waits for "go".
+  cat >"$T/bin/gh" <<STUB
+#!/usr/bin/env bash
+if [ -p "$T/go" ]; then
+  echo in >"$T/entered"
+  read -r _ <"$T/go"
+  rm -f "$T/go"
+fi
+echo '[]'
+STUB
+  ORCHESTRATE_NOW=1800007201 "$SCRIPTS/external-lane.sh" reserve --issues 7 --branch work/7-x --repo o/r \
+    >"$T/reserve.out" 2>&1 3>&- &
+  rpid=$!
+  read -r _ <"$T/entered"
+  touch "$T/blocked"
+  # The reserve has ended the expired row and not yet claimed the issue again.
+  ORCHESTRATE_EXTERNAL_LOCK_WAIT=0 ORCHESTRATE_NOW=1800007201 run ext reconcile --live "$T/live" --apply
+  [ "$status" -eq 4 ]
+  [[ "$output" == *"the dispatch lock ($STATE/external-dispatch) is held; try again" ]]
+  ORCHESTRATE_NOW=1800007201 "$SCRIPTS/external-lane.sh" reconcile --live "$T/live" --apply --repo o/r \
+    >"$T/reconcile.out" 2>&1 3>&- &
+  cpid=$!
+  echo go >"$T/go"
+  wait "$rpid"
+  wait "$cpid"
+  [ "$(cat "$T/reconcile.out")" = $'unknown: conv-z\npending: issue 7 reserved 2027-01-15T10:00:01Z' ]
+  [ "$(cut -f1,6 "$STATE/lanes.tsv")" = $'ext:pending-7\tabandoned\next:pending-7\tactive' ]
+}
+
+@test "reserve logs the dispatch before it claims, and takes the line back when the claim fails (#738)" {
+  local T="$BATS_TEST_TMPDIR"
+  # The open-PR read runs inside the claim: copy the dispatch log as it stands then.
+  cat >"$T/bin/gh" <<STUB
+#!/usr/bin/env bash
+cat "$STATE/external-dispatch.log" >"$T/log-at-claim"
+if [ -f "$T/gh-fails" ]; then exit 1; fi
+echo '[]'
+STUB
+  reserve 7 --agent bot --cap 1
+  [ "$(cat "$T/log-at-claim")" = $'1800000000\tbot\t7' ]
+  # A reserve killed during that claim leaves the row and its counted dispatch.
+  run reserve 8 --agent bot --cap 1
+  [ "$status" -eq 5 ]
+  run reserve 7 --agent other
+  [ "$status" -eq 3 ]
+  [ "$(cat "$T/log-at-claim")" = $'1800000000\tbot\t7\n1800000000\tother\t7' ]
+  [ "$(cat "$STATE/external-dispatch.log")" = $'1800000000\tbot\t7' ]
+  touch "$T/gh-fails"
+  run reserve 9 --agent other
+  [ "$status" -eq 4 ]
+  [ "$(cat "$STATE/external-dispatch.log")" = $'1800000000\tbot\t7' ]
+}
+
+@test "a pending row with no logged dispatch (an older reserve killed before its log line) is expired (#738)" {
+  printf 'ext:pending-7\twork/7-x\t7\t\texternal:bot\tactive\n' >"$STATE/lanes.tsv"
+  printf 'conv-z\n' >"$BATS_TEST_TMPDIR/live"
+  run ext reconcile --live "$BATS_TEST_TMPDIR/live"
+  [ "$status" -eq 0 ]
+  [ "$output" = $'unknown: conv-z\nexpired: issue 7 reserved -' ]
+  run ext reconcile --live "$BATS_TEST_TMPDIR/live" --apply
+  [ "$status" -eq 0 ]
+  [ "$(cut -f6 "$STATE/lanes.tsv")" = abandoned ]
+  printf 'ext:pending-8\twork/8-x\t8\t\texternal:bot\tactive\n' >>"$STATE/lanes.tsv"
+  run --separate-stderr reserve 8
+  [ "$status" -eq 0 ]
+  [ "$stderr" = "expired: issue 8 reserved -; ending ext:pending-8" ]
+}
+
+@test "reconcile --apply says so when a lane ended between its read and its end (#738)" {
+  local T="$BATS_TEST_TMPDIR"
+  reserve 1
+  ext bind --issues 1 --session conv-a
+  reserve 2
+  ext bind --issues 2 --session conv-b
+  # A copy whose lane-claim.sh ends the row itself just before every set, as a release would.
+  mkdir "$T/s"
+  cp "$SCRIPTS"/*.sh "$T/s/"
+  printf '#!/usr/bin/env bash\nif [ "$1" = set ]; then "%s/lane-claim.sh" "$@" >/dev/null; fi\nexec "%s/lane-claim.sh" "$@"\n' \
+    "$SCRIPTS" "$SCRIPTS" >"$T/s/lane-claim.sh"
+  printf 'conv-a\n' >"$T/live"
+  run "$T/s/external-lane.sh" reconcile --live "$T/live" --apply --repo o/r
+  [ "$status" -eq 0 ]
+  [ "$output" = $'dead: conv-b issues 2\nno active lane ext:conv-b (ended since reconcile read it; skipped)' ]
+  [ "$(cut -f6 "$STATE/lanes.tsv")" = $'active\nabandoned' ]
 }
 
 @test "release with only an ended reservation reports no active lane; an ended bound row keeps its status" {

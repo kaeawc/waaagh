@@ -32,6 +32,10 @@ requested titles survived a single request but not a batch, and lanes keyed by n
    default (`--ttl SECONDS` or `ORCHESTRATE_EXTERNAL_PENDING_TTL`), counts from its logged dispatch
    and is treated as abandoned: `reserve` on its issue ends it first and claims the issue again,
    and `reconcile` reports it `expired:` (`--apply` ends it). Bind a session within the TTL.
+   `reserve` logs the dispatch before it claims the issue (and takes the line back if the claim is
+   refused), so a reserve killed mid-claim still counts against the cap and still expires. A
+   reservation with no logged dispatch, left by an older copy that logged after claiming, has no
+   time to count from and reads `expired: ... reserved -` at once.
 
 `external-lane.sh list` shows the active external lanes and the reservations not yet bound.
 
@@ -104,7 +108,10 @@ the pending TTL (`--apply` ends it).
 frees its issue for a duplicate dispatch while its session still works. So `--apply` needs a complete
 membership read. It is refused (exit 3, nothing ended) when the file lists no session while bound
 lanes exist, and when it would end more than half of the bound lanes; after checking the list, `--force`
-allows the second.
+allows the second. `--apply` reads and ends under the dispatch lock `reserve` holds, so it never
+ends the fresh reservation of a `reserve` that is replacing an expired one (exit 4 while the lock
+stays busy). A lane that ended between its read and its end (released or bound meanwhile) prints
+`no active lane ... (ended since reconcile read it; skipped)` and is not an error.
 
 With that many lanes the unowned issues run out. Before filling, run
 `"$SCRIPTS/external-lane.sh" pool --free K --live FILE`, K being the count of
