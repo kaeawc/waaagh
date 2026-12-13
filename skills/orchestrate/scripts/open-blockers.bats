@@ -213,12 +213,14 @@ JSON
   issue 92 open $'No longer blocked by issues #85 and #86'
   issue 93 open 'Blocked by #85'
   issue 94 open 'Blocked by issue #85'
-  issue 85 open; issue 86 open
-  run ob 90 91 92 93 94
+  issue 95 open 'Blocked by #3; no longer blocked by issue #85'   # the old strip counted #85 here
+  issue 85 open; issue 86 open; issue 3 open
+  run ob 90 91 92 93 94 95
   [ "$status" -eq 3 ]
   [ "${lines[0]}" = "90 clear" ]
   [ "${lines[1]}" = "91 clear" ]
   [ "${lines[2]}" = "92 clear" ]
   [ "${lines[3]}" = "93 BLOCKED by #85" ]
   [ "${lines[4]}" = "94 BLOCKED by #85" ]
+  [ "${lines[5]}" = "95 BLOCKED by #3" ]
 }

@@ -252,9 +252,11 @@ JSON
 
 @test "set over REST fails the read when a comments page is empty or not JSON, and does not loop" {
   export ORCHESTRATE_GH_API=rest
+  # timeout is coreutils: on a Mac without it, gtimeout, else no cap (a hang shows as a stuck run)
+  to=$(command -v timeout || command -v gtimeout || true)
   for body in "" "not json"; do
     printf '%s' "$body" >"$FX/page1"
-    run timeout 30 "$SCRIPTS/issue-route.sh" set --issue 7 --route cloud-ready --repo o/r
+    run ${to:+"$to" 30} "$SCRIPTS/issue-route.sh" set --issue 7 --route cloud-ready --repo o/r
     [ "$status" -eq 9 ]   # the read failed (rest_view returned 1): unverified, not a hang
     [ "$output" = "unverified: issue 7 could not be read" ]
   done
