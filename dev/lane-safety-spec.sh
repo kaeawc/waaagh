@@ -84,13 +84,24 @@ trap 'rm -rf "$work"' EXIT
 # spans DOC: line<TAB>span for every code span (CommonMark: a run of N backticks up to the next run
 # of exactly N; a newline inside, with the indent after it, is one blank; one blank is stripped from
 # each end of a span that has one at both), `\|` read as `|`, kept when it holds a blank and does
-# not start with `-`.
+# not start with `-`. A fenced block (``` or ~~~) is skipped: it is a snippet, not an example.
 spans() {
   perl -e '
     local $/; my $t = <>; my $n = length $t; my $i = 0; my $line = 1;
     while ($i < $n) {
       my $c = substr($t, $i, 1);
       if ($c eq "\n") { $line++; $i++; next }
+      if (($i == 0 || substr($t, $i - 1, 1) eq "\n") && substr($t, $i) =~ /^( {0,3})((`{3,})[^`\n]*|(~{3,})[^\n]*)\n/) {
+        # A fenced block (``` or ~~~ up to its closing fence) is a snippet, not an example: skipped.
+        my ($mark, $fl, $got) = (defined $3 ? "`" : "~", length(defined $3 ? $3 : $4), length $&);
+        $i += $got; $line++;
+        while ($i < $n) {
+          my $eol = index($t, "\n", $i); $eol = $n if $eol < 0; my $ln = substr($t, $i, $eol - $i);
+          $i = $eol + 1; $line++ if $eol < $n;
+          last if $ln =~ /^ {0,3}\Q$mark\E{$fl,}[ \t]*$/;
+        }
+        next;
+      }
       if ($c eq "\\" && substr($t, $i + 1, 1) eq "`") { $i += 2; next }
       if ($c ne "`") { $i++; next }
       my ($run) = substr($t, $i) =~ /^(`+)/; my $k = length $run; my $j = $i + $k; my $end = -1;
@@ -139,7 +150,7 @@ done <"$work/rows"
 # listed as `@<line> <span>`, which exempts it on that line only.
 cover() {
   perl -e '
-    my ($mode, $spansf, $rowsf, $fragsf, $corpusf) = @ARGV;
+    my ($mode, $spansf, $rowsf, $fragsf, $corpusf, $fragfile) = @ARGV;
     sub pat { my $s = shift; join ".*", map { quotemeta } split /\.\.\.|\x{2026}|\xe2\x80\xa6/, $s, -1 }
     my (@spans, %frag, %fragat, @rows);
     open my $fh, "<", $fragsf or die;
@@ -151,16 +162,36 @@ cover() {
     my ($bad, %move) = (0);
     for my $r (@rows) {
       my ($n, $cmd, $l) = @$r[0, 1, 5];
-      next if grep { $_->[0] == $l && anchors($_, $cmd) } @spans;
+      my $cov = grep { $_->[0] == $l && anchors($_, $cmd) } @spans;
       my %u; my @at = sort { abs($a - $l) <=> abs($b - $l) || $a <=> $b } grep { !$u{$_}++ } map { $_->[0] } grep { anchors($_, $cmd) } @spans;
-      if ($mode eq "fix") { $move{$n} = $at[0] if @at; next }
+      if ($mode eq "fix") {
+        # A span equal to the cmd (no more, no less) is the row`s example: `xargs rm -r` stays off the
+        # line of `xargs rm`, which it holds as a substring. Nearest such line first, the later on a tie
+        # (an insertion moves lines down); a line this far off only when none anchors the row here.
+        my (%e, @ex); for my $sp (@spans) { next if isfrag($sp) || $cmd !~ /^$sp->[2]$/s || $e{$sp->[0]}++; push @ex, $sp->[0] }
+        next if $e{$l};
+        @ex = sort { abs($a - $l) <=> abs($b - $l) || $b <=> $a } @ex;
+        if (@ex && (!$cov || abs($ex[0] - $l) <= 5)) { $move{$n} = $ex[0]; next }
+        $move{$n} = $at[0] if !$cov && @at; next;
+      }
+      next if $cov;
       print "corpus.tsv:$n: spec:$l holds no span of the row`s command `$cmd`" . (@at ? " (it is on line " . join(", ", sort { $a <=> $b } @at) . " now; --fix-lines moves it)" : " (the example is gone from the doc)") . "\n"; $bad++;
     }
     if ($mode eq "fix") {
       open $fh, "<", $corpusf or die; my @lines = <$fh>; close $fh;
       for my $n (keys %move) { $lines[$n - 1] =~ s/\tspec:\d+(\r?\n?)$/\tspec:$move{$n}$1/ }
       open $fh, ">", $corpusf or die; print $fh @lines; close $fh;
-      printf STDERR "lane-safety-spec: moved %d rows\n", scalar keys %move; exit 0;
+      # An `@<line> <span>` fragment follows its span the same way: to the nearest line (the later on a
+      # tie) holding the span, when none holds it on its line now.
+      open $fh, "<", $fragfile or die; my @fl = <$fh>; close $fh; my $fm = 0;
+      for my $x (@fl) {
+        next unless $x =~ /^@(\d+) (.*?)(\r?\n?)$/; my ($fl, $fs, $eol) = ($1, $2, $3);
+        my %h; my @c = grep { !$h{$_}++ } map { $_->[0] } grep { $_->[1] eq $fs } @spans;
+        next if $h{$fl} || !@c; @c = sort { abs($a - $fl) <=> abs($b - $fl) || $b <=> $a } @c;
+        $x = "\@$c[0] $fs$eol"; $fm++;
+      }
+      if ($fm) { open $fh, ">", $fragfile or die; print $fh @fl; close $fh }
+      printf STDERR "lane-safety-spec: moved %d rows, %d fragments\n", scalar keys %move, $fm; exit 0;
     }
     for my $sp (@spans) {
       my ($l, $s, $re) = @$sp; next if isfrag($sp);
@@ -171,8 +202,9 @@ cover() {
   ' "$@"
 }
 if [[ -n "$fix" ]]; then
-  cover fix "$work/spans" "$work/rows" "$work/frags" "$corpus"
+  cover fix "$work/spans" "$work/rows" "$work/frags" "$corpus" "$fragments"
   rows
+  grep -v '^#' "$fragments" | grep -v '^[[:space:]]*$' >"$work/frags" || true
 fi
 cover check "$work/spans" "$work/rows" "$work/frags" || findings=$((findings + $?))
 

@@ -235,3 +235,40 @@ A new line.' "$T/doc.md"
   lint_one
   [ "$status" -eq 0 ]
 }
+
+@test "--fix-lines on the real contract after an inserted line: 0 findings, xargs rm -r stays off the xargs rm line, @ fragments move" {
+  D=$ROOT/skills/orchestrate/lane-safety.md
+  C=$ROOT/testdata/lane-safety
+  cp "$D" "$T/real.md"
+  cp "$C/corpus.tsv" "$T/real.tsv"
+  cp "$C/spec-fragments.txt" "$T/real-frags"
+  sed -i.bak '10a\
+A new line.' "$T/real.md"
+  run "$LINT" --doc "$T/real.md" --corpus "$T/real.tsv" --fragments "$T/real-frags" --known "$C/spec-known.tsv" --no-judge
+  [ "$status" -eq 1 ]
+  run "$LINT" --doc "$T/real.md" --corpus "$T/real.tsv" --fragments "$T/real-frags" --known "$C/spec-known.tsv" --fix-lines --no-judge
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"1 fragments"* ]]
+  run "$LINT" --doc "$T/real.md" --corpus "$T/real.tsv" --fragments "$T/real-frags" --known "$C/spec-known.tsv" --no-judge
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"0 findings"* ]]
+  # every line of the doc moved by one: each row's source and each @ fragment, the pair included
+  r=$(awk -F'\t' '$1 == "xargs rm -r" && $2 == "lane" { sub(/spec:/, "", $5); print $5 }' "$C/corpus.tsv")
+  x=$(awk -F'\t' '$1 == "xargs rm" && $2 == "lane" { sub(/spec:/, "", $5); print $5 }' "$C/corpus.tsv")
+  f=$(awk '/^@[0-9]+ xargs rm$/ { sub(/^@/, ""); print $1 }' "$C/spec-fragments.txt")
+  grep -q $'^xargs rm -r\tlane\tdeny\txargs-rm-r\tspec:'$((r + 1))'$' "$T/real.tsv"
+  grep -q $'^xargs rm\tlane\tdeny\txargs-rm\tspec:'$((x + 1))'$' "$T/real.tsv"
+  grep -q "^@$((f + 1)) xargs rm\$" "$T/real-frags"
+}
+
+@test "a fenced block is a snippet: no span of it needs a row, and the line count goes on after it" {
+  printf 'Intro `rm -rf ~` is denied.\n```sh\nawk -F x y | sort\n```\nAfter `rm -rf ../x` is denied.\n~~~\n`kill 1 2`\n~~~\n' >"$T/fence.md"
+  printf 'rm -rf ~\tmain\tdeny\trm\tspec:1\nrm -rf ../x\tlane\tdeny\trm\tspec:5\n' >"$T/fence.tsv"
+  run "$LINT" --doc "$T/fence.md" --corpus "$T/fence.tsv" --fragments "$T/frags" --known "$T/known.tsv" --no-judge
+  [ "$status" -eq 0 ]
+  run "$LINT" --doc "$T/fence.md" --list
+  [ "$status" -eq 0 ]
+  [[ "$output" == *$'5\trm -rf ../x'* ]]
+  [[ "$output" != *awk* ]]
+  [[ "$output" != *'kill 1'* ]]
+}

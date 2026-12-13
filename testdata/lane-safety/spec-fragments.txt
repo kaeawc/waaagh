@@ -160,4 +160,3 @@ X=lit; CMD "$X"
 CMD lit
 shfmt --to-json
 <state root>/lane-safety/decisions.tsv
-sh awk -F'\t' '$2 == "ask" { n = split($3, r, ","); for (i = 1; i <= n; i++) c[r[i]]++ } END { for (k in c) print c[k] "\t" k }' ~/.claude/orchestrate/lane-safety/decisions.tsv | sort -rn 
