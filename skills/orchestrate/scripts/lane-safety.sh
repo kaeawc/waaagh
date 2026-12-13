@@ -135,7 +135,7 @@
 #   more than 2 globbed path parts, unquoted zsh glob syntax (( ), ^, **/, # after a glob character,
 #   ~ past the start), a brace around an unknown variable or beside a quoted brace or comma, and a
 #   word over 4096 characters or 64 braces are refused unexpanded (#387; asked outside a lane).
-#   A check undecided after 6 seconds fails closed (#388): denied in a known lane or for a
+#   A check undecided after 120 seconds fails closed (#388): denied in a known lane or for a
 #   subagent's call, asked elsewhere, well before the hook's 30-second timeout, which blocks it (#570).
 #   Denied only in a known lane (payload agent_id, $WAAAGH_LANE_ROOT, or an active lanes.tsv row
 #   under the state root); in any other linked worktree, the owner's own session, they ask.
@@ -371,12 +371,14 @@ user_home() {
 # the literal text. globbed WORD: WORD holds a glob character. deep_glob WORD: one sits before a
 # later `/` (a final part's glob is judged by the directory it lists, check_delete). At most
 # glob_max matches (and brace words) are judged in the whole command (each costs a few forks): more
-# is too many. A timed-out hook must not decide (hooks.json gives it 30 seconds and blocks on a timeout), so the
+# is too many. A timed-out hook must not decide (hooks.json gives it 600 seconds and blocks on a timeout), so the
 # expansion is bounded before it runs (#387 review): the literal word is judged first and a word
 # already refused is never expanded; a word with more than glob_parts_max globbed path parts is
 # refused unexpanded (`/System/*/*/*/*/*/*/*/x` walks the disk for minutes); and once the hook has
-# run hook_budget seconds ($SECONDS), what is left to expand or judge is refused.
-glob_max=100 glob_left=100 glob_parts_max=2 hook_budget=3
+# run hook_budget seconds ($SECONDS; half the deadline, at least 3), what is left to expand or judge
+# is refused.
+glob_max=100 glob_left=100 glob_parts_max=2 hook_budget=$((deadline / 2))
+((hook_budget >= 3)) || hook_budget=3
 globbed() { [[ "$1" == *[*?[]* ]]; }
 deep_glob() { local x=${1#*[*?[]}; [[ "$1" != "$x" && "$x" == */* ]]; }
 over_time() { ((SECONDS >= hook_budget)); }
@@ -4528,7 +4530,7 @@ analyze_simple() {
 }
 
 # Test hook: stall the checks this many seconds (since the hook started) to exercise the deadline.
-if [[ "${WAAAGH_LANE_SAFETY_TEST_STALL:-}" =~ ^[0-9]$ ]]; then
+if [[ "${WAAAGH_LANE_SAFETY_TEST_STALL:-}" =~ ^[0-9]{1,2}$ ]]; then
   while ((SECONDS < WAAAGH_LANE_SAFETY_TEST_STALL)); do :; done
 fi
 # The tokenizer marks quoted characters with the bytes \021-\031 (and a zsh range with \032), a
@@ -4567,17 +4569,18 @@ jq -cn --arg d "$decision" --arg r "$um" \
 }
 
 # --- deadline (#387 review, #388) ---------------------------------------------------------------
-# Claude Code gives the hook 30 seconds (hooks.json, #570) and blocks a call whose hook times out,
+# Claude Code gives the hook 600 seconds (hooks.json, #702) and blocks a call whose hook times out,
 # but an older Claude Code without onFailure lets it through. So the checks run in a worker process
-# (lane_main, its output to a file) while a watchdog, which spawns nothing, waits deadline seconds (default 6) and then signals this process,
+# (lane_main, its output to a file) while a watchdog, which spawns nothing, waits deadline seconds (default 120) and then signals this process,
 # its recorded parent ($$, never a pattern). On that signal this process kills the worker (its own
 # recorded PID) and prints the fail-closed decision: deny when the call is a subagent's or the
 # session a known lane (lane_main marks it in the temp dir), ask otherwise. Exactly one decision is
 # printed, and only by this process: the normal path ignores the signal before it prints the
 # worker's decision. Without a temp dir or a FIFO there is no watchdog, and the checks run inline.
-# WAAAGH_LANE_SAFETY_DEADLINE (1-6) shortens the deadline for tests.
-deadline=${WAAAGH_LANE_SAFETY_DEADLINE:-24}
-[[ "$deadline" =~ ^[1-6]$ ]] || deadline=6
+# WAAAGH_LANE_SAFETY_DEADLINE (1-530) changes it; anything else is 120. It is long because a check
+# that needs 0.1 s of processor time can wait 25 s for it on a busy Mac (#702).
+deadline=${WAAAGH_LANE_SAFETY_DEADLINE:-120}
+[[ "$deadline" =~ ^[1-9][0-9]{0,2}$ ]] && ((deadline <= 530)) || deadline=120
 wd=""
 # An unwritable TMPDIR falls back to /tmp, so the deadline still holds.
 if ! { wd=$(mktemp -d "${TMPDIR:-/tmp}/lane-safety.XXXXXX" 2>/dev/null) || wd=$(mktemp -d /tmp/lane-safety.XXXXXX 2>/dev/null); } ||

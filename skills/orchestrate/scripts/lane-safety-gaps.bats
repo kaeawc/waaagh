@@ -503,6 +503,21 @@ unregister_lane() { rm -f "$ORCHESTRATE_STATE_DIR/o__r/lanes.tsv"; }
   [[ "$out" == *"protected path"* ]]
 }
 
+@test "a check slower than 6 seconds still gets its real answer (#702)" {
+  local out
+  mkdir -p "$LANE/out" && touch "$LANE/out/a.o"
+  unset WAAAGH_LANE_SAFETY_DEADLINE
+  export WAAAGH_LANE_SAFETY_TEST_STALL=8
+  # A glob too: what is left to expand after half the deadline is refused.
+  out=$("$SCRIPTS/lane-safety.sh" <<<"$(payload 'rm -rf out/*.o' "$LANE")")
+  [ -z "$out" ] || { echo "$out"; return 1; }
+  # Out of range falls back to the default, and a longer deadline than 6 is kept.
+  out=$(WAAAGH_LANE_SAFETY_DEADLINE=531 "$SCRIPTS/lane-safety.sh" <<<"$(payload 'rm -rf ~' "$LANE")")
+  [[ "$out" == *"protected path"* ]]
+  out=$(WAAAGH_LANE_SAFETY_TEST_STALL=14 WAAAGH_LANE_SAFETY_DEADLINE=7 "$SCRIPTS/lane-safety.sh" <<<"$(payload 'ls' "$LANE")")
+  [[ "$out" == *"the check took too long"* ]]
+}
+
 @test "the deadline exits 0 every time, and holds with an unwritable TMPDIR (#387 review)" {
   local out rc i
   export WAAAGH_LANE_SAFETY_TEST_STALL=4 WAAAGH_LANE_SAFETY_DEADLINE=1
