@@ -329,6 +329,42 @@ verify the same tree need its artifacts once, not once each:
 - **Stagger device boots.** Start the build first, then boot devices one at a time rather than
   every emulator at once, through `scripts/boot-slot.sh` (below).
 
+## Cargo targets seeded from a main-branch baseline
+
+Every Rust lane worktree built its whole dependency graph cold: on one host 37 lane `target/` dirs
+held 131 GB, and a cold `cargo check --workspace --all-targets` took 28.4 s wall and 113 s CPU
+against 19.6 s and 52 s with the dependency units cloned in (#451). A shared `CARGO_TARGET_DIR` is
+not the fix: cargo serializes on its lock, workspace crates of different trees share a unit hash,
+and path-embedded outputs leak between trees. `scripts/cargo-seed.sh` seeds instead:
+
+- **Dependencies only.** Cargo judges a path crate fresh by mtime, so a cloned target newer than
+  the lane's sources marks an edited crate `Fresh` and skips compiling it (a `compile_error!` edit
+  went uncompiled). A baseline therefore keeps only registry and git units, which are judged by
+  version, features and profile: every path crate's `deps`, `build` and `.fingerprint` entries go,
+  and so do `incremental/`, `doc/` and everything else in a profile dir.
+- **The baseline**: `cargo-seed.sh baseline --dir <detached checkout of main>` (default command
+  `heavy-build-slot.sh -- cargo check --workspace --all-targets`), one per cargo workspace, at
+  `<build root>/cargo-baseline/<repo>/<ws>/<key>/`. The key hashes `rustc -vV`, `Cargo.lock`,
+  the `.cargo/config.toml` files, the `[profile.*]` tables, `RUSTFLAGS` and `CARGO_*`; a key that
+  exists is reused, so run it nightly and on a lock or toolchain change. It builds in a tmp dir,
+  writes `.done` and renames into place; the last two keys stay.
+- **The seed**: with `ORCHESTRATE_CARGO_SEED=1`, `cargo-seed.sh seed --dir <worktree>` right after
+  `git worktree add` (the WorktreeCreate hook runs it for Claude Code's own trees). It clones
+  `deps`, `build` and `.fingerprint` (APFS clones, never hard links) from the exact key, else the
+  newest baseline of the same toolchain. It never seeds a tree with changes or a `target/`, and
+  runs the repo's `scripts/worktree-init.sh` instead when there is one. Off by default until a
+  pilot shows no seeding-attributed failures.
+- **Recovery, narrowest first.** `cargo-seed.sh classify < log` names the signature and its fix:
+  E0460 or E0786 `cargo clean -p <crate>`; an incremental ICE, delete that `incremental/`; rustdoc
+  "invalid template", delete `target/*/doc`; E0463 for core or std is a missing `rustup target`,
+  never a clean. Retry once; never retry an ordinary compile error. Only when the narrow fix also
+  fails, `cargo-seed.sh quarantine --dir <workspace>` renames `target` to
+  `target.quarantine-<epoch>`, records it, and reseeds; retry once more.
+- **Budget.** `cargo-seed.sh sweep --dir <worktree>... [--apply]` removes quarantined targets after
+  24 hours unless a process is inside, prunes `target/*/incremental` above 3 GB, and reports target
+  size (du, which counts shared clone blocks again) against free space (df). On cloud and Hive VMs
+  set `CARGO_INCREMENTAL=0` and `CARGO_PROFILE_DEV_DEBUG=0`.
+
 ## Device boots are gated on load
 
 Three local lanes once booted simulators within the same minute: a watchOS simulator, an iOS 18

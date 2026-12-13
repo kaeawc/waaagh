@@ -13,7 +13,8 @@
 #   does not fetch), else HEAD with no origin/HEAD; or `cwd`'s HEAD when `worktree.baseRef` is
 #   "head" in .claude/settings.local.json, .claude/settings.json (at the checkout's top) or
 #   ~/.claude/settings.json, first found. Then copies the gitignored files `.worktreeinclude` names,
-#   links as links (a failed copy is a note on stderr, never a failure). It never fails where Claude
+#   links as links (a failed copy is a note on stderr, never a failure); with ORCHESTRATE_CARGO_SEED=1,
+#   seeds the new tree's cargo targets (cargo-seed.sh seed, #451; a note on failure). It never fails where Claude
 #   Code's default would succeed, and never drops, prunes or removes a registration it did not make
 #   in this run: a linked worktree of this repository (never the main checkout) that has
 #   worktree-<name> checked out, is on disk, is not marked prunable and whose .git leads here,
@@ -504,5 +505,10 @@ copy_includes() {
 }
 if [[ -f "$top/.worktreeinclude" ]]; then
   copy_includes >&2 || echo "worktree-create.sh create: .worktreeinclude files not all copied" >&2
+fi
+# A new tree's cargo targets from the main-branch baseline (#451), behind ORCHESTRATE_CARGO_SEED=1;
+# a failed seed is a note, never a failed creation.
+if [[ "${ORCHESTRATE_CARGO_SEED:-}" == 1 ]]; then
+  "$here/cargo-seed.sh" seed --dir "$real" >&2 || echo "worktree-create.sh create: cargo seed failed (cargo builds cold)" >&2
 fi
 printf '%s\n' "$real"

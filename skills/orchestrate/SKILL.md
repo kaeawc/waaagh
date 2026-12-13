@@ -210,6 +210,8 @@ engine's claims before dispatching, so that two engines never take the same issu
   `jj workspace add "$("$SCRIPTS/wt-root.sh" path <lane>)"`). On macOS the plugin's
   `worktree-guard.sh` hook refuses any other path and any path it cannot spell out: resolve
   `wt-root.sh path` first, then pass the literal path to `git worktree add`; see `skills/orchestrate/host-load.md` → Worktrees out of Spotlight.
+  In a Rust repository with `ORCHESTRATE_CARGO_SEED=1`, run `"$SCRIPTS/cargo-seed.sh" seed --dir <path>`
+  next, before any edit (host-load.md → Cargo targets seeded from a main-branch baseline).
 - **Never edit a running shell script in place.** Bash reads scripts incrementally, so an in-place
   edit corrupts the live run. Write the new version beside it and `mv` it into place.
 - **Check lane identity and artifacts, not the word "completed".** The lane's worktree must show
