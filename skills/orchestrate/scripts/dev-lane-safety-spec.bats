@@ -193,3 +193,45 @@ A new line.' "$T/doc.md"
   run "$LINT" -j 0
   [ "$status" -eq 2 ]
 }
+
+@test "the fixture's git ignores the caller's config: a signing global config still exits 0" {
+  printf '`rm -rf ~` is denied.\n' >"$T/one.md"
+  printf 'rm -rf ~\tmain\tdeny\trm-protected\tspec:1\n' >"$T/one.tsv"
+  : >"$T/none"
+  printf '[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = /usr/bin/false\n\tformat = openpgp\n' >"$T/gitconfig"
+  stub deny deny
+  GIT_CONFIG_GLOBAL=$T/gitconfig LANE_SAFETY=$T/deny run "$LINT" --doc "$T/one.md" --corpus "$T/one.tsv" --fragments "$T/none" --known "$T/none" -j 1
+  echo "$output"
+  [ "$status" -eq 0 ]
+}
+
+@test "a rule id ending in @casefold is judged with WAAAGH_LANE_CASEFOLD=yes, the others with no" {
+  printf '`rm -r ~/.GRADLE` is denied.\n' >"$T/one.md"
+  printf '#!/bin/sh\ncat >/dev/null\nif [ "$WAAAGH_LANE_CASEFOLD" = yes ]; then printf %%s "{\\"hookSpecificOutput\\":{\\"permissionDecision\\":\\"deny\\"}}"; fi\n' >"$T/fold"
+  chmod +x "$T/fold"
+  : >"$T/none"
+  printf 'rm -r ~/.GRADLE\tmain\tdeny\tcasefold@casefold\tspec:1\n' >"$T/one.tsv"
+  LANE_SAFETY=$T/fold run "$LINT" --doc "$T/one.md" --corpus "$T/one.tsv" --fragments "$T/none" --known "$T/none" -j 1
+  [ "$status" -eq 0 ]
+  printf 'rm -r ~/.GRADLE\tmain\tdeny\tcasefold\tspec:1\n' >"$T/one.tsv"
+  LANE_SAFETY=$T/fold run "$LINT" --doc "$T/one.md" --corpus "$T/one.tsv" --fragments "$T/none" --known "$T/none" -j 1
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"doc says deny, the hook says allow [casefold]"* ]]
+}
+
+@test "a fragment on one doc line does not exempt the same text as an example on another" {
+  printf 'First `xargs rm` asks.\nThen `xargs rm` is a fragment.\n' >"$T/one.md"
+  printf 'xargs rm\tmain\task\txargs-rm\tspec:1\n' >"$T/one.tsv"
+  printf '@2 xargs rm\n' >"$T/frags2"
+  lint_one() { run "$LINT" --doc "$T/one.md" --corpus "$T/one.tsv" --fragments "$T/frags2" --known "$T/frags2" --no-judge; }
+  lint_one
+  [ "$status" -eq 0 ]
+  printf '# no rows\n' >"$T/one.tsv"
+  lint_one
+  [ "$status" -eq 1 ]
+  [[ "$output" == *'spec:1: no corpus row for the example `xargs rm`'* ]]
+  [[ "$output" != *'spec:2:'* ]]
+  printf 'xargs rm\n' >"$T/frags2"
+  lint_one
+  [ "$status" -eq 0 ]
+}

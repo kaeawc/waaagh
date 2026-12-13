@@ -17,7 +17,8 @@
 # outside; a row's command may name <lane> and <checkout>, which are replaced by their paths. The
 # lane holds symlinks out of it (hm and d/hm to home, sx into the checkout, ...); a row whose rule id
 # ends in @plain is judged in a sandbox whose lane has none, and one ending in @brackets in one that
-# also has <lane>/[h]x/l -> $HOME (a link the hook cannot spell plainly, which every find scan asks).
+# also has <lane>/[h]x/l -> $HOME (a link the hook cannot spell plainly, which every find scan asks);
+# the sandbox judges with WAAAGH_LANE_CASEFOLD=no, and a rule id ending in @casefold with =yes.
 # Cwd classes: lane (the lane worktree), main (the checkout, a session outside any lane), outside
 # (a plain directory).
 #
@@ -27,7 +28,8 @@
 #   --corpus FILE     the corpus (default testdata/lane-safety/corpus.tsv): cmd<TAB>cwd class<TAB>
 #                     expected decision<TAB>rule id<TAB>source; `#` lines are comments
 #   --fragments FILE  spans that are no example (default testdata/lane-safety/spec-fragments.txt),
-#                     one per line as the doc spells it; `#` lines are comments
+#                     one per line as the doc spells it, or `@<line> <span>` for a fragment on
+#                     that doc line only; `#` lines are comments
 #   --known FILE      filed disagreements (default testdata/lane-safety/spec-known.tsv):
 #                     source<TAB>cwd class<TAB>cmd<TAB>hook's decision<TAB>issue
 #   -j N              hook calls at once (default the number of CPUs, at most 8)
@@ -133,15 +135,18 @@ done <"$work/rows"
 
 # 1 and 2: spans against rows. A row covers a span of its line when its cmd holds the span, `...`
 # or `…` in the span matching any text. A fragment needs no row, and anchors only a row whose cmd
-# it matches whole (`xargs rm` is an example on one line and a fragment on another).
+# it matches whole. A span that is an example on one line and a fragment on another (`xargs rm`) is
+# listed as `@<line> <span>`, which exempts it on that line only.
 cover() {
   perl -e '
     my ($mode, $spansf, $rowsf, $fragsf, $corpusf) = @ARGV;
     sub pat { my $s = shift; join ".*", map { quotemeta } split /\.\.\.|\x{2026}|\xe2\x80\xa6/, $s, -1 }
-    my (@spans, %frag, @rows);
-    open my $fh, "<", $fragsf or die; while (<$fh>) { chomp; $frag{$_} = 1 }
+    my (@spans, %frag, %fragat, @rows);
+    open my $fh, "<", $fragsf or die;
+    while (<$fh>) { chomp; if (/^@(\d+) (.*)$/) { $fragat{"$1\t$2"} = 1 } else { $frag{$_} = 1 } }
     open $fh, "<", $spansf or die; while (<$fh>) { chomp; my ($l, $s) = split /\t/, $_, 2; push @spans, [$l, $s, pat($s)] }
-    sub anchors { my ($sp, $cmd) = @_; $frag{$sp->[1]} ? $cmd =~ /^$sp->[2]$/s : $cmd =~ /$sp->[2]/s }
+    sub isfrag { my $sp = shift; $frag{$sp->[1]} || $fragat{"$sp->[0]\t$sp->[1]"} }
+    sub anchors { my ($sp, $cmd) = @_; isfrag($sp) ? $cmd =~ /^$sp->[2]$/s : $cmd =~ /$sp->[2]/s }
     open $fh, "<", $rowsf or die; while (<$fh>) { chomp; my @f = split /\x1f/, $_, -1; push @rows, \@f }
     my ($bad, %move) = (0);
     for my $r (@rows) {
@@ -158,7 +163,7 @@ cover() {
       printf STDERR "lane-safety-spec: moved %d rows\n", scalar keys %move; exit 0;
     }
     for my $sp (@spans) {
-      my ($l, $s, $re) = @$sp; next if $frag{$s};
+      my ($l, $s, $re) = @$sp; next if isfrag($sp);
       next if grep { $_->[5] == $l && $_->[1] =~ /$re/s } @rows;
       print "spec:$l: no corpus row for the example `$s` (add a row with source spec:$l, or list it in the fragments file)\n"; $bad++;
     }
@@ -186,6 +191,7 @@ mk_sandbox() {
     "$s/scratch" "$s/state/o__r" "$s/main/src"
   echo k >"$s/home/.ssh/known_hosts"; echo b >"$s/home/.bashrc"; echo d >"$s/decoy/d.txt"
   echo r >"$s/main/README"; echo c >"$s/main/src/a.c"
+  export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
   git -C "$s/main" init -q
   git -C "$s/main" add -A
   git -C "$s/main" -c user.name=o -c user.email=o@example.com commit -q -m init
@@ -237,6 +243,7 @@ for ((k = 0; k < jobs; k++)); do
       x=$sb
       case "$rule" in *@plain) x=$sb-plain ;; *@brackets) x=$sb-brackets ;; esac
       hook_env "$x"
+      case "$rule" in *@casefold) export WAAAGH_LANE_CASEFOLD=yes ;; esac
       v=$(judge "$x" "$cwd" "$cmd")
       printf '%s\t%s\n' "$n" "$v"
     done >"$work/verdicts.$k"
