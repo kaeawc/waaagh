@@ -305,13 +305,27 @@ case "$cmd" in
   *) wait_s=0 ;;
 esac
 flock_try() { perl -MFcntl=:flock -e 'open(my $f, ">&=", 9) or exit 2; flock($f, LOCK_EX|LOCK_NB) or exit 1'; }
-# read_guard: g_pid and g_start from the guard directory's files (empty when absent).
+# read_guard [DIR]: g_pid and g_start from the guard directory's files (empty when absent); DIR
+# defaults to this repo's guard, as for own_guard, write_guard and free_guard.
 read_guard() {
+  local d=${1:-$guard}
   g_pid="" g_start=""
-  { read -r g_pid <"$guard/pid"; } 2>/dev/null || true
-  { read -r g_start <"$guard/start"; } 2>/dev/null || true
+  { read -r g_pid <"$d/pid"; } 2>/dev/null || true
+  { read -r g_start <"$d/start"; } 2>/dev/null || true
 }
-own_guard() { read_guard; [[ "$g_pid" == "$$" && "$g_start" == "$mystart" ]]; }
+own_guard() { read_guard "${1:-$guard}"; [[ "$g_pid" == "$$" && "$g_start" == "$mystart" ]]; }
+# write_guard [DIR] (just made by mkdir): start first (a run killed before its pid write leaves a
+# pid-less guard, judged by age), then pid, then read back as this run's.
+write_guard() {
+  local d=${1:-$guard}
+  { printf '%s\n' "$mystart" >"$d/start" && printf '%s\n' "$$" >"$d/pid"; } 2>/dev/null && own_guard "$d"
+}
+# free_guard [DIR]: remove the guard directory (its caller has just read it back as this run's).
+free_guard() {
+  local d=${1:-$guard}
+  rm -f "$d/pid" "$d/start" 9>&-
+  rmdir "$d" 9>&- 2>/dev/null || true
+}
 # holder_alive PID START: PID runs and, when START is known, still has that start time.
 holder_alive() {
   kill -0 "$1" 2>/dev/null || ps -p "$1" >/dev/null 2>&1 9>&- || return 1
@@ -354,12 +368,11 @@ take_guard() {
     fi
     if [[ "$flocked" == yes ]]; then
       if mkdir "$guard" 9>&- 2>/dev/null; then
-        # start first: a run killed before its pid write leaves a pid-less guard, judged by age.
-        if printf '%s\n' "$mystart" >"$guard/start" && printf '%s\n' "$$" >"$guard/pid" && own_guard; then
+        if write_guard; then
           held=yes
           sweep_old
           return 0
-        fi 2>/dev/null
+        fi
         continue
       fi
       guard_busy || continue
@@ -386,8 +399,7 @@ sweep_old() {
 drop_guard() {
   if [[ "$held" == yes ]] && own_guard; then
     sync_marker || true
-    rm -f "$guard/pid" "$guard/start" 9>&-
-    rmdir "$guard" 9>&- 2>/dev/null || true
+    free_guard
   fi
   held=no
 }
@@ -522,9 +534,10 @@ sync_marker() {
 # that runs in other repos left in their <path> (this one's goes in sync_marker). The host flock
 # keeps this copy's runs there out, not an older copy's, which takes only that repo's
 # <path>.guard: so each copy is judged and removed holding that guard too (one mkdir, no wait),
-# with this run's pid and start in it as take_guard writes them, and an older copy's new lock in
-# place of a dead claimant's copy is never removed (#727). A busy guard leaves the copy for that
-# repo's next guarded run, status or check.
+# taken as take_guard takes it (write_guard's read-back first) and given back as drop_guard gives
+# it back (only while it is still this run's), so an older copy's new lock in place of a dead
+# claimant's copy is never removed (#727). A busy guard leaves the copy for that repo's next
+# guarded run, status or check.
 drop_copies() {
   local f g d=${hpath%/*}
   [[ -n "$1" ]] || return 0
@@ -534,12 +547,10 @@ drop_copies() {
     read_lock && [[ "$h_copy" == yes && "$h_token" == "$1" ]] || continue
     g=$f.guard
     mkdir "$g" 9>&- 2>/dev/null || continue
-    if { printf '%s\n' "$mystart" >"$g/start" && printf '%s\n' "$$" >"$g/pid"; } 2>/dev/null &&
-      read_lock && [[ "$h_copy" == yes && "$h_token" == "$1" ]]; then
+    if write_guard "$g" && read_lock && [[ "$h_copy" == yes && "$h_token" == "$1" ]]; then
       rm -f "$f" 9>&-
     fi
-    rm -f "$g/pid" "$g/start" 9>&-
-    rmdir "$g" 9>&- 2>/dev/null || true
+    if own_guard "$g"; then free_guard "$g"; fi
   done
 }
 # stale_marker: 0 when <path> holds a stand-in that is not the one wanted (the device locks or
