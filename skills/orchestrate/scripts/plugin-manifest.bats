@@ -22,8 +22,8 @@ setup() {
   [ "$(jq -r '.plugins[] | select(.name == "waaagh") | .source' "$ROOT/.claude-plugin/marketplace.json")" = "./" ]
 }
 
-@test "the lane-safety PreToolUse hook has a 30-second timeout and blocks on failure (#570)" {
+@test "the lane-safety PreToolUse hook has a 600-second timeout and blocks on failure (#570, #702)" {
   run jq -r '.hooks.PreToolUse[].hooks[] | select(.command | endswith("/lane-safety-hook.sh")) | "\(.timeout) \(.onFailure)"' "$BATS_TEST_DIRNAME/../../../hooks/hooks.json"
   [ "$status" -eq 0 ]
-  [ "$output" = "30 block" ]
+  [ "$output" = "600 block" ]
 }

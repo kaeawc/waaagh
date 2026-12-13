@@ -1,0 +1,200 @@
+#!/usr/bin/env bats
+# hive-pool.sh (#718): one weighted fair share of the Hive account's slots, from demand beats in a
+# pool directory and a saved hive_workers answer (fixture) or --running counts, on a fixed clock.
+# Run: bats hive-pool.bats
+
+setup() {
+  load test_helper
+  SCRIPTS="$(cd "$(dirname "$BATS_TEST_FILENAME")" && pwd)"
+  HP="$SCRIPTS/hive-pool.sh"
+  POOL="$BATS_TEST_TMPDIR/pool"
+  export ORCHESTRATE_STATE_DIR="$BATS_TEST_TMPDIR/state" ORCHESTRATE_NOW=1790510400   # 2026-09-27T12:00:00Z
+  unset ORCHESTRATE_HIVE_POOL
+  WORKERS="$SCRIPTS/testdata/hive/workers.txt"
+}
+
+hp() { "$HP" "$@" --pool "$POOL"; }
+# beat REPO DEMAND [SECONDS-AGO]: publish a demand line, as of SECONDS-AGO before now.
+beat() { ORCHESTRATE_NOW=$((ORCHESTRATE_NOW - ${3:-0})) "$HP" beat --repo "$1" --demand "$2" --pool "$POOL" >/dev/null; }
+
+@test "beat writes one line per repository and replaces its own, under the pool lock" {
+  run hp beat --repo o/a --demand 4
+  [ "$status" -eq 0 ]
+  [ "$output" = "beat o/a demand=4 at 2026-09-27T12:00:00Z" ]
+  beat o/b 2
+  ORCHESTRATE_NOW=1790510460 run hp beat --repo O/A --demand 1
+  [ "$status" -eq 0 ]
+  [ "$(cat "$POOL/demand")" = "$(printf 'o/b\tdemand=2\tbeat=2026-09-27T12:00:00Z\no/a\tdemand=1\tbeat=2026-09-27T12:01:00Z')" ]
+  [ -e "$POOL/demand.lock" ]
+  [ -z "$(find "$POOL" -name 'demand.tmp.*')" ]
+}
+
+@test "the pool directory comes from --pool, else ORCHESTRATE_HIVE_POOL, else the state root" {
+  "$HP" beat --repo o/a --demand 1 >/dev/null
+  [ -f "$ORCHESTRATE_STATE_DIR/hive-pool/demand" ]
+  ORCHESTRATE_HIVE_POOL="$BATS_TEST_TMPDIR/env-pool" "$HP" beat --repo o/a --demand 1 >/dev/null
+  [ -f "$BATS_TEST_TMPDIR/env-pool/demand" ]
+}
+
+@test "equal weights: max-min fair, and no repository gets more than its demand" {
+  beat o/big 20; beat o/small 3
+  run hp share --running o/big=6
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "o/big share=11 demand=20 running=6" ]
+  [ "${lines[1]}" = "o/small share=3 demand=3 running=0" ]
+  # The example in the issue.
+  run hp report --repo o/small --running o/big=6
+  [ "$output" = "hive: running 6/15 (o/big 6) share o/big 11 o/small 3 free o/small 3" ]
+  # Both asking for little: neither gets more than it asked for; the rest stays unshared.
+  beat o/big 2
+  run hp share --running ""
+  [ "${lines[0]}" = "o/small share=3 demand=3 running=0" ]
+  [ "${lines[1]}" = "o/big share=2 demand=2 running=0" ]
+}
+
+@test "weights split the pool in proportion; a missing weight is 1" {
+  beat o/a 50; beat o/b 50; beat o/c 50
+  printf '# owner/repo weight\no/a 2\n\nO/B 1\n' >"$BATS_TEST_TMPDIR/w"; mkdir -p "$POOL"; mv "$BATS_TEST_TMPDIR/w" "$POOL/hive-weights"
+  echo 17 >"$POOL/hive-cap"   # pool 16
+  run hp share --running ""
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "o/a share=8 demand=50 running=0" ]
+  [ "${lines[1]}" = "o/b share=4 demand=50 running=0" ]
+  [ "${lines[2]}" = "o/c share=4 demand=50 running=0" ]
+  echo 'o/a 0' >"$POOL/hive-weights"
+  run hp share --running ""
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"hive-weights"* ]]
+}
+
+@test "a stale beat (over 30 minutes) or zero demand gets 0, and its share goes to the others" {
+  beat o/a 20; beat o/old 20 1801; beat o/idle 0
+  run hp share --running o/old=2
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "o/a share=14 demand=20 running=0" ]
+  [ "${lines[1]}" = "o/idle share=0 demand=0 running=0" ]
+  [ "${lines[2]}" = "o/old share=0 demand=0 running=2" ]
+  run hp free --repo o/old --running o/old=2
+  [ "$output" = 0 ]
+  run hp free --repo o/idle --running ""
+  [ "$output" = 0 ]
+  # Exactly 30 minutes is still fresh.
+  beat o/old 20 1800
+  run hp share --running ""
+  [ "${lines[0]}" = "o/a share=7 demand=20 running=0" ]
+  [ "${lines[1]}" = "o/old share=7 demand=20 running=0" ]
+  # A repository with no beat at all has no share either.
+  run hp free --repo o/never --running ""
+  [ "$output" = 0 ]
+}
+
+@test "a repository over its share gets free 0, and nothing is taken from it" {
+  beat o/a 20; beat o/b 20
+  run hp free --repo o/a --running o/a=10,o/b=0
+  [ "$status" -eq 0 ]
+  [ "$output" = 0 ]
+  run hp free --repo o/b --running o/a=10,o/b=0
+  [ "$output" = 4 ]   # share 7, but only 14 - 10 left in the pool
+  run hp report --repo o/a --running o/a=10
+  [ "$output" = "hive: running 10/15 (o/a 10) share o/a 7 o/b 7 free o/a 0" ]
+}
+
+@test "a full account gives every repository free 0, reserve included" {
+  beat o/a 5; beat o/b 5
+  run hp free --repo o/b --running o/a=3,o/other=11
+  [ "$status" -eq 0 ]
+  [ "$output" = 0 ]   # 14 running = cap 15 - reserve 1
+  echo 0 >"$POOL/hive-reserve"
+  run hp free --repo o/b --running o/a=3,o/other=11
+  [ "$output" = 1 ]
+  run hp free --repo o/b --running o/a=3,o/other=20
+  [ "$output" = 0 ]
+}
+
+@test "every repository with demand gets at least 1 while the pool allows, higher weight first" {
+  for r in a b c d; do beat "o/$r" 9; done
+  mkdir -p "$POOL"; echo 4 >"$POOL/hive-cap"   # pool 3 for 4 repositories
+  echo 'o/d 2' >"$POOL/hive-weights"
+  run hp share --running ""
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "o/a share=1 demand=9 running=0" ]
+  [ "${lines[1]}" = "o/b share=1 demand=9 running=0" ]
+  [ "${lines[2]}" = "o/d share=1 demand=9 running=0" ]
+  [ "${lines[3]}" = "o/c share=0 demand=9 running=0" ]
+  # A heavy weight does not starve a light one below its floor of 1.
+  echo 'o/a 100' >"$POOL/hive-weights"; echo 16 >"$POOL/hive-cap"
+  run hp share --running ""
+  [ "${lines[0]}" = "o/a share=9 demand=9 running=0" ]
+  [ "${lines[3]}" = "o/d share=2 demand=9 running=0" ]
+  [[ "$output" != *"share=0"* ]]
+}
+
+@test "the hive_workers fixture: RUNNING and need-input count, IDLE, FAILED and ended do not" {
+  # A title may hold " — ", and the repository's case does not matter.
+  beat o/two 3; beat o/one 20
+  run hp report --repo o/two --workers "$WORKERS"
+  [ "$status" -eq 0 ]
+  [ "$output" = "hive: running 5/15 (o/one 3, o/other 1, o/two 1) share o/one 11 o/two 3 free o/two 2" ]
+  run hp share --workers "$WORKERS"
+  [[ "$output" == *"o/other share=0 demand=0 running=1"* ]]
+}
+
+@test "a list cut by its limit: the header's need input + running is the total" {
+  beat o/a 20
+  printf '2 need input · 1 failed · 9 running · 40 idle\n[RUNNING] t — session-1 — o/a@b — just now\n9 more not shown (raise limit)\n' >"$BATS_TEST_TMPDIR/cut.txt"
+  run hp report --repo o/a --workers "$BATS_TEST_TMPDIR/cut.txt"
+  [ "$output" = "hive: running 11/15 (o/a 1) share o/a 14 free o/a 3" ]
+  run hp report --running ""
+  [ "$output" = "hive: running 0/15 share o/a 14" ]
+}
+
+@test "usage: commands, required flags and bad config exit 2; nothing is written" {
+  run hp free --running o/a=1
+  [ "$status" -eq 2 ]
+  run hp share
+  [ "$status" -eq 2 ]
+  run hp share --workers "$WORKERS" --running o/a=1
+  [ "$status" -eq 2 ]
+  run hp share --running o/a=x
+  [ "$status" -eq 2 ]
+  run hp beat --repo o/a
+  [ "$status" -eq 2 ]
+  run hp beat --repo nope --demand 1
+  [ "$status" -eq 2 ]
+  run "$HP" launch
+  [ "$status" -eq 2 ]
+  [ ! -e "$POOL" ]
+  mkdir -p "$POOL"; echo fifteen >"$POOL/hive-cap"
+  run hp share --running ""
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"hive-cap"* ]]
+}
+
+@test "a tab between repo and weight in hive-weights is read like a space (#718 review)" {
+  beat o/a 50; beat o/b 50
+  mkdir -p "$POOL"; printf "o/a\t3\no/b \t 1\n" >"$POOL/hive-weights"
+  echo 9 >"$POOL/hive-cap"   # pool 8
+  run hp share --running ""
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "o/a share=6 demand=50 running=0" ]
+  [ "${lines[1]}" = "o/b share=2 demand=50 running=0" ]
+}
+
+@test "numbers from outside are bounded: a huge cap, demand or running count exits 2 and writes nothing (#718 review)" {
+  run hp beat --repo o/a --demand 9223372036854775808
+  [ "$status" -eq 2 ]
+  run hp beat --repo o/a --demand 1001
+  [ "$status" -eq 2 ]
+  [ ! -e "$POOL/demand" ]
+  run hp share --running o/a=99999999999999999999
+  [ "$status" -eq 2 ]
+  mkdir -p "$POOL"; echo 99999999999999999999 >"$POOL/hive-cap"
+  run hp share --running ""
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"hive-cap"* ]]
+  # The largest cap allowed answers at once, with the loop bounded by what is asked for.
+  echo 1000 >"$POOL/hive-cap"; beat o/a 2
+  run hp share --running ""
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "o/a share=2 demand=2 running=0" ]
+}

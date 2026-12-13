@@ -8,10 +8,14 @@
 # Usage: engine-route.sh plan --free local=N,hive=M,cloud=K [--repo OWNER/REPO]
 #                             [--issues FILE] [--prs FILE] [--order M1,M2,...]
 #                             [--lead SECONDS] [--stagger SECONDS] [--limit N]
+#                             [--hive-workers FILE | --hive-running SPEC] [--hive-pool DIR]
 #   plan    prints one line per open issue, in the order read:
 #             assign #N <local|hive|cloud> <reason>
 #             hold #N <reason>
-#   --free     free slots per engine (an engine left out has none), e.g. local=2,hive=1,cloud=3
+#   --free     free slots per engine (an engine left out has none), e.g. local=2,hive=1,cloud=3.
+#              hive=auto asks the account's Hive pool (#718): `hive-pool.sh free --repo` with
+#              --hive-workers (a saved hive_workers answer) or --hive-running (owner/repo=N,...), and
+#              --hive-pool passed through; one of those two is then required (skills/orchestrate/hive-pool.md)
 #   --issues   a JSON array in the shape of `gh issue list --json number,title,labels,milestone`
 #              (milestone: {title} or null) instead of reading the open issues from GitHub
 #   --prs      a JSON array in the shape of `gh pr list --json number,title,body,closingIssuesReferences`
@@ -48,7 +52,8 @@
 #      more free slots left (Hive on a tie). None left: held.
 # Env: ORCHESTRATE_STATE_DIR, ORCHESTRATE_MERGE_SENSITIVE, ORCHESTRATE_VERIFY_ON_MAIN_LABEL,
 #      ORCHESTRATE_NOW (tests only)
-# Exit: 0 ok | 2 usage | 5 the open issues or PRs could not be read
+# Exit: 0 ok | 2 usage, or hive=auto could not be computed (hive-pool.sh's message) | 5 the open
+#       issues or PRs could not be read
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
 case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esac
@@ -61,7 +66,7 @@ case "${1:-}" in
   plan) shift ;;
   *) echo "engine-route.sh: unknown command: ${1:-<none>}" >&2; orch_usage >&2; exit 2 ;;
 esac
-repo="" free="" issues_file="" prs_file="" order="" order_set=no lead=60 stagger=20 limit=300
+repo="" free="" hive_workers="" hive_running="" hive_running_set=no hive_pool="" issues_file="" prs_file="" order="" order_set=no lead=60 stagger=20 limit=300
 while (($#)); do
   case "$1" in
     --repo) repo=${2:-}; shift 2 ;;
@@ -72,18 +77,31 @@ while (($#)); do
     --lead) lead=${2:-}; shift 2 ;;
     --stagger) stagger=${2:-}; shift 2 ;;
     --limit) limit=${2:-}; shift 2 ;;
+    --hive-workers) hive_workers=${2:-}; shift 2 ;;
+    --hive-running) hive_running=${2:-}; hive_running_set=yes; shift 2 ;;
+    --hive-pool) hive_pool=${2:-}; shift 2 ;;
     -h | --help) orch_usage; exit 0 ;;
     *) echo "engine-route.sh: unknown argument: $1" >&2; exit 2 ;;
   esac
 done
 usage_err() { echo "engine-route.sh: $1" >&2; exit 2; }
 [[ -n "$free" ]] || usage_err "plan needs --free local=N,hive=M,cloud=K"
-f_local=0 f_hive=0 f_cloud=0
+f_local=0 f_hive=0 f_cloud=0 hive_auto=no
 IFS=, read -r -a pairs <<<"$free"
+seen=" "
 for p in "${pairs[@]}"; do
+  [[ "$seen" != *" ${p%%=*} "* ]] || usage_err "--free names ${p%%=*} twice: $free"
+  seen+="${p%%=*} "
+  if [[ "$p" == hive=auto ]]; then hive_auto=yes; continue; fi
   [[ "$p" =~ ^(local|hive|cloud)=([0-9]+)$ ]] || usage_err "--free takes local=N,hive=M,cloud=K, not: $p"
   printf -v "f_${BASH_REMATCH[1]}" '%d' "$((10#${BASH_REMATCH[2]}))"
 done
+if [[ "$hive_auto" == yes ]]; then
+  [[ -n "$hive_workers" || "$hive_running_set" == yes ]] || usage_err "hive=auto needs --hive-workers FILE or --hive-running OWNER/REPO=N,..."
+  [[ -z "$hive_workers" || "$hive_running_set" == no ]] || usage_err "give --hive-workers or --hive-running, not both"
+elif [[ -n "$hive_workers" || "$hive_running_set" == yes || -n "$hive_pool" ]]; then
+  usage_err "--hive-workers, --hive-running and --hive-pool go with --free hive=auto"
+fi
 for v in lead stagger limit; do
   [[ "${!v}" =~ ^[0-9]+$ ]] || usage_err "--$v must be a whole number"
 done
@@ -93,6 +111,13 @@ done
 
 repo=$(orch_repo "$repo")
 state=$(orch_state_dir "$repo")
+if [[ "$hive_auto" == yes ]]; then
+  hp=(free --repo "$repo")
+  if [[ -n "$hive_workers" ]]; then hp+=(--workers "$hive_workers"); else hp+=(--running "$hive_running"); fi
+  [[ -z "$hive_pool" ]] || hp+=(--pool "$hive_pool")
+  f_hive=$("$here/hive-pool.sh" "${hp[@]}") && [[ "$f_hive" =~ ^[0-9]+$ ]] ||
+    usage_err "hive=auto: hive-pool.sh ${hp[*]} gave no number"
+fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 

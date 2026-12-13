@@ -39,7 +39,7 @@ updated with it.
 |---|---|---|
 | `main-sync.sh` | `<lock>` (flock) | `mkdir-lock/` |
 | `approval-refresh.sh` | `approval-refresh.flock` | `approval-refresh-lock/` |
-| `device-lock.sh` | `<path>.flock`, `<path>.guard` | `device-lock/` |
+| `device-lock.sh` | `<host path>.flock` (`<state root>/host-claim.lock.flock`, or `<path>.flock` in a dir outside the state root), `<path>.guard` | `device-lock/`: one lock file, one flock and one guard; the split layout (#626) is not modelled |
 | `lane-claim.sh` | `.lanes.flock` (flock), then `.lanes.lock` (mkdir, owner pid and start) | `lane-claim-lock/` |
 | `hold.sh` | `holds.flock` (flock), then `holds.lock` (mkdir, owner pid and start) | `hold-lock/` |
 | `shared-build.sh` | `<key>.flock` (flock), then `<key>.lock` (mkdir, owner pid and start) | `shared-build-lock/` |

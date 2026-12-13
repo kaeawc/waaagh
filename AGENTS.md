@@ -90,6 +90,11 @@ cargo nextest run -p waaagh --features postgres,valkey --test e2e -E 'test(/post
 
 After any change: `cargo c && cargo lint && cargo t`. Before pushing: `scripts/prepush.sh`.
 
+When Rust changed, a quicker check (`cargo install one-unit --version 0.2.0 --locked`; docs/hosted-service.md):
+`one-unit affected origin/main --ignore skills --ignore hooks --ignore models --ignore dev --ignore actions --ignore .claude --ignore .claude-plugin --ignore .mcp.json --ignore testdata`.
+Exit 125 is "can't tell", never "passed" (nothing ran: call it only when Rust changed; CI still runs
+everything). Main is red: `one-unit test <crate>::<target> <test> --range <green>..<red>` finds the commit.
+
 ## Unsafe boundaries
 
 The only paths allowed to use `unsafe`; a new one follows docs/unsafe-boundaries.md.
