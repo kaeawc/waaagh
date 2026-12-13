@@ -82,6 +82,11 @@ field() { awk -F'\t' -v n="$1" -v l="${2:-0}" '{ last = $n; if (NR == l) { print
   [[ "$output" != *hunter2* && "$output" != *pw2* && "$output" != *s3cret* ]]
   decide "mkdir -p /tmp/x && git push -u origin main" "$MAIN"
   [ "$(field 6)" = "mkdir -p /tmp/x && git push -u origin main" ]
+  # A quoted password after USER: (second #694 review)
+  decide 'curl -u alice:"hunter2" u; curl -u alice:"pa ss" v; curl --user bob:'"'"'pw3'"'"' w' "$MAIN"
+  run field 6
+  [[ "$output" != *hunter2* && "$output" != *"pa ss"* && "$output" != *pw3* ]]
+  [[ "$output" == *"-u alice:[REDACTED] u; curl -u alice:[REDACTED] v; curl --user bob:[REDACTED] w"* ]]
 }
 
 @test "the log is private, and a relative log setting still logs (#694 review)" {

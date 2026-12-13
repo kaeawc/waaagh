@@ -271,7 +271,7 @@ scrub_cmd() {
   tr '\t\n\r' '   ' | sed -E \
     -e 's/(gh[pousr]_|github_pat_|glpat-|xox[abprs]-|sk-|AKIA)[A-Za-z0-9_-]+/[REDACTED]/g' \
     -e 's/(^|[^-A-Za-z0-9_])('"$secret_hdr_re"' *: *)[^"'"'"']+/\1\2[REDACTED]/g' \
-    -e 's/((^|[ ;&|(])(-u *|--user[ =] *)["'"'"']?[^ :;&|)"'"'"']*:)[^ ;&|)"'"'"']+/\1[REDACTED]/g' \
+    -e 's/((^|[ ;&|(])(-u *|--user[ =] *)["'"'"']?[^ :;&|)"'"'"']*:)("[^"]*"|'"'"'[^'"'"']*'"'"'|[^ ;&|)"'"'"']+)/\1[REDACTED]/g' \
     -e 's/((^|[ ;&|(/])(login|sshpass|mysql[a-z]*|mariadb[a-z]*)( [^;&|]*)? -p( +|=)?)("[^"]*"|'"'"'[^'"'"']*'"'"'|[^ ;&|)]+)/\1[REDACTED]/g' \
     -e 's/([Bb]earer|[Bb]asic) +[A-Za-z0-9._~+\/=-]+/\1 [REDACTED]/g' \
     -e 's#(://[^/:@ ]+:)[^@ ]+@#\1[REDACTED]@#g' \
