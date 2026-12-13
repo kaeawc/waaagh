@@ -253,6 +253,118 @@ when the hook disagrees with it. A new example here needs its row; after moving 
 `--fix-lines`. It runs on every pull request (`dev-lane-safety-spec.bats`) and in the pre-push
 corpus gate.
 
+### Rule ids and the decision log (#638)
+
+Every ask and deny names its rule: each part of the reason ends `[ID]`, and the id is stable, so
+counts survive rewording. In the decision column, lane means denied in a known lane and asked in
+any other session; refuse means that, plus asked outside any lane. A subagent gets a deny for
+every ask. Every id below appears in `lane-safety.sh` or `lane-safety-hook.sh`, and every id there
+appears below (`lane-safety-log.bats` checks both ways): add a row with a new rule, and never reuse
+or rename an id.
+
+| id | decision | rule |
+|---|---|---|
+| `ls-protected` | deny | rm -r, find -delete, rm, unlink on a protected root or an ancestor of one |
+| `ls-forbidden` | deny | a write, deletion or mutating git in the orchestrator's checkout (lane-forbidden) |
+| `ls-delete-outside` | lane | a deletion outside the lane worktree and temp dirs |
+| `ls-rm-lane-root` | lane | rm -r of the lane worktree itself |
+| `ls-rm-var` | lane | rm -r of a path built from a variable the hook cannot expand |
+| `ls-vars-blind` | lane | rm -r through ~, $HOME, $PWD or $TMPDIR after a setter the hook cannot read |
+| `ls-write-outside` | lane | a shell write outside the lane, temp dirs, state dir and allowed roots |
+| `ls-cwd-lost` | deny | a relative write, deletion or git work tree after the cwd became unknown |
+| `ls-kill-name` | deny | pkill, killall: kill by name or pattern |
+| `ls-kill-search` | deny | kill fed by pgrep, pidof, lsof or ps |
+| `ls-kill-all` | deny | kill -1 |
+| `ls-xargs-kill` | deny | xargs kill |
+| `ls-gradle-stop` | lane | gradle --stop |
+| `ls-sim-quit` | deny | quitting or killing Simulator.app |
+| `ls-sim-open` | deny | opening Simulator.app |
+| `ls-simctl-all` | deny | simctl shutdown, erase or delete all |
+| `ls-adb-kill-server` | deny | adb kill-server |
+| `ls-adb-emu-kill` | deny | adb emu kill without -s |
+| `ls-control-chars` | deny | the command holds the hook's internal mark bytes |
+| `ls-silenced` | ask | a destructive command silenced to /dev/null; the reason names the rewrite |
+| `ls-backgrounded` | ask | a destructive command backgrounded with & |
+| `ls-xargs-rm-r` | deny | xargs rm -r |
+| `ls-xargs-delete` | refuse | xargs rm, unlink, rmdir, shred, rsync --delete, or an xargs/find script deleting its input |
+| `ls-xargs-write` | lane | xargs tee, truncate, dd, or another write of its input's paths |
+| `ls-xargs-move` | refuse | xargs mv |
+| `ls-xargs-recursive` | lane | xargs chmod/chown/chgrp/chflags -R |
+| `ls-xargs-tar` | lane | xargs tar -C on its input |
+| `ls-xargs-git` | lane | xargs git rewriting a tree named by its input |
+| `ls-xargs-repl` | refuse | xargs -I with a replace string other than {} under sh -c |
+| `ls-xargs-sh-inword` | refuse | xargs sh -c whose script holds the input inside a longer word |
+| `ls-xargs-sh-pass` | refuse | xargs sh -c passing the input on through another expansion |
+| `ls-glob-deep` | refuse | a glob with too many globbed path parts |
+| `ls-glob-many` | refuse | a glob or brace expansion with too many matches |
+| `ls-out-of-time` | refuse | globs or braces left unjudged when the time budget ran out |
+| `ls-word-long` | refuse | a word over 4096 characters |
+| `ls-zsh-glob` | refuse | unquoted zsh glob syntax |
+| `ls-brace-many` | refuse | over 64 braces in one word |
+| `ls-brace-quoted` | refuse | a quoted brace or comma in a brace expansion |
+| `ls-brace-var` | refuse | a brace expansion around a variable or command substitution |
+| `ls-nest-deep` | refuse | scripts nested over 3 deep |
+| `ls-ansi-c` | refuse | an ANSI-C string ($'...') with an escape the hook cannot decode |
+| `ls-dollar-quote` | refuse | a $"..." string |
+| `ls-unspelled` | refuse | a -c, eval, watch, parallel, mise or git-alias script holding an expansion the hook cannot spell out |
+| `ls-cmd-expansion` | refuse | a command named by an expansion the hook cannot spell out |
+| `ls-unseen-setup` | refuse | eval "$(SETUP)" on a line that also writes or deletes |
+| `ls-eval-subst` | refuse | eval of a command's output |
+| `ls-stdin-expansion` | refuse | a shell reading a heredoc or here-string with an unseen expansion |
+| `ls-stdin-procsub` | refuse | a shell reading a process substitution |
+| `ls-stdin-pipe` | refuse | a shell reading its script from a pipe |
+| `ls-env-string` | refuse | env -S or -C |
+| `ls-wrap-opt` | refuse | a wrapper or watch option the hook does not know |
+| `ls-wrap-short` | refuse | a wrapper missing an option value or its command |
+| `ls-mise-opt` | refuse | a mise/rtx option the hook does not know, --cd, or no -- |
+| `ls-direnv` | refuse | direnv exec without a judgeable directory or command |
+| `ls-git-env-append` | refuse | GIT_WORK_TREE+= or GIT_DIR+= |
+| `ls-git-common-dir` | refuse | git clean with GIT_COMMON_DIR and no work tree given |
+| `ls-git-clean-tree` | refuse | git clean whose work tree the hook cannot tell |
+| `ls-git-alias-env` | refuse | a git alias set from the environment |
+| `ls-git-alias-dir` | refuse | a ! git alias whose directory the hook cannot tell |
+| `ls-parallel-dir` | refuse | GNU parallel running in another directory |
+| `ls-parallel-opt` | refuse | a GNU parallel option the hook does not know |
+| `ls-parallel-stdin` | refuse | GNU parallel running commands from its input |
+| `ls-parallel-perl` | refuse | a GNU parallel perl replacement string |
+| `ls-find-links` | ask | find whose symlink scan failed or found too many links |
+| `ls-find-sh` | ask | find -exec sh -c the hook cannot follow (cd elsewhere, input passed on) |
+| `ls-find-fish` | ask | find -exec fish with options the hook does not follow |
+| `ls-find-dotdot` | refuse | a find {} word with a .. part |
+| `ls-find-brace-pos` | refuse | {} not at the start of a find -exec word |
+| `ls-find-execdir-rel` | refuse | a relative path under find -execdir |
+| `ls-find-git-clean` | refuse | git clean under find -execdir |
+| `ls-find-ln-one` | refuse | ln with one operand under find -execdir |
+| `ls-find-time-o` | refuse | time -o under find -exec naming a match |
+| `ls-deadline` | ask/deny | the check did not finish in time (deny in a known lane or for a subagent) |
+| `ls-hook-tempdir` | ask | lane-safety-hook.sh could not make a temp dir |
+| `ls-hook-selfcheck` | ask | lane-safety-hook.sh's canary was not denied |
+| `ls-hook-timeout` | ask | lane-safety.sh did not finish in the wrapper's time |
+| `ls-hook-failed` | ask | lane-safety.sh crashed or exited other than 0 or 2 |
+
+The decision log: with `WAAAGH_LANE_SAFETY_LOG` unset or `on`, each Bash call (and each edit call
+judged against forbidden roots) appends one tab-separated line to
+`<state root>/lane-safety/decisions.tsv`: UTC time, decision (allow, ask, deny), the rule ids
+(comma-separated; `-` for an allow), the lane root or `outside`, the sha256 of the command, and
+the command scrubbed (GitHub, Slack, GitLab, sk- and AWS key shapes, bearer and basic
+credentials, URL passwords, credential header values (`Authorization`, `Cookie`, `*-Key`,
+`*-Token`, `*-Secret`, `*-Auth`; an unquoted one to the end of the line), the password of
+`-u`/`--user USER:PASS`, the `-p` value after `login`, `sshpass` or `mysql`, and the values of
+token/secret/password/api_key-named assignments and options become `[REDACTED]`; tabs and newlines
+become spaces; cut to 500 characters). Other credential spellings are not caught, so the file is
+created 0600 in a 0700 directory. An absolute path in `WAAAGH_LANE_SAFETY_LOG` writes there
+instead; `off` writes nothing; any other value (a relative path, a typo) writes the default file. Past
+`WAAAGH_LANE_SAFETY_LOG_MAX` bytes (default 1 MiB) the file moves to `decisions.tsv.1`, one old
+file kept. A day's ask counts by rule id:
+
+```sh
+awk -F'\t' '$2 == "ask" { n = split($3, r, ","); for (i = 1; i <= n; i++) c[r[i]]++ }
+  END { for (k in c) print c[k] "\t" k }' ~/.claude/orchestrate/lane-safety/decisions.tsv | sort -rn
+```
+
+The wrapper's own fail-closed asks (`ls-hook-*`) carry ids but write no log line: lane-safety.sh
+did not run.
+
 AST cross-check (#641): `WAAAGH_LANE_SAFETY_DUMP=tokens` makes the hook print, instead of a
 decision, the words it judged (their role: assignment, command word, argument, redirection; their
 quoting and expansions), the parentheses it read and each top-level assignment's recorded value and
