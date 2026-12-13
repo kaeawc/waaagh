@@ -23,6 +23,7 @@
 #                      and USES is 1.
 
 # dump_tokens TEXT: prints the dump of TEXT, the command the hook just analyzed.
+# shellcheck disable=SC2154 # var_names, US, OP, MK, RG: lane-safety.sh, which sources this file
 dump_tokens() {
   local text=$1 out names n m rec seen=" "
   out=$(tokenize "" 1 <<<"$text" | LC_ALL=C awk -v US="$US" -v OP="$OP" -v MK="$MK" -v RG="$RG" '
