@@ -20,6 +20,7 @@ skills/orchestrate/scripts/counters.sh	91
 skills/orchestrate/scripts/decision.sh	95
 skills/orchestrate/scripts/device-lock.sh	95
 skills/orchestrate/scripts/device-recheck.sh	98
+skills/orchestrate/scripts/engine-route.sh	80
 skills/orchestrate/scripts/excerpt.sh	99
 skills/orchestrate/scripts/failure-triage.sh	90
 skills/orchestrate/scripts/fingerprint.sh	95

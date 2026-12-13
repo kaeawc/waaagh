@@ -479,7 +479,8 @@ whenever an agent reports or a PR changes. Do not tick on a timer unless the own
    branch `work/<issue>-<slug>`, whoever drives the lane. Nothing may select PRs by that name:
    the merge bot selects by author and readiness and excludes by labels, and `pr-ready.sh` reports
    any otherwise-ready PR an exclusion hid as `ready-but-skipped=<n>`. Hive and cloud work goes
-   through the same claim check (`--agent hive:<session>` / `cloud:<trigger>`).
+   through the same claim check (`--agent hive:<session>` / `cloud:<trigger>`), and `engine-route.sh plan` (`routing.md`, "Across engines") chooses the
+   engine per issue from every engine's claims, so no issue goes to two engines.
 7. **Report** only what changed, in the fixed order of `reporting.md`: main health, merges,
    dispatches, closes, owner blockers, then the cumulative counts from
    `"$SCRIPTS/counters.sh" show` (bump them as events happen), never from recall. Keep it to a few
