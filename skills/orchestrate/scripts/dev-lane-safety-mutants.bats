@@ -85,6 +85,28 @@ EOF
   [[ "$output" == *"1 of 4 selected"*"killed 1, survived 0"* ]]
 }
 
+@test "a call with a rule id is a site, and its mutants keep the id (#694)" {
+  # Since #694 every decision names its rule: deny ID MSG. A finder that wanted the message first
+  # saw no sites in the real hook.
+  cat >"$T/idhook.sh" <<'EOF'
+#!/usr/bin/env bash
+deny() { echo "deny $2 [$1]"; }
+ask() { echo "ask $2 [$1]"; }
+case "${1:-}" in
+  rm) deny ls-rm-x "rm is refused" ;;
+  kill) [[ "${2:-}" == -9 ]] || ask ls-kill "kill without -9" ;;
+esac
+EOF
+  run "$MUT" --target "$T/idhook.sh" --gate true --list
+  [ "$status" -eq 0 ]
+  [ "$(printf '%s\n' "$output" | cut -f1,2,3 | tr '\t' ' ' | tr '\n' ,)" = "main.1 5 drop,main.1 5 weaken,main.2 6 drop,main.2 6 negate," ]
+  # The weaken mutant, as the gate sees it: deny became ask, the id is still its first argument.
+  run "$MUT" --target "$T/idhook.sh" --gate 'cat "$LANE_SAFETY" >>"'"$T"'/seen"' --sites ':weaken$'
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"killed 0, survived 1, timeout 0, invalid 0"* ]]
+  [ "$(grep -cF 'rm) ask ls-rm-x "rm is refused" ;;' "$T/seen")" -eq 1 ]
+}
+
 @test "usage errors exit 2 before any work" {
   run "$MUT" --target "$T/hook.sh"
   [ "$status" -eq 2 ]
