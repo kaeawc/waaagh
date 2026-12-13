@@ -242,7 +242,7 @@ case "$cmd" in
       exit 3
     fi
     for key in $ends; do
-      r=0 out=$(claim set --worktree "$key" --status abandoned 8>&-) || r=$?
+      r=0 out=$(exec 8>&-; claim set --worktree "$key" --status abandoned) || r=$?
       # Ended since the read (released, bound, set by hand): nothing left to end.
       if ((r == 3)); then
         echo "$out (ended since reconcile read it; skipped)"
