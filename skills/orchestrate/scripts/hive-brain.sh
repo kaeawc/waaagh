@@ -54,10 +54,14 @@ field() { awk -v k="$2:" 'NR == 1 && $0 == "---" { fm = 1; next } fm && $0 == "-
 # body FILE -> the learning's text after the front matter, up to its History section.
 body() { awk 'NR == 1 && $0 == "---" { fm = 1; next } fm == 1 && $0 == "---" { fm = 2; next } fm == 2 && /^## History/ { exit } fm == 2 { print }' "$1"; }
 
-wanted() { # wanted SLUG -> 0 when --repo was not given or names it
-  local r
+wanted() { # wanted SLUG -> 0 when --repo was not given or names it, or names a link to it (#667)
+  local r n
   ((${#repos[@]})) || return 0
-  for r in "${repos[@]}"; do [[ "${r//\//__}" == "$1" ]] && return 0; done
+  for r in "${repos[@]}"; do
+    n=${r//\//__}
+    [[ "$n" == "$1" ]] && return 0
+    [[ -L "$root/$n" && "$(readlink "$root/$n")" == "$1" ]] && return 0
+  done
   return 1
 }
 
@@ -76,7 +80,9 @@ render() {
   local d slug f n=0 global="" per="" sec
   shopt -s nullglob
   for d in "$root"/*__*/learnings; do
-    slug=${d%/learnings}; slug=${slug##*/}
+    slug=${d%/learnings}
+    [[ ! -L "$slug" ]] || continue   # another name for a campaign dir (#667): read once, from that dir
+    slug=${slug##*/}
     wanted "$slug" || continue
     sec=""
     for f in "$d"/*.md; do

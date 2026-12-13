@@ -178,7 +178,10 @@ orch_state_dir() { local _orch_sd; orch_state_dir_into _orch_sd "$1"; echo "$_or
 # a symlink to it and one line on stderr says so. Otherwise the dir is made and the id pinned. A
 # failed lookup (offline, auth, rate limit) makes the dir as before, with no `repo-id`. A dir made
 # without one is pinned later by orch_default_branch, from the answer it reads anyway. Two dirs
-# with one id are reported once on stderr (marker <state root>/.repo-id-dup-<id>).
+# with one id are reported once on stderr (marker <state root>/.repo-id-dup-<id>). A name whose link
+# dangles (its dir was removed) loses the link, with one line on stderr, and is made or linked anew.
+# ORCHESTRATE_REPO_ID_LOOKUP=off skips the id read (as if it failed); the test helper sets it, so no
+# suite reaches GitHub through it.
 orch_state_dir_into() {
   local _orch_sdr _orch_sdn _orch_sdl
   orch_state_root_into _orch_sdr
@@ -194,7 +197,13 @@ orch_state_dir_into() {
 }
 # _orch_state_dir_create VAR ROOT NAME OWNER/REPO: orch_state_dir_into's path for a dir that is not there yet.
 _orch_state_dir_create() {
-  local _orch_root=$2 _orch_name=$3 _orch_slug=$4 _orch_id="" _orch_d _orch_b _orch_sid _orch_hit="" _orch_hits=0 _orch_any=no
+  local _orch_root=$2 _orch_name=$3 _orch_slug=$4 _orch_id="" _orch_d _orch_b _orch_sid _orch_hit="" _orch_hits=0 _orch_any=no _orch_made=yes _orch_l=""
+  if [[ -L "$_orch_root/$_orch_name" && ! -e "$_orch_root/$_orch_name" ]]; then
+    _orch_l=$(readlink "$_orch_root/$_orch_name" 2>/dev/null) || _orch_l=""
+    if [[ -L "$_orch_root/$_orch_name" && ! -e "$_orch_root/$_orch_name" ]] && rm -f "$_orch_root/$_orch_name" 2>/dev/null; then
+      echo "orch_state_dir: $_orch_root/$_orch_name linked to $_orch_l, which is gone: removed the link" >&2
+    fi
+  fi
   if [[ "$_orch_slug" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
     for _orch_d in "$_orch_root"/*__*; do
       if [[ -d "$_orch_d" && ! -L "$_orch_d" ]]; then _orch_any=yes; break; fi
@@ -215,10 +224,21 @@ _orch_state_dir_create() {
       fi
     done
     ((_orch_hits < 2)) || _orch_repo_id_dup_warn "$_orch_root" "$_orch_id"
-    if [[ -n "$_orch_hit" ]] && ln -s "$_orch_hit" "$_orch_root/$_orch_name" 2>/dev/null; then
-      echo "orch_state_dir: $_orch_slug is repository $_orch_id, whose campaign state is in $_orch_root/$_orch_hit: using it ($_orch_name links there)" >&2
-      printf -v "$1" '%s' "$_orch_root/$_orch_hit"
-      return 0
+    if [[ -n "$_orch_hit" ]]; then
+      # -n: a link made meanwhile under the name is not followed. A dir made meanwhile still is
+      # (no -T on BSD ln): ln then puts a stray link inside it, removed here, and the dir wins.
+      ln -sn "$_orch_hit" "$_orch_root/$_orch_name" 2>/dev/null || _orch_made=no
+      _orch_l=""
+      [[ ! -L "$_orch_root/$_orch_name" ]] || _orch_l=$(readlink "$_orch_root/$_orch_name" 2>/dev/null) || _orch_l=""
+      if [[ "$_orch_l" != "$_orch_hit" && -L "$_orch_root/$_orch_name/$_orch_hit" ]] &&
+        [[ "$(readlink "$_orch_root/$_orch_name/$_orch_hit" 2>/dev/null)" == "$_orch_hit" ]]; then
+        rm -f "$_orch_root/$_orch_name/$_orch_hit"
+      fi
+      if [[ "$_orch_made" == yes && "$_orch_l" == "$_orch_hit" ]]; then
+        echo "orch_state_dir: $_orch_slug is repository $_orch_id, whose campaign state is in $_orch_root/$_orch_hit: using it ($_orch_name links there)" >&2
+        printf -v "$1" '%s' "$_orch_root/$_orch_hit"
+        return 0
+      fi
     fi
   fi
   if [[ -d "$_orch_root/$_orch_name" ]]; then orch_state_dir_into "$1" "$_orch_slug"; return 0; fi   # made meanwhile
@@ -226,9 +246,11 @@ _orch_state_dir_create() {
   mkdir -p "$_orch_root/$_orch_name" || return 0
   [[ -z "$_orch_id" ]] || _orch_repo_id_pin "$_orch_root" "$_orch_root/$_orch_name" "$_orch_id"
 }
-# _orch_repo_id_lookup OWNER/REPO -> the repository id (one bounded gh-read.sh call); 1 when unknown.
+# _orch_repo_id_lookup OWNER/REPO -> the repository id (one bounded gh-read.sh call); 1 when unknown
+# or when ORCHESTRATE_REPO_ID_LOOKUP is off.
 _orch_repo_id_lookup() {
   local _orch_i
+  [[ "${ORCHESTRATE_REPO_ID_LOOKUP:-on}" != off ]] || return 1
   _orch_i=$(orch_run gh-read.sh --tries 2 --budget 15 --timeout 10 -- api "repos/$1" --jq .id 2>/dev/null) || return 1
   [[ "$_orch_i" =~ ^[0-9]+$ ]] || return 1
   echo "$_orch_i"

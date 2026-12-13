@@ -21,10 +21,13 @@ fi
 exit 9
 STUB
   chmod +x "$BATS_TEST_TMPDIR/bin/gh"
-  export PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+  # test_helper turns the id read off for every other suite; this one tests it.
+  export PATH="$BATS_TEST_TMPDIR/bin:$PATH" ORCHESTRATE_REPO_ID_LOOKUP=on
 }
 
 sdir() { (source "$SCRIPTS/_lib.sh" && orch_state_dir_into d "$1" && echo "$d"); }
+# create NAME SLUG: the create path alone, as when NAME appears after orch_state_dir_into's check.
+create() { (source "$SCRIPTS/_lib.sh" && _orch_state_dir_create d "$ROOT" "$1" "$2" && echo "$d"); }
 gh_calls() { if [ -f "$BATS_TEST_TMPDIR/gh-calls" ]; then wc -l <"$BATS_TEST_TMPDIR/gh-calls" | tr -d ' '; else echo 0; fi; }
 
 @test "two names for one repository id resolve to one dir, with one notice" {
@@ -147,4 +150,68 @@ STUB
   [ "$output" = "$BATS_TEST_TMPDIR/elsewhere/o__r" ]
   [ -d "$BATS_TEST_TMPDIR/elsewhere/o__r" ]
   [ ! -e "$ROOT/o__r" ]
+}
+
+@test "the test helper's default turns the id read off: no gh call from any other suite" {
+  printf '%s\n' "o/r 1" "o/other 1" >"$BATS_TEST_TMPDIR/ids"
+  mkdir -p "$ROOT/o__other"
+  echo 1 >"$ROOT/o__other/repo-id"
+  ORCHESTRATE_REPO_ID_LOOKUP=off run --separate-stderr sdir o/r
+  [ "$status" = 0 ]
+  [ "$output" = "$ROOT/o__r" ]
+  [ ! -L "$ROOT/o__r" ]
+  [ "$(gh_calls)" = 0 ]
+}
+
+@test "the same link made meanwhile by another caller: used, no self-loop inside, no second notice" {
+  printf '%s\n' "kaeawc/simee 5" "auto-mobile-oss/simee 5" >"$BATS_TEST_TMPDIR/ids"
+  mkdir -p "$ROOT/kaeawc__simee"
+  echo 5 >"$ROOT/kaeawc__simee/repo-id"
+  ln -s kaeawc__simee "$ROOT/auto-mobile-oss__simee"
+  run --separate-stderr create auto-mobile-oss__simee auto-mobile-oss/simee
+  [ "$status" = 0 ]
+  [ "$output" = "$ROOT/kaeawc__simee" ]
+  [ -z "$stderr" ]
+  [ ! -e "$ROOT/kaeawc__simee/kaeawc__simee" ]
+  [ ! -L "$ROOT/kaeawc__simee/kaeawc__simee" ]
+  [ "$(readlink "$ROOT/auto-mobile-oss__simee")" = kaeawc__simee ]
+}
+
+@test "a real dir made meanwhile under the name: that dir is used, with no stray link inside it" {
+  printf '%s\n' "kaeawc/simee 5" "auto-mobile-oss/simee 5" >"$BATS_TEST_TMPDIR/ids"
+  mkdir -p "$ROOT/kaeawc__simee" "$ROOT/auto-mobile-oss__simee"
+  echo 5 >"$ROOT/kaeawc__simee/repo-id"
+  run --separate-stderr create auto-mobile-oss__simee auto-mobile-oss/simee
+  [ "$status" = 0 ]
+  [ "$output" = "$ROOT/auto-mobile-oss__simee" ]
+  [[ "$stderr" != *"links there"* ]]
+  [ ! -L "$ROOT/auto-mobile-oss__simee" ]
+  [ ! -e "$ROOT/auto-mobile-oss__simee/kaeawc__simee" ]
+  [ ! -L "$ROOT/auto-mobile-oss__simee/kaeawc__simee" ]
+  # Every later call by that name agrees.
+  run sdir auto-mobile-oss/simee
+  [ "$output" = "$ROOT/auto-mobile-oss__simee" ]
+}
+
+@test "a dangling alias is removed and the name resolves again to an existing dir" {
+  printf '%s\n' "kaeawc/simee 5" "auto-mobile-oss/simee 5" "o/other 6" >"$BATS_TEST_TMPDIR/ids"
+  mkdir -p "$ROOT/o__other"
+  ln -s kaeawc__simee "$ROOT/auto-mobile-oss__simee"   # its dir is gone
+  run --separate-stderr sdir auto-mobile-oss/simee
+  [ "$status" = 0 ]
+  [ "$output" = "$ROOT/auto-mobile-oss__simee" ]
+  [ -d "$output" ]
+  [ ! -L "$output" ]
+  [[ "$stderr" == *"linked to kaeawc__simee, which is gone: removed the link"* ]]
+  [[ "$stderr" != *"File exists"* ]]
+  [ "$(cat "$output/repo-id")" = 5 ]
+  # Dangling toward a name whose dir was renamed: it links to the dir that holds the id now.
+  rm -rf "$ROOT/auto-mobile-oss__simee"
+  mkdir -p "$ROOT/kaeawc__simee2"
+  echo 5 >"$ROOT/kaeawc__simee2/repo-id"
+  ln -s kaeawc__simee "$ROOT/auto-mobile-oss__simee"
+  run --separate-stderr sdir auto-mobile-oss/simee
+  [ "$status" = 0 ]
+  [ "$output" = "$ROOT/kaeawc__simee2" ]
+  [ "$(readlink "$ROOT/auto-mobile-oss__simee")" = kaeawc__simee2 ]
 }
