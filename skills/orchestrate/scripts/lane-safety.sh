@@ -214,6 +214,8 @@
 #   <state root>/lane-safety/decisions.tsv (ts, decision, rule ids, lane root or outside, sha256 of
 #   the command, the command scrubbed); off writes none; an absolute path writes there. Over
 #   WAAAGH_LANE_SAFETY_LOG_MAX bytes (default 1048576) it rotates to decisions.tsv.1.
+#   WAAAGH_LANE_SAFETY_DUMP=tokens prints, instead, the words, quoting, assignments and command
+#   positions it judged (lane-safety-dump.sh), for dev/lane-safety-ast-diff.sh (#641).
 # Exit: 0 decided (or not a Bash or edit call); 1 cannot run (no jq, unreadable payload; non-blocking);
 #   2 bad usage: any argument but -h (the hook takes none; exit 2 blocks the call, so a mis-wired
 #   hook is loud rather than silently off).
@@ -1810,7 +1812,7 @@ git_env_note() {
 # name, an arithmetic expression or code in this shell; shells and wrappers (sh -c, env, xargs, find,
 # ssh, nohup...) are left out, so their scripts stay code.
 tokenize() {
-  LC_ALL=C awk -v US="$US" -v OP="$OP" -v NL=$'\035' -v MK="$MK" -v RG="$RG" -v CT="${1:-}" '
+  LC_ALL=C awk -v US="$US" -v OP="$OP" -v NL=$'\035' -v MK="$MK" -v RG="$RG" -v CT="${1:-}" -v QF="${2:-}" '
   BEGIN {
     split("printf echo grep egrep fgrep rg sed awk gawk jq yq cat head tail cut tr sort uniq wc git gh python3 python node perl ruby mkdir touch cp mv rm ln ls diff tee date basename dirname realpath readlink shellcheck actionlint bats curl tar base64 shasum sha256sum xxd od paste comm nl fold column seq sleep mktemp chmod du df file true false :", w, " ")
     for (k in w) SAFE[w[k]] = 1
@@ -1985,7 +1987,8 @@ tokenize() {
       }
       psn = 0
     }
-    if (ntok) put(term "\036" toks "\036" cmdsubs "\036" xf)
+    # QF (the dump, #641): a fifth field, one character per token, 1 when any of it is quoted.
+    if (ntok) put(term "\036" toks "\036" cmdsubs "\036" xf (QF ? "\036" qf : ""))
     else if (term ~ /^(&&|\|\||\||&|;|nl)$/) put("op\036" term "\036\036")
     toks = ""; ntok = 0; cmdsubs = ""; last = ""; xf = ""; qf = ""
   }
@@ -4629,6 +4632,9 @@ elif [[ "$tool" == Bash ]]; then
   t=${cmd//&&/} t=${t//>&/} t=${t//&>/} t=${t//<&/} t=${t//|&/}
   if [[ "$t" == *'&'* ]]; then line_bg=yes; fi
   analyze "$cmd" "$cwd"
+  # WAAAGH_LANE_SAFETY_DUMP=tokens: print what the hook judged instead of a decision (#641).
+  # shellcheck source=lane-safety-dump.sh
+  if [[ "${WAAAGH_LANE_SAFETY_DUMP:-}" == tokens ]]; then . "$(dirname "${BASH_SOURCE[0]}")/lane-safety-dump.sh"; dump_tokens "$cmd"; exit 0; fi
   if ((${#unseen_ev[@]})) && [[ $line_dw == yes ]]; then
     glob_refuse ls-unseen-setup "${unseen_ev[0]}" "it runs code the hook cannot see, and the line also writes or deletes, whose paths that code can change (cd, variables, functions); keep the setup apart from writes and deletions"
   fi

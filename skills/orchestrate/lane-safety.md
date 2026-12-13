@@ -357,6 +357,16 @@ awk -F'\t' '$2 == "ask" { n = split($3, r, ","); for (i = 1; i <= n; i++) c[r[i]
 The wrapper's own fail-closed asks (`ls-hook-*`) carry ids but write no log line: lane-safety.sh
 did not run.
 
+AST cross-check (#641): `WAAAGH_LANE_SAFETY_DUMP=tokens` makes the hook print, instead of a
+decision, the words it judged (their role: assignment, command word, argument, redirection; their
+quoting and expansions), the parentheses it read and each top-level assignment's recorded value and
+count. `dev/lane-safety-ast-diff.sh` compares that with `shfmt --to-json` over
+`testdata/lane-safety/ast-cases.tsv` and the corpus (#639): a word split, joined or quoted
+differently, a parenthesis in quotes, or a `$NAME` the hook will not expand though shfmt finds `NAME`
+only in its assignment (the false asks #646 fixed; `--rev cd46b4f` shows them) is a finding.
+`dev-lane-safety-ast-diff.bats` runs it on every pull request with a pinned shfmt; locally shfmt is
+optional, and the check is skipped with a notice without it.
+
 ## Model choice for device lanes
 
 Device setup and cleanup involve improvised destructive commands. An agent that creates or deletes
