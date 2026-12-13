@@ -126,6 +126,9 @@ jobs:
       - run: cargo deny --locked check
         env:
           RUSTUP_TOOLCHAIN: stable
+      # Cargo.lock's change: a checksum that moved under the same version. Needs the base commit.
+      - if: github.event_name == 'pull_request'
+        run: scripts/ci/lock-rules.sh
       - run: cargo shear
         env:
           RUSTUP_TOOLCHAIN: stable
