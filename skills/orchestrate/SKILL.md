@@ -789,7 +789,10 @@ their wall caps, and lanes re-run them, which makes it worse.
 - **Finished worktrees** go through `"$SCRIPTS/wt-cleanup.sh"` (dry run; `--apply` to remove): only
   clean, idle, pushed, unlocked, unprotected worktrees nobody is working in, via `git worktree
   remove` without `--force`. A worktree that is any process's cwd is never removed; run it each
-  tick with `--pr-closed` and a worktree budget (`--max-count`, `--max-gb`).
+  tick with `--pr-closed` and a worktree budget (`--max-count`, `--max-gb`). In a Rust repository add
+  `--cargo` to sweep quarantined cargo targets and oversized `incremental/` dirs too, and run a
+  lane's cargo gates through `cargo-seed.sh recover` (host-load.md → Cargo targets seeded from a
+  main-branch baseline).
 - **Admission names the cause.** `"$SCRIPTS/host-load.sh"` admits a lane only below 1.5x the CPU
   count with 8 GB free, and lists the top processes by CPU and RSS with their worktrees. When
   Spotlight or `fseventsd` leads, shrink the worktree set and raise the owner action. Thresholds,

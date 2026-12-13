@@ -4,7 +4,7 @@
 #
 # Usage: wt-cleanup.sh [--repo-dir DIR] [--older-than-hours N] [--protect GLOB]... [--pr-closed]
 #                      [--repo OWNER/REPO] [--default-branch B] [--include-likely]
-#                      [--max-count N] [--max-gb G] [--apply]
+#                      [--max-count N] [--max-gb G] [--cargo] [--apply]
 #   removable only when ALL hold: not the main worktree, not locked; clean (no changes, no
 #   untracked files); no process has its working directory inside it; untouched for N hours
 #   (default 24; index and directory times); HEAD is on a remote branch (nothing unpushed) and
@@ -28,6 +28,13 @@
 #   listed as `keep  likely merged: ...` unless --include-likely. pr and subject read GitHub, so
 #   they run only when the repository is known (--repo, or --pr-closed / --include-likely, which
 #   read it from the checkout), and only for trees that would otherwise be kept as unpushed.
+#   A removed worktree takes its cargo target/ dirs with it: they are ignored files, which `git
+#   worktree remove` deletes, and so are quarantined targets (cargo-seed.sh quarantine adds
+#   target.quarantine-*/ to info/exclude, #451).
+#   --cargo: then `cargo-seed.sh sweep` over the main and every remaining worktree (#451): cargo rows
+#   for quarantined targets past 24 h that no process is inside (removed with --apply), for
+#   target/*/incremental over the cap in a workspace no process works in (pruned with --apply), and
+#   a budget row of target size (du) against free space (df).
 #   --max-count / --max-gb: the worktree budget. After the run, print a budget row with the live
 #   linked worktrees (count, and size via du when --max-gb is given) and exit 3 when over it.
 #   Lane build dirs (#213, _build_dirs.sh): a lane-private build output dir whose worktree no
@@ -36,7 +43,8 @@
 #   worktree stays (#446): its PR is merged or closed (no open PR for its branch), or its lanes.tsv
 #   row (lane-claim.sh) is done, merged, closed or abandoned. Only the build dir goes, never the tree. Shared per-commit builds (#215, shared-build.sh) that are
 #   partial or past the keep / size cap are build rows too. Skipped when processes cannot be read.
-# Output (TSV): verdict  path  reason      verdict: remove | removed | keep | build | budget
+# Output (TSV): verdict  path  reason      verdict: remove | removed | keep | build | cargo | budget
+#   A cargo row's reason starts with cargo-seed.sh's verdict: "<verdict>: <detail>".
 #   The reason of a remove / removed row ends in "pushed" or in "merged (<proof>): <evidence>";
 #   a likely-merged keep starts with "likely merged (subject): ".
 # Removal is `git worktree remove <path>` (no --force); a refusal is reported as keep. Which
@@ -52,7 +60,7 @@ source "$here/_slots.sh"
 # shellcheck source=_build_dirs.sh
 source "$here/_build_dirs.sh"
 
-repo_dir=. hours=24 apply=no pr_closed=no repo="" max_count="" max_gb="" default="" include_likely=no
+repo_dir=. hours=24 apply=no pr_closed=no repo="" max_count="" max_gb="" default="" include_likely=no cargo=no
 protect=()
 while (($#)); do
   case "$1" in
@@ -66,6 +74,7 @@ while (($#)); do
     --max-count) max_count=$2; shift 2 ;;
     --max-gb) max_gb=$2; shift 2 ;;
     --apply) apply=yes; shift ;;
+    --cargo) cargo=yes; shift ;;
     -h | --help) awk 'NR == 1 { next } /^#/ { print; next } { exit }' "$0"; exit 0 ;;
     *) echo "wt-cleanup.sh: unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -301,6 +310,16 @@ if [[ "$can_check" == yes ]]; then
   elif fresh=$(proc_cwds "${wt_dirs[@]}" "$(build_root)" | cut -f2-); then
     build_dirs_sweep yes "$fresh"
   fi
+fi
+
+# Cargo targets of the trees that stay (#451): quarantined targets and oversized incremental dirs.
+if [[ "$cargo" == yes ]]; then
+  cargs=(--dir "$main")
+  for p in ${live_paths[@]+"${live_paths[@]}"}; do cargs+=(--dir "$p"); done
+  [[ "$apply" != yes ]] || cargs+=(--apply)
+  "$here/cargo-seed.sh" sweep "${cargs[@]}" | while IFS=$'\t' read -r _ v p d; do
+    printf 'cargo\t%s\t%s: %s\n' "$p" "$v" "$d"
+  done || echo "wt-cleanup.sh: cargo-seed.sh sweep failed" >&2
 fi
 
 [[ -n "$max_count$max_gb" ]] || exit 0
