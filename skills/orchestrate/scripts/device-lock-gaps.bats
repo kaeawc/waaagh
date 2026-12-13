@@ -475,7 +475,7 @@ old() { run "$BATS_TEST_TMPDIR/old/device-lock.sh" "$@"; }
   mkdir "$L.guard"; echo $$ >"$L.guard/pid"
   dl status --path "$L"
   [[ "${lines[1]}" == "held name=lane-a pid="*" live=no devices=emulator-5554" ]]
-  [ "${lines[0]}" = "marker per-device-locks at $L with no live device lock: older copies are refused until it goes; clear it with device-lock.sh release --name <any name>" ]
+  [ "${lines[0]}" = "marker per-device-locks (or a copy of a host claim) at $L with no live claim it stands for: older copies are refused until it goes; clear it with device-lock.sh release --name <any name>" ]
   [ "$(sed -n 1p "$L")" = "0 9999999999 per-device-locks" ]
   rm -f "$L.guard/pid"; rmdir "$L.guard"
   dl status --path "$L"
@@ -642,13 +642,16 @@ repo_dir() {
   old_copy
   dl claim --name measure --no-pid --host --repo o/a
   [ "$status" -eq 0 ]
-  [ "$(sed -n 1p "$ORCHESTRATE_STATE_DIR/o__a/device.lock")" = "0 9999999999 per-device-locks" ]
+  # <path> holds a copy of the host claim: an older copy reads it as the live holder.
+  [ "$(sed -n 1p "$ORCHESTRATE_STATE_DIR/o__a/device.lock")" = "$(sed -n 1p "$ORCHESTRATE_STATE_DIR/host-claim.lock")" ]
+  [ "$(tail -n 1 "$ORCHESTRATE_STATE_DIR/o__a/device.lock")" = copy=host-claim ]
   old claim --name old --pid $$ --device emulator-5554 --repo o/a
   [ "$status" -eq 3 ]
-  [[ "$output" == "held by per-device-locks (pid 0, "*"s)" ]]
+  [[ "$output" == "held by measure (pid 0, "*"s)" ]]
   old claim --name old --pid $$ --repo o/a
   [ "$status" -eq 3 ]
-  # status and check leave the marker while the host claim is live; the release removes it.
+  # status and check leave the copy while the host claim is live, and list it once; the release
+  # removes it.
   dl status --repo o/a
   [[ "$output" == "held name=measure pid=0 age="*" live=yes" ]]
   [ -e "$ORCHESTRATE_STATE_DIR/o__a/device.lock" ]
@@ -657,4 +660,62 @@ repo_dir() {
   [ ! -e "$ORCHESTRATE_STATE_DIR/o__a/device.lock" ]
   old claim --name old --pid $$ --device emulator-5554 --repo o/a
   [ "$status" -eq 0 ]
+}
+
+# pre626 DIR: the copy at 08a4ab7 (main before #626) in DIR.
+pre626() {
+  mkdir -p "$1"
+  cp "$SCRIPTS/testdata/pre626/device-lock.sh.txt" "$1/device-lock.sh"
+  cp "$SCRIPTS/testdata/pre626/_lib.sh.txt" "$1/_lib.sh"
+  chmod +x "$1/device-lock.sh"
+}
+
+@test "the copy before #626, in the claimant's repo, sees the live host claim: no device, no host, status held (#626)" {
+  P="$BATS_TEST_TMPDIR/pre626"; pre626 "$P"
+  dl claim --name measure --no-pid --host --device emulator-5556 --repo o/a
+  [ "$status" -eq 0 ]
+  tok=$(sed -n 's/^token //p' <<<"$output")
+  run "$P/device-lock.sh" claim --name lane --pid $$ --device emulator-5554 --repo o/a
+  [ "$status" -eq 3 ]
+  [[ "$output" == "held by measure (pid 0, "*"s) for the whole host" ]]
+  run "$P/device-lock.sh" claim --name other --pid $$ --host --repo o/a
+  [ "$status" -eq 3 ]
+  run "$P/device-lock.sh" status --host --repo o/a
+  [[ "$output" == "held name=measure pid=0 age="*" live=yes devices=emulator-5556" ]]
+  # A device recorded later reaches the copy too; the owner's check passes in the older copy.
+  dl record --token "$tok" --device emulator-5558 --repo o/a
+  [ "$output" = "recorded emulator-5556,emulator-5558" ]
+  run "$P/device-lock.sh" check --token "$tok" --device emulator-5558 --repo o/a
+  [ "$status" -eq 0 ]
+  # A run of this copy in another repo under the claim leaves a copy there too; the release, made
+  # from a third place, removes every copy of it.
+  dl status --repo o/b
+  dl claim --name lane-b --no-pid --device emulator-5554 --repo o/b
+  [ "$status" -eq 3 ]
+  [ "$(tail -n 1 "$ORCHESTRATE_STATE_DIR/o__b/device.lock")" = copy=host-claim ]
+  dl release --token "$tok"
+  [ "$output" = released ]
+  [ ! -e "$ORCHESTRATE_STATE_DIR/o__a/device.lock" ]
+  [ ! -e "$ORCHESTRATE_STATE_DIR/o__b/device.lock" ]
+  run "$P/device-lock.sh" claim --name lane --pid $$ --device emulator-5554 --repo o/a
+  [ "$status" -eq 0 ]
+}
+
+@test "a caller naming a repo's own lock file sees the host claim, and leaves its copy (#626)" {
+  dl claim --name measure --no-pid --host --repo o/a
+  [ "$status" -eq 0 ]
+  dl claim --name lane --pid $$ --device emulator-5554 --path "$ORCHESTRATE_STATE_DIR/o__a/device.lock"
+  [ "$status" -eq 3 ]
+  [[ "$output" == "held by measure (pid 0, "*"s) for the whole host" ]]
+  dl status --name travel --state-dir "$ORCHESTRATE_STATE_DIR/o__a"
+  [[ "$output" == "held name=measure pid=0 age="*" live=yes" ]]
+  [ "$(tail -n 1 "$ORCHESTRATE_STATE_DIR/o__a/device.lock")" = copy=host-claim ]
+  dl claim --name lane --pid $$ --device emulator-5554 --state-dir "$ORCHESTRATE_STATE_DIR/o__b/"
+  [ "$status" -eq 3 ]
+  dl where --path "$ORCHESTRATE_STATE_DIR/o__a/device.lock"
+  [ "$output" = "path $ORCHESTRATE_STATE_DIR/o__a/device.lock"$'\n'"host $ORCHESTRATE_STATE_DIR/host-claim.lock" ]
+  dl release --name measure --path "$ORCHESTRATE_STATE_DIR/device.lock"
+  [ "$output" = released ]
+  [ ! -e "$ORCHESTRATE_STATE_DIR/host-claim.lock" ]
+  [ ! -e "$ORCHESTRATE_STATE_DIR/o__a/device.lock" ]
 }

@@ -413,14 +413,19 @@ build overlapped. The lane count is the wrong unit; booted devices and boots per
   (`~/.claude/orchestrate/host-claim.lock`), whatever repo the claimant or the booting lane is in,
   or outside any repo. Device locks stay per repo; a host claim is refused while a device lock is
   live in any repo dir under the state root, and a device claim in any repo is refused while the
-  host claim is live (one flock, `host-claim.lock.flock`, orders them). `ORCHESTRATE_DEVICE_LOCK_DIR`
-  (or `--state-dir`/`--path`) instead keeps everything, the host claim included, in that one dir:
-  a claim made there is not seen by callers that do not name it, so set it for every party or
-  for none. A checkout whose repo cannot be read (several remotes, gh offline) warns and uses
-  `<state root>/device.lock` for its device locks. `boot-slot.sh` resolves the files once
-  (`device-lock.sh where`), so its polling makes no gh call. Older copies read only their repo's
-  `device.lock`: the claimant's repo gets the marker that keeps them out; an older copy in
-  another repo does not see the claim (it never saw another repo's).
+  host claim is live (one flock, `host-claim.lock.flock`, orders them). A `--state-dir` or `--path`
+  that names a repo's own file under the state root (as `travel.sh` does) still sees the host
+  claim. `ORCHESTRATE_DEVICE_LOCK_DIR` (or `--state-dir`/`--path`) naming a dir outside the state
+  root instead keeps everything, the host claim included, in that one dir: a claim made there is
+  not seen by callers that do not name it, so set it for every party or for none. A checkout whose
+  repo cannot be read (several remotes, gh offline) warns and uses `<state root>/device.lock` for
+  its device locks. `boot-slot.sh` resolves the files once (`device-lock.sh where`), so its
+  polling makes no gh call. Older plugin copies read only their repo's `device.lock`: while the
+  host claim is live, that file in the claimant's repo (and in any repo where a current copy has
+  run since) holds a copy of the host lock, which every older copy there reads as the live holder,
+  so it claims no device and no host. An older copy in another repo does not see the claim (it
+  never saw another repo's), and one run under the claimant's own name can record into or release
+  the copy rather than the claim.
 - **The gate is in the lane's brief**, not left to the orchestrator noticing a spike
   (`roles/verification.md`, `roles/verify-batch.md`).
 - **On a spike, pause lanes; do not abort them.** Message the running device lanes to stop

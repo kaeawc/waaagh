@@ -62,7 +62,7 @@
 # in one printf, so a file left half-written that long has a dead writer. This copy never leaves
 # one: it writes the whole lock to a temp file and links it into place.
 # Guard (#503): claim, release and record read and rewrite the lock under a guard, a kernel flock
-# on the plain file <path>.flock held on fd 9 (perl's flock(LOCK_EX|LOCK_NB) on the inherited fd,
+# on the plain file <host path>.flock (<path>.flock when the host path is <path>) held on fd 9 (perl's flock(LOCK_EX|LOCK_NB) on the inherited fd,
 # polled every 0.05 s for $ORCHESTRATE_DEVICE_LOCK_WAIT seconds, default 5; then exit 3). The
 # flock belongs to the open file description, so the kernel drops it when the run ends, SIGKILL
 # included: nothing stale to judge. Every child and $(...) run while it is held has fd 9 closed.
@@ -115,15 +115,24 @@
 # (<state root>/<owner>__<repo>/device.lock); outside any repo, <state root>/device.lock (the state
 # root is $ORCHESTRATE_STATE_DIR or ~/.claude/orchestrate). A checkout whose repo cannot be read
 # (several remotes and gh offline) falls back to <state root>/device.lock with a warning on stderr.
-# Host path (the whole-host claim, #626): --host-path; else <path> itself when --path, --state-dir
-# or ORCHESTRATE_DEVICE_LOCK_DIR named it (one shared dir, as before); else <state root>/host-claim.lock,
-# one file for the host whatever the current directory's repo. When the host path is not <path>,
-# the guard's flock is <host path>.flock (one for the host, so a host claim and a device claim in
-# any repo never both pass their checks) and its directory stays <path>.guard (older copies'); the
-# marker below also stands in <path> while a host claim is live there, so an older copy in the
-# claimant's repo (it reads only <path>) takes no device; older copies in other repos never saw
-# another repo's host claim. A marker so left in another repo's <path> goes at that repo's next
-# claim, release, record, status or check. Never kills any process.
+# Host path (the whole-host claim, #626): --host-path; else <state root>/host-claim.lock, one file
+# for the host whatever the current directory's repo, when <path> is in the state root's layout
+# (<state root>/device.lock or <state root>/<dir>/device.lock, however it was named: --path and
+# --state-dir naming a repo's file still see the host claim); else <path> itself (a dir named by
+# --path, --state-dir or ORCHESTRATE_DEVICE_LOCK_DIR outside the state root keeps everything, as
+# before). When the host path is not <path>, the guard's flock is <host path>.flock (one for the
+# host, so a host claim and a device claim in any repo never both pass their checks) and its
+# directory stays <path>.guard (older copies'). Older copies read only <path>: while the host
+# claim is live, every guarded run (claim, release, record, and a status or check that finds a
+# stand-in out of date) writes in its <path> a copy of the host lock, its lines then
+# "copy=host-claim", in place of the marker. An older copy reads the copy as the live holder
+# (same name, pid, start and time), so in the claimant's repo, and in any repo where this copy
+# has run since, it claims no device and no host; in other repos it does not see the claim (it
+# never saw another repo's). This copy reads a copy as a stand-in, never a holder: it is rewritten
+# when the host lock changes (a record) and removed when the claim ends (the release removes every
+# copy of its token under the state root; a dead claimant's goes at that repo's next guarded run,
+# status or check). Residual: an older copy run under the claimant's own --name may record into,
+# re-claim or release the copy, not the host file. Never kills any process.
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
 case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esac
@@ -136,6 +145,7 @@ cmd=${1:-}
 if [[ -n "$cmd" ]]; then shift; fi
 name="" pid=$PPID path="" hpath="" repo="" stale=9 token="" sdir="" devs="" avd="" sim=0 host=0
 marker_name=per-device-locks marker_at=9999999999   # the marker in <path> (see the header)
+copy_line=copy=host-claim   # the last line of a copy of the host claim in <path> (see the header)
 # add_dev ID: append ID to devs once; exit 2 when its lock file name would be too long, or when
 # another ID of this call differs from it only in case.
 add_dev() {
@@ -196,6 +206,16 @@ if [[ -z "$path" ]]; then
     fi
   fi
 fi
+# A path in the state root's own layout (<state root>/device.lock or <state root>/<dir>/device.lock,
+# as --path, --state-dir or ORCHESTRATE_DEVICE_LOCK_DIR may name it) still has the host claim in
+# <state root>/host-claim.lock, so a caller naming a repo's file sees the host claim (#626).
+if [[ -z "$hpath" && "${path##*/}" == device.lock ]]; then
+  d=$(orch_state_root)
+  if [[ -d "$d" && -d "${path%/*}" ]]; then
+    rp=$(cd -P "$d" && pwd) pp=$(cd -P "${path%/*}" && pwd)
+    if [[ "$pp" == "$rp" || "${pp%/*}" == "$rp" ]]; then hpath="${d%/}/host-claim.lock"; fi
+  fi
+fi
 [[ -n "$hpath" ]] || hpath=$path
 if [[ "$hpath" != "$path" ]]; then mkdir -p "${hpath%/*}"; fi
 if [[ "$cmd" == where ]]; then printf 'path %s\nhost %s\n' "$path" "$hpath"; exit 0; fi
@@ -224,16 +244,18 @@ if [[ "$hpath" != "$path" ]]; then split=yes; fi
 read_lock() {
   [[ -f "$lk" ]] || return 1
   local l1="" a
-  h_pid="" h_at="" h_name="" h_token="" h_start="" h_devs="" extra="" third=""
-  { read -r l1 || true; read -r extra || true; read -r third || true; } <"$lk"
-  h_raw=$l1$'\n'$extra$'\n'$third
+  h_pid="" h_at="" h_name="" h_token="" h_start="" h_devs="" h_copy=no extra="" third="" fourth=""
+  { read -r l1 || true; read -r extra || true; read -r third || true; read -r fourth || true; } <"$lk"
+  h_raw=$l1$'\n'$extra$'\n'$third$'\n'$fourth
   read -r h_pid h_at h_name <<<"$l1" || true
   if [[ "$third" == devices=* ]]; then h_devs=${third#devices=}; fi
+  if [[ "$third" == "$copy_line" || "$fourth" == "$copy_line" ]]; then h_copy=yes; fi
   if [[ "${extra:-}" == token=* ]]; then
     h_token=${extra#token=}
     h_token=${h_token%% *}
     [[ "$extra" == *" start="* ]] && h_start=${extra#* start=}
   fi
+  h_key="$l1"$'\n'"$h_token"$'\n'"$h_start"$'\n'"$h_devs"   # what a copy of this lock must match
   if ! [[ "$h_pid" =~ ^[0-9]+$ && -n "$h_at" ]]; then
     # Empty or partly written: held while its writer may still be writing it (see the header).
     a=$(exec 9>&-; mtime_age "$lk")
@@ -258,10 +280,10 @@ read_lock() {
 }
 # lock_unchanged: the lock file still reads exactly as read_lock read it (h_raw).
 lock_unchanged() {
-  local a="" b="" c=""
+  local a="" b="" c="" e=""
   [[ -f "$lk" ]] || return 1
-  { read -r a || true; read -r b || true; read -r c || true; } <"$lk"
-  [[ "$a"$'\n'"$b"$'\n'"$c" == "$h_raw" ]]
+  { read -r a || true; read -r b || true; read -r c || true; read -r e || true; } <"$lk"
+  [[ "$a"$'\n'"$b"$'\n'"$c"$'\n'"$e" == "$h_raw" ]]
 }
 
 # The guard: a kernel flock on $flock (fd 9), and, holding it, the older copies' guard directory
@@ -382,7 +404,7 @@ put_lock() {
 clear_judged() {
   lk=$1
   read_lock || return 0
-  [[ "$live" != yes || "$h_name" == "$name" ]] || is_marker || return 1
+  [[ "$live" != yes || "$h_name" == "$name" ]] || is_stand_in || return 1
   lock_unchanged || return 1
   rm -f "$1" 9>&-
 }
@@ -417,7 +439,7 @@ host_wide_holder() {
   for f in "$d"/device.lock "$d"/*/device.lock; do
     [[ -e "$f" && "$f" != "$path" ]] || continue
     lk=$f
-    if read_lock && ! is_marker && [[ "$live" == yes && "$h_name" != "$name" ]]; then o_dev=""; return 0; fi
+    if read_lock && ! is_stand_in && [[ "$live" == yes && "$h_name" != "$name" ]]; then o_dev=""; return 0; fi
   done
   return 1
 }
@@ -438,49 +460,78 @@ token_devices_into() {
 }
 # is_marker: the lock just read is the marker older copies see while device locks are live.
 is_marker() { [[ "$h_name" == "$marker_name" && "$h_pid" == 0 && "$h_at" == "$marker_at" ]]; }
-# sync_marker (under the guard, as a claim, release or record ends): the marker is in <path>
-# exactly while a device lock (or a host claim in its own file) is live and no live host claim is
-# in <path>.
-sync_marker() {
-  local f any=no t tmp="$path.new.$$"
+# is_stand_in: the lock just read is a marker or a copy of the host claim (#626): what this copy
+# writes in <path> for older copies, never a holder of its own.
+is_stand_in() { is_marker || [[ "$h_copy" == yes ]]; }
+# want_stand_in: what <path> should hold for older copies; sets want to copy (a live host claim in
+# its own file; want_key is its h_key and want_lines its lines), marker (a live device lock) or none.
+want_stand_in() {
+  local f
+  want=none want_key="" want_lines=""
+  if read_host && [[ "$live" == yes ]]; then
+    want=copy want_key=$h_key
+    want_lines=$(exec 9>&-; sed -n '1,3p' "$hpath")
+    [[ "$want_lines" == *$'\n'token=* ]] || want=none   # still being written: next time
+    return 0
+  fi
   for f in "$ddir"/*.lock; do
     [[ -e "$f" ]] || continue
     lk=$f
-    if read_lock && [[ "$live" == yes ]]; then any=yes; break; fi
+    if read_lock && [[ "$live" == yes ]]; then want=marker; return 0; fi
   done
-  # A live host claim in its own file keeps older copies out of <path> too (#626).
-  if [[ "$any" == no ]] && read_host && [[ "$live" == yes ]]; then any=yes; fi
+}
+# stand_in_ok: the stand-in just read from <path> is the one want_stand_in asked for.
+stand_in_ok() {
+  if is_marker; then [[ "$want" == marker ]]; else [[ "$want" == copy && "$h_key" == "$want_key" ]]; fi
+}
+# sync_marker (under the guard, as a claim, release or record ends): <path> holds a copy of the
+# host claim while one is live in its own file, else the marker while a device lock is live, else
+# no stand-in; a live lock that is no stand-in (an older copy's host claim) stays.
+sync_marker() {
+  local t tmp="$path.new.$$"
+  want_stand_in
   lk=$path
   if read_lock; then
-    if is_marker; then
-      if [[ "$any" == no ]] && lock_unchanged; then rm -f "$path" 9>&-; fi
-      return 0
+    if is_stand_in; then
+      if stand_in_ok; then return 0; fi
+    else
+      # A live host claim (or one an older copy is still writing): older copies see it already.
+      [[ "$live" != yes && "$want" != none ]] || return 0
     fi
-    # A live host claim (or one an older copy is still writing): older copies see it already.
-    [[ "$live" != yes && "$any" == yes ]] || return 0
     lock_unchanged || return 0
     rm -f "$path" 9>&-
   fi
-  [[ "$any" == yes ]] || return 0
-  t=$(exec 9>&-; od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
-  if { printf '0 %s %s\ntoken=%s start=\n' "$marker_at" "$marker_name" "$t" >"$tmp"; } 2>/dev/null; then
-    perl -e 'link($ARGV[0], $ARGV[1]) or exit 1' "$tmp" "$path" 9>&- 2>/dev/null || true
-  fi
+  case "$want" in
+    copy) { printf '%s\n%s\n' "$want_lines" "$copy_line" >"$tmp"; } 2>/dev/null || return 0 ;;
+    marker)
+      t=$(exec 9>&-; od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
+      { printf '0 %s %s\ntoken=%s start=\n' "$marker_at" "$marker_name" "$t" >"$tmp"; } 2>/dev/null || return 0 ;;
+    *) return 0 ;;
+  esac
+  perl -e 'link($ARGV[0], $ARGV[1]) or exit 1' "$tmp" "$path" 9>&- 2>/dev/null || true
   rm -f "$tmp" 9>&- 2>/dev/null || true
 }
-# stale_marker: 0 when <path> holds the marker and no device lock (nor host claim in its own
-# file) is live.
-stale_marker() {
-  local f
-  lk=$path
-  read_lock && is_marker || return 1
-  for f in "$ddir"/*.lock; do
-    [[ -e "$f" ]] || continue
+# drop_copies T (split, under the guard, the host claim T just released): remove the copies of it
+# that runs in other repos left in their <path> (this one's goes in sync_marker), while each still
+# reads as judged.
+drop_copies() {
+  local f d=${hpath%/*}
+  [[ -n "$1" ]] || return 0
+  for f in "$d"/device.lock "$d"/*/device.lock; do
+    [[ -e "$f" && "$f" != "$path" ]] || continue
     lk=$f
-    if read_lock && [[ "$live" == yes ]]; then return 1; fi
+    if read_lock && [[ "$h_copy" == yes && "$h_token" == "$1" ]] && lock_unchanged; then rm -f "$f" 9>&-; fi
   done
-  if read_host && [[ "$live" == yes ]]; then return 1; fi
-  return 0
+}
+# stale_marker: 0 when <path> holds a stand-in that is not the one wanted (the device locks or
+# host claim it stood for are gone).
+stale_marker() {
+  lk=$path
+  read_lock && is_stand_in || return 1
+  want_stand_in
+  lk=$path
+  read_lock && is_stand_in || return 1
+  ! stand_in_ok
 }
 # host_record (under the guard, the host lock just read, $lk): add each --device to its devices
 # list, setting all to the new list; 1 when the lock changed since it was read.
@@ -541,7 +592,7 @@ case "$cmd" in
     # holder: the device locks it stands for are listed below.
     if read_host; then host_line; fi
     lk=$path
-    if read_lock && ! is_marker; then host_line; fi
+    if read_lock && ! is_stand_in; then host_line; fi
     if [[ "$host" == 1 ]]; then
       # One line: the first live one, else the first one, else free.
       pick=""
@@ -552,7 +603,7 @@ case "$cmd" in
     fi
     for i in ${hl[@]+"${!hl[@]}"}; do echo "${hl[i]}"; any=yes; done
     if [[ "$marker_left" == yes ]]; then
-      echo "marker per-device-locks at $path with no live device lock: older copies are refused until it goes; clear it with device-lock.sh release --name <any name>"
+      echo "marker per-device-locks (or a copy of a host claim) at $path with no live claim it stands for: older copies are refused until it goes; clear it with device-lock.sh release --name <any name>"
       any=yes
     fi
     # One line per device claim: its device locks grouped by token (a partly written one alone).
@@ -592,7 +643,7 @@ case "$cmd" in
         exit 0
       fi
       lk=$path
-      if read_lock && ! is_marker && [[ "$live" == yes ]]; then
+      if read_lock && ! is_stand_in && [[ "$live" == yes ]]; then
         [[ "$h_name" == "$name" ]] || { echo "held by $h_name (pid $h_pid, ${age}s) for the whole host"; exit 3; }
         host_record || { echo "lost the race for $path"; exit 3; }
         echo "claimed"
@@ -624,7 +675,7 @@ case "$cmd" in
     # <path>, and every repo's device locks under the state root.
     if read_host && [[ "$live" == yes && "$h_name" != "$name" ]]; then echo "held by $h_name (pid $h_pid, ${age}s)"; exit 3; fi
     lk=$path
-    if read_lock && ! is_marker; then
+    if read_lock && ! is_stand_in; then
       if [[ "$live" == yes && "$h_name" != "$name" ]]; then echo "held by $h_name (pid $h_pid, ${age}s)"; exit 3; fi
     fi
     if any_device_holder; then echo "held by $h_name (pid $h_pid, ${age}s) on device $o_dev: release the device claims first (device-lock.sh release --name $h_name)"; exit 3; fi
@@ -652,7 +703,7 @@ case "$cmd" in
       if read_lock && holder_match && lock_unchanged; then rm -f "$f" 9>&-; removed=$((removed + 1)); fi
     done
     lk=$path
-    if read_lock && ! is_marker; then
+    if read_lock && ! is_stand_in; then
       if holder_match; then
         if lock_unchanged; then rm -f "$path" 9>&-; removed=$((removed + 1)); fi
       elif [[ -n "$token" ]]; then
@@ -661,7 +712,7 @@ case "$cmd" in
     fi
     if read_host; then
       if holder_match; then
-        if lock_unchanged; then rm -f "$hpath" 9>&-; removed=$((removed + 1)); fi
+        if lock_unchanged; then rm -f "$hpath" 9>&-; removed=$((removed + 1)); drop_copies "$h_token"; fi
       elif [[ -n "$token" ]]; then
         mismatch=yes
       fi
@@ -679,7 +730,7 @@ case "$cmd" in
     take_guard || exit 3
     lk=$path
     if { read_host && [[ "$live" == yes && "$h_token" == "$token" ]]; } ||
-      { lk=$path; read_lock && ! is_marker && [[ "$live" == yes && "$h_token" == "$token" ]]; }; then
+      { lk=$path; read_lock && ! is_stand_in && [[ "$live" == yes && "$h_token" == "$token" ]]; }; then
       # A host claim (its own file, #626, or <path>): its lock lists the devices.
       host_record || { echo "not the holder: no live lock with that token"; exit 4; }
       echo "recorded $all"
@@ -732,7 +783,7 @@ case "$cmd" in
     dev_file_into lk "$dev"
     if { ! read_lock || [[ "$live" != yes ]]; } && ! { read_host && [[ "$live" == yes ]]; }; then
       lk=$path
-      if ! read_lock || [[ "$live" != yes ]] || is_marker; then
+      if ! read_lock || [[ "$live" != yes ]] || is_stand_in; then
         # No lock covers ID: name the caller's own device claim, when it has one.
         for f in "$ddir"/*.lock; do
           [[ -e "$f" ]] || continue
