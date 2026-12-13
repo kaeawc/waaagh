@@ -152,7 +152,10 @@ done <"$work/rows"
 
 # 1 and 2: spans against rows. A row's own span is one equal to its cmd (`...` or `…` in the span
 # matching any text), or one its cmd holds that is no row's whole cmd and no fragment: a part of a
-# longer example, such as the script of `xargs -I{} sh -c '<script>'`. A row is covered when its
+# longer example, such as the script of `xargs -I{} sh -c '<script>'`. A part that is some row's
+# whole quoted script ('<span>' or "<span>") is own only for the rows it is that of: `find src/{}
+# -type f` is the example of `xargs -I{} sh -c 'find src/{} -type f'`, not of a row whose longer
+# script holds it, which needs its own span (#749). A row is covered when its
 # line holds an own span: `xargs rm -r` is not covered by the `xargs rm` of another row. A span that
 # is an example on one line and a fragment on another (`xargs rm`) is listed as `@<line> <span>`,
 # which exempts it on that line only.
@@ -168,11 +171,12 @@ cover() {
     my (@spans, %frag, %fragat, @rows, %whole);
     open my $fh, "<", $fragsf or die;
     while (<$fh>) { chomp; if (/^@(\d+) (.*)$/) { $fragat{"$1\t$2"} = 1 } else { $frag{$_} = 1 } }
-    open $fh, "<", $spansf or die; while (<$fh>) { chomp; my ($l, $s) = split /\t/, $_, 2; my $p = pat($s); push @spans, [$l, $s, $p, qr/^$p$/s, qr/$p/s] }
+    open $fh, "<", $spansf or die; while (<$fh>) { chomp; my ($l, $s) = split /\t/, $_, 2; my $p = pat($s); push @spans, [$l, $s, $p, qr/^$p$/s, qr/$p/s, qr/\x27$p\x27|"$p"/s] }
     sub isfrag { my $sp = shift; $frag{$sp->[1]} || $fragat{"$sp->[0]\t$sp->[1]"} }
     open $fh, "<", $rowsf or die; while (<$fh>) { chomp; my @f = split /\x1f/, $_, -1; push @rows, \@f }
     for my $sp (@spans) { $whole{$sp->[1]} //= (grep { $_->[1] =~ $sp->[3] } @rows) ? 1 : 0 }
-    sub own { my ($sp, $cmd) = @_; $cmd =~ $sp->[3] || (!isfrag($sp) && !$whole{$sp->[1]} && $cmd =~ $sp->[4]) }
+    my %quoted; for my $sp (@spans) { $quoted{$sp->[1]} //= (grep { $_->[1] =~ $sp->[5] } @rows) ? 1 : 0 }
+    sub own { my ($sp, $cmd) = @_; $cmd =~ $sp->[3] || (!isfrag($sp) && !$whole{$sp->[1]} && $cmd =~ $sp->[$quoted{$sp->[1]} ? 5 : 4]) }
     sub lines { my %u; sort { $a <=> $b } grep { !$u{$_}++ } @_ }
     my %at; for my $r (@rows) { $at{$r->[0]} = [lines(map { $_->[0] } grep { own($_, $r->[1]) } @spans)] }
     my ($bad, %move) = (0);
@@ -193,6 +197,21 @@ cover() {
         if (@c == 1) { $move{$n} = $c[0]; next }
         $left++;
         print STDERR "lane-safety-spec: corpus.tsv:$n: spec:$l left in place: " . (@c ? "lines @c both hold `$cmd` where the doc moved" : "no line where the doc around it moved holds `$cmd`") . "\n";
+      }
+      # Two lines never become one by a shift: a row moved onto a line where a row from another old
+      # line ends up, both owning a span of it, means one of two copies of the example went (#749).
+      # It stays, and the check reports it; until no such pair is left.
+      my %by = map { $_->[0] => $_ } @rows; my $merged = 1;
+      while ($merged) {
+        $merged = 0; my %end = map { $_->[0] => $move{$_->[0]} // $_->[5] } @rows;
+        for my $n (sort { $a <=> $b } keys %move) {
+          my ($cmd, $l, $to) = (@{$by{$n}}[1, 5], $move{$n});
+          my ($m) = grep { $end{$_->[0]} == $to && $_->[5] != $l && do { my $o = $_->[1]; grep { $_->[0] == $to && own($_, $cmd) && own($_, $o) } @spans } } @rows;
+          next unless $m;
+          delete $move{$n}; $left++; $merged = 1;
+          print STDERR "lane-safety-spec: corpus.tsv:$n: spec:$l left in place: line $to holds `$cmd` for spec:$m->[5] too, as if one copy went\n";
+          last;
+        }
       }
       open $fh, "<", $corpusf or die; my @lines = <$fh>; close $fh;
       for my $n (keys %move) { $lines[$n - 1] =~ s/\tspec:\d+(\r?\n?)$/\tspec:$move{$n}$1/ }
