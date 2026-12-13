@@ -53,7 +53,8 @@ case "$*" in
     id=${3%% *}; [ ! -f "$FX/running-$id" ] || { echo "run $id cannot be rerun; it is already running (HTTP 403)" >&2; exit 1; }
     touch "$FX/running-$id" ;;
   "pr merge"*) echo MERGED >"$FX/merged" ;;
-  "pr view"*) if [ -f "$FX/merged" ]; then echo '{"state":"MERGED","mergeCommit":{"oid":"feedface"}}'
+  "pr view"*) if [ -f "$FX/view-fail" ]; then echo "HTTP 502" >&2; exit 1
+    elif [ -f "$FX/merged" ]; then echo '{"state":"MERGED","mergeCommit":{"oid":"feedface"}}'
     else h=$(cat "$FX/live-head" 2>/dev/null || echo "$HEAD"); jq -n --arg h "$h" '{state: "OPEN", isDraft: false, isCrossRepository: false, headRefOid: $h,
       author: {login: "me"}, mergeable: "MERGEABLE", autoMergeRequest: null, labels: []}'; fi ;;
   *) echo "unexpected gh call: $*" >&2; exit 9 ;;
@@ -239,4 +240,141 @@ STUB
   [ "$status" -eq 9 ]
   [ "$output" = "unverified: PR 1 head moved from abcdef012 to 123456789 while it was judged red; nothing was recorded" ]
   [ "$(latest)" = ship ]
+}
+
+# A stand-in for one of the real scripts: it answers what $FX files say and passes the rest on.
+stub_triage() {
+  export REAL_SCRIPTS="$SCRIPTS"
+  cat >"$STUBS/failure-triage.sh" <<'STUB'
+#!/usr/bin/env bash
+if [ "$1" = rerun ] && [ -f "$FX/ft-rerun-rc" ]; then cat "$FX/ft-rerun-out"; exit "$(cat "$FX/ft-rerun-rc")"; fi
+if [ "$1" = decide ] && [ -f "$FX/ft-decide" ]; then cat "$FX/ft-decide"; exit 0; fi
+exec "$REAL_SCRIPTS/failure-triage.sh" "$@"
+STUB
+  chmod +x "$STUBS/failure-triage.sh"
+}
+stub_ledger() {
+  export REAL_SCRIPTS="$SCRIPTS"
+  cat >"$STUBS/review-ledger.sh" <<'STUB'
+#!/usr/bin/env bash
+if [ "$1" = latest ] && [ -f "$FX/ledger-latest-rc" ]; then
+  echo x >>"$FX/latest-calls"; n=$(grep -c x "$FX/latest-calls")
+  [ "$n" -lt "$(cat "$FX/ledger-latest-from")" ] || exit "$(cat "$FX/ledger-latest-rc")"
+fi
+if [ "$1" = record ] && [ -f "$FX/ledger-record-rc" ]; then echo "disk full"; exit "$(cat "$FX/ledger-record-rc")"; fi
+exec "$REAL_SCRIPTS/review-ledger.sh" "$@"
+STUB
+  chmod +x "$STUBS/review-ledger.sh"
+}
+
+@test "an unreadable review ledger when routing is exit 9: nothing is routed" {
+  stub_ledger
+  # The hold gate reads the ledger twice and gets its row; the third read, the router's, fails.
+  echo 4 >"$FX/ledger-latest-rc"
+  echo 3 >"$FX/ledger-latest-from"
+  red
+  [ "$status" -eq 9 ]
+  [ "$output" = "unverified: the review ledger could not be read (review-ledger.sh latest); nothing was attempted" ]
+  [ "$(count '^job-log')" -eq 0 ]
+  grep -q $'\trefused: review ledger unreadable' "$STATE/merges.log"
+}
+
+@test "a ship recorded at another name of this head covers it: the red is routed (a flake re-run)" {
+  export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1
+  g="$BATS_TEST_TMPDIR/g"
+  git init -q "$g"
+  git -C "$g" -c user.name=t -c user.email=t@t.invalid commit -q --allow-empty -m one
+  sha=$(git -C "$g" rev-parse HEAD)
+  git -C "$g" tag reviewed
+  git -C "$g" update-ref refs/remotes/origin/main "$sha"
+  export ORCHESTRATE_GIT_DIR="$g"
+  echo "$sha" >"$FX/live-head"
+  printf '1\tBLOCK\t%s\tMERGEABLE\t1\tfail:sim\n' "${sha:0:9}" >"$FX/row"
+  rm "$STATE/reviews.tsv"
+  "$SCRIPTS/review-ledger.sh" record --repo o/r --pr 1 --verdict ship --head reviewed >/dev/null
+  run "$SCRIPTS/pr-merge.sh" --repo o/r --pr 1 --head "${sha:0:7}" --route-red --classifier "$BATS_TEST_TMPDIR/classify"
+  [ "$status" -eq 17 ]
+  [ "$(count '^run rerun 555 ')" -eq 1 ]
+}
+
+@test "a failing check with no run id in its log path is repaired, never re-run" {
+  stub_triage
+  mkdir -p "$FX/logs/x"
+  echo "sim failed: timeout" >"$FX/logs/x/9.log"
+  echo "$FX/logs/x/9.log" >"$FX/log-sim"
+  echo "rerun flake from the stub" >"$FX/ft-decide"
+  red
+  [ "$status" -eq 16 ]
+  [[ "$output" == *"(sim: rerun flake from the stub (no run to re-run))"* ]]
+  [ "$(count '^run rerun')" -eq 0 ]
+  [ "$(count '^classify')" -eq 0 ]
+  [ "$(latest)" = fix-first ]
+}
+
+@test "failure-triage.sh decide giving no answer is exit 9, nothing attempted" {
+  stub_triage
+  : >"$FX/ft-decide"
+  red
+  [ "$status" -eq 9 ]
+  [ "$output" = "unverified: PR 1 is red (sim) and failure-triage.sh decide gave no answer; nothing was attempted" ]
+  [ "$(count '^run rerun')" -eq 0 ]
+  [ "$(latest)" = ship ]
+  grep -q $'\tred: failure-triage.sh decide gave no answer for sim: none' "$STATE/merges.log"
+}
+
+@test "a rerun refused because the head moved (4) is exit 3, with its message" {
+  stub_triage
+  echo "stale: PR 1 head moved" >"$FX/ft-rerun-out"
+  echo 4 >"$FX/ft-rerun-rc"
+  red
+  [ "$status" -eq 3 ]
+  [ "$output" = "stale: PR 1 head moved" ]
+  [ "$(latest)" = ship ]
+  grep -q $'\trefused: head moved during --route-red' "$STATE/merges.log"
+}
+
+@test "a rerun that failure-triage.sh could not verify (9) is exit 9 and nothing is recorded" {
+  stub_triage
+  echo "unverified: the rerun log could not be written" >"$FX/ft-rerun-out"
+  echo 9 >"$FX/ft-rerun-rc"
+  red
+  [ "$status" -eq 9 ]
+  [ "$output" = "unverified: the rerun log could not be written; PR 1 is red" ]
+  [ "$(latest)" = ship ]
+}
+
+@test "a rerun log that cannot be written for the run's other check is exit 9" {
+  stub_triage
+  printf '1\tBLOCK\tabcdef012\tMERGEABLE\t1\tfail:sim,lint\n' >"$FX/row"
+  echo ok >"$FX/ft-rerun-out"
+  echo 0 >"$FX/ft-rerun-rc"
+  mkdir -p "$STATE/pr-reruns.tsv"
+  red
+  [ "$status" -eq 9 ]
+  [[ "$output" == *"run 555 of PR 1 was re-run but pr-reruns.tsv could not be written for lint" ]]
+  [ "$(latest)" = ship ]
+}
+
+@test "a head that cannot be read again after the checks were judged: exit 9, no fix-first" {
+  echo test-failure >"$FX/class"
+  cat >"$BATS_TEST_TMPDIR/classify" <<'STUB'
+#!/usr/bin/env bash
+touch "$FX/view-fail"
+echo test-failure
+STUB
+  red
+  [ "$status" -eq 9 ]
+  [ "$output" = "unverified: PR 1 is red (sim: triage classified verdict=test-failure) and its head could not be read again; nothing was recorded" ]
+  [ "$(latest)" = ship ]
+}
+
+@test "a repair the ledger cannot record is exit 9 and says why" {
+  stub_ledger
+  echo test-failure >"$FX/class"
+  echo 5 >"$FX/ledger-record-rc"
+  red
+  [ "$status" -eq 9 ]
+  [[ "$output" == "unverified: PR 1 is red (sim: triage classified verdict=test-failure) and its repair could not be recorded (review-ledger.sh exit 5: disk full)" ]]
+  [ "$(latest)" = ship ]
+  grep -q $'\tred: repair not recorded (review-ledger.sh exit 5)' "$STATE/merges.log"
 }
