@@ -3,6 +3,8 @@
 # spec:<line>, and lane-safety.sh agrees with each. The real contract, corpus and hook must pass;
 # small docs, corpora and stub hooks show each finding: an example with no row, a row whose example
 # moved or went, a disagreement, a known disagreement filed and one the hook has since fixed.
+# Under bashcov's xtrace every real hook call is slow (a shard timed out on them): there the tests
+# that judge with the real hook check the rows only (--no-judge), and the rest use stub hooks.
 # Run: bats dev-lane-safety-spec.bats
 
 setup() {
@@ -33,6 +35,9 @@ EOF
   } >"$T/corpus.tsv"
 }
 
+# traced: bashcov's xtrace is on, so the real hook is not called.
+traced() { [[ "${SHELLOPTS:-}" == *xtrace* ]]; }
+
 lint() { run "$LINT" --doc "$T/doc.md" --corpus "$T/corpus.tsv" --fragments "$T/frags" --known "$T/known.tsv" -j 2 "$@"; }
 
 # stub NAME DECISION: a hook that answers DECISION (allow: no output) to every command.
@@ -43,8 +48,7 @@ stub() {
 }
 
 @test "the real contract: every example has a row and the hook agrees with each" {
-  # Under bashcov's xtrace each hook call is slow: the coverage job checks the rows, not the hook.
-  if [[ "${SHELLOPTS:-}" == *xtrace* ]]; then
+  if traced; then
     run "$LINT" --no-judge
     echo "$output"
     [ "$status" -eq 0 ]
@@ -75,6 +79,7 @@ stub() {
 }
 
 @test "the small contract passes with the real hook" {
+  if traced; then lint --no-judge; [ "$status" -eq 0 ]; return; fi
   lint
   echo "$output"
   [ "$status" -eq 0 ]
@@ -84,7 +89,7 @@ stub() {
 @test "an example with no row fails, naming its line; a fragment needs none" {
   printf 'Also `rm -rf /` is denied, and `touch x` is a fragment.\n' >>"$T/doc.md"
   printf 'touch x\n' >>"$T/frags"
-  lint
+  lint --no-judge
   [ "$status" -eq 1 ]
   [[ "$output" == *'spec:6: no corpus row for the example `rm -rf /`'* ]]
   [[ "$output" != *'touch x'* ]]
@@ -94,11 +99,11 @@ stub() {
 @test "a row whose example moved names the line it is on now, and --fix-lines moves it" {
   sed -i.bak '1a\
 A new line.' "$T/doc.md"
-  lint
+  lint --no-judge
   [ "$status" -eq 1 ]
   [[ "$output" == *'corpus.tsv:2: spec:2 holds no span of the row`s command `rm -rf ~` (it is on line 3 now; --fix-lines moves it)'* ]]
   [[ "$output" == *'spec:3: no corpus row for the example `rm -rf ~`'* ]]
-  lint --fix-lines
+  lint --fix-lines --no-judge
   echo "$output"
   [ "$status" -eq 0 ]
   [[ "$output" == *"moved 6 rows"* ]]
@@ -109,7 +114,7 @@ A new line.' "$T/doc.md"
 @test "a row whose example is gone from the doc fails; a fragment anchors only a whole match" {
   printf 'rm -r -f x\tlane\tallow\trm\tspec:2\n' >>"$T/corpus.tsv"
   printf 'rm -r\tlane\tallow\trm\tspec:2\n' >>"$T/corpus.tsv"
-  lint
+  lint --no-judge
   [ "$status" -eq 1 ]
   [[ "$output" == *'corpus.tsv:9: spec:2 holds no span of the row`s command `rm -r -f x` (the example is gone from the doc)'* ]]
   [[ "$output" != *'corpus.tsv:10:'* ]]
@@ -133,11 +138,15 @@ A new line.' "$T/doc.md"
   [ "$status" -eq 0 ]
   [[ "$output" == *'known: spec:2 (main) `rm -rf ~`: doc says deny, hook says allow (#9001)'* ]]
   [[ "$output" == *"0 disagreements, 4 known"* ]]
-  # The real hook agrees with all four: each known entry is now stale.
-  lint
+  # A hook that denies agrees with three of them: each is now stale; the fourth (doc: ask) is a
+  # disagreement again, as the hook no longer answers the decision filed.
+  stub deny deny
+  LANE_SAFETY=$T/deny lint
   [ "$status" -eq 1 ]
   [[ "$output" == *'corpus.tsv:2: spec:2 (main) `rm -rf ~`: the hook now agrees (deny); drop it from the known file (#9001)'* ]]
-  [[ "$output" == *"4 findings"* ]]
+  [[ "$output" == *'corpus.tsv:7: spec:5 (main) `xargs rm -f`: doc says ask, the hook says deny [xargs-rm]'* ]]
+  # Three stale entries, xargs, and the two rows the doc allows (tee, kill 4242).
+  [[ "$output" == *"3 disagreements, 0 known; 6 findings"* ]]
 }
 
 @test "a hook that fails is a disagreement, never an allow" {
@@ -151,7 +160,7 @@ A new line.' "$T/doc.md"
   printf 'rm -rf ~\thome\tdeny\tx\tspec:2\n' >>"$T/corpus.tsv"
   printf 'rm -rf ~\tmain\tmaybe\tx\tspec:2\n' >>"$T/corpus.tsv"
   printf 'rm -rf ~\tmain\tdeny\t\tspec:2\n' >>"$T/corpus.tsv"
-  lint
+  lint --no-judge
   [ "$status" -eq 1 ]
   [[ "$output" == *"corpus.tsv:9: unknown cwd class 'home'"* ]]
   [[ "$output" == *"corpus.tsv:10: unknown decision 'maybe'"* ]]
@@ -168,6 +177,7 @@ A new line.' "$T/doc.md"
     printf 'rm -rf "<lane>/[h]x/l/.ssh"\tlane\tdeny\tglob-literal@brackets\tspec:6\n'
     printf 'ln -s <checkout> nl\tlane\tdeny\tln\tspec:6\n'
   } >>"$T/corpus.tsv"
+  if traced; then lint --no-judge; [ "$status" -eq 0 ]; return; fi
   lint
   echo "$output"
   [ "$status" -eq 0 ]
