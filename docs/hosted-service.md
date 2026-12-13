@@ -166,7 +166,7 @@ what the reviewing agent found, what changed since you last looked, and why the 
 | Checks beside the diff, with a rerun button | graft's foldout, reading waaagh's cache |
 | Git run as a subprocess with a time limit and typed errors | graft's `git-core`, for the host agent only |
 
-graft calls itself a one-night experiment and not polished. Its code is copied in pieces, with its licence
+graft calls itself a one-night experiment and not polished. Its code is copied in pieces, with its license
 and tests of our own, and is not a dependency.
 
 **Where a diff comes from.** The service has no checkout. It reads both versions of a file from GitHub by
