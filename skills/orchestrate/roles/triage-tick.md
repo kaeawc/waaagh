@@ -166,6 +166,14 @@ issue is the one fix lane's claim, and every READY PR keeps merging. `MAIN_RED` 
      Dispatch no review or repair for a PR in these lines: the `prs` line already leaves them out
      of its `reviews=` counts and the `rounds`/`review-loop` lines, naming them in `superseded=` (#578),
      and they get no `reviewed-draft` or `shipped-blocked` line (#590).
+   - External agent lanes, when the campaign has any (`{{SCRIPTS}}/../external-agents.md`): write the
+     live session IDs the chat system shows (membership plus the naming convention) to a file, one
+     per line, and run `"{{SCRIPTS}}/external-lane.sh" reconcile --live FILE --repo {{REPO}}`. Report
+     each `unknown:` (a live session with no lane, idle), `dead:` and `pending:` line; end dead
+     lanes with `--apply` only when the orchestrator's prompt says so. Then
+     `"{{SCRIPTS}}/external-lane.sh" pool --free K --live FILE --repo {{REPO}}` with K the
+     `cloud-ready` dispatch candidates; report a `low:` line (split large issues, do not file new
+     feature work).
 3. Re-run the snapshot only if you wrote something in step 2, and report its verdict line.
 
 ## Report (under 150 words)

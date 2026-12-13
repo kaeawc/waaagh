@@ -7,7 +7,7 @@ compiles the workspace once; more of them would each compile it again.
 | Job | What |
 | --- | --- |
 | `check` | rustfmt, clippy (default and all features), docs, every test, the data-layer tests on Postgres 17 and Valkey 8 |
-| `policy` | what compiles nothing: workflows, shell scripts, spelling, links, `unsafe`, `repo-rules.toml`, `cargo deny` (with RustSec advisories), `cargo shear`, TLC |
+| `policy` | what compiles nothing: workflows, shell scripts, spelling, links, `unsafe`, `repo-rules.toml`, `Cargo.lock` (lock-rules), `cargo deny` (with RustSec advisories), `cargo shear`, TLC |
 | `ci` | red if either failed. The one check to require, beside the plugin's `scripts` |
 
 `deploy.yml` adds one job after CI passes on main ([hosting.md](hosting.md)).
