@@ -25,6 +25,8 @@ while [[ $# -gt 0 ]]; do [[ "$1" != -o ]] || { cp "$ARCHIVE" "$2"; exit 0; }; sh
 EOF
 chmod +x "$tmp/bin/curl"
 export PATH="$tmp/bin:$PATH" ARCHIVE="$tmp/archive.tar.gz"
+# CI runs this under Actions: only the --github case below sets it.
+unset GITHUB_ACTIONS
 
 sums() {
   for t in x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-apple-darwin; do
