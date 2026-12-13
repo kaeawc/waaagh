@@ -57,3 +57,23 @@ the hours since the first. `triage-tick.sh snapshot` prints `rounds #a=1,#b=3` a
 `ORCHESTRATE_REVIEW_ROUND_CAP` (default 2), raising `review-loop=<n>`. A looping PR gets no further
 fix round: decline its optional threads (rule 2), file the rest as follow-ups
 (`review-followup.sh file`), review the delta (rule 3), and report it if it still cannot merge.
+
+## 5. Check the headers when a review returns; record before ready
+
+Run `review-ledger.sh check --findings FILE` as soon as a review returns. It runs the validation
+`record` runs and writes nothing (no state, ledger, hold or GitHub call; no `--pr` or `--head`), so
+an incomplete review is found while the reviewer can still fix it, not at record time. Record the
+verdict (`review-ledger.sh record`) before marking a PR ready or handing it to a merge loop, never
+after (simee #3511 was marked ready and looping before `record` refused it).
+
+A brief written outside `roles/review.md` (a tick template, a hand-written prompt) must copy its
+required header lines, or the reviewer will leave them out. There are three: `verdict:`,
+`input-meaning: changed|unchanged`, and, when the meaning is `changed`, a
+`## Callers of changed functions` section with at least one caller.
+
+## 6. A Hive worker may push new heads while its PR is held fix-first
+
+The worker can push after the PR was held and before the steer reaches it (simee #3513 went from
+`e8a14805` to `39253a42`). That is correct. The ledger keeps the head that was reviewed, and the
+next delta review runs from it (rule 3: `git diff <reviewed>..<new head>`). Do not re-review from
+scratch, and do not record against the new head without having reviewed it.
