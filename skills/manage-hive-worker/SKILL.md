@@ -58,6 +58,21 @@ need), and load a tool's schema before its first call.
 
 Report to the user per worker: one line of state, the PR, what it needs. No transcript dumps.
 
+## The account's slots are shared
+
+Every orchestrator on the account draws from one pool of running sessions (15; running means
+starting, working or waiting for an answer). `../orchestrate/scripts/hive-pool.sh` gives each
+repository a weighted fair share of it (`../orchestrate/hive-pool.md`). Save one `hive_workers`
+answer (`limit: 50`, every repository) to a file and pass it as `--workers`:
+
+- "How busy is Hive?": `hive-pool.sh report --repo owner/repo --workers FILE` prints the `hive:` line
+  (running per repository, each share, this repository's free slots).
+- A repository over its share launches nothing until its own workers finish. Never cancel another
+  repository's worker to free a slot: that is the owner's call. Archiving finished workers (below)
+  is allowed and frees nothing, since idle workers do not count.
+- A launch answered "Session limit reached" means the account is full: launch nothing more this
+  tick and do not count it as a failure.
+
 ## What a worker needs: taxonomy
 
 | Seen | Meaning | Do |
