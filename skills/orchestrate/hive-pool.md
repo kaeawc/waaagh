@@ -51,7 +51,10 @@ Every Hive launch goes through the pool, one at a time:
    - **exit 4**: no free slot. A `full` backoff is on, or free is 0. Launches of the last 60 s and
      tokens held longer count as running for their repository, so two orchestrators on this host
      never both launch into the last slot, and one orchestrator launching several workers against
-     the same saved `hive_workers` answer stops at its share.
+     the same saved `hive_workers` answer stops at its share. A launch or token dated after now (a
+     clock stepped back) counts too and is kept. A `hive_workers` answer saved after a launch can
+     already show that worker, so it counts twice for 60 s (300 s while its token is held): the pool
+     only under-launches for that while, so release promptly and re-read `hive_workers` once a tick.
    - **exit 5**: the pacer. Hive allows 20 launches a minute on the account, and 20 takes were
      recorded on this host in the last 60 s. The message says when the next one is allowed.
 2. Launch with `hive_launch_session`.

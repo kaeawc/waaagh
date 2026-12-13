@@ -26,9 +26,10 @@
 #   take   --repo O/R (--workers FILE | --running SPEC)
 #             before one Hive launch: under the pool lock, take a launch token and print its path.
 #             Refused (exit 4) while a `full` backoff is on or free is 0, counting as running for
-#             this repository every launch of the last 60 s and every token held longer; refused
-#             (exit 5) when 20 launches were taken in the last 60 s (the pacer: Hive allows 20 a
-#             minute on the account). Each take is recorded as a launch in <pool>/launches.
+#             this repository every launch of the last 60 s and every token held longer (one dated
+#             after now, from a clock stepped back or another host's skew, counts and is kept);
+#             refused (exit 5) when 20 launches were taken in the last 60 s (the pacer: Hive allows
+#             20 a minute on the account). Each take is recorded as a launch in <pool>/launches.
 #   release --token PATH
 #             when the launch returns, whatever its answer: drop the token take printed. A token
 #             not released expires 300 s after its take.
@@ -143,7 +144,6 @@ if [[ "$cmd" == beat ]]; then
   exit 0
 fi
 
-now=$(orch_now)
 # The launch and backoff state: under slot_lock on the pool directory, released on exit (#725).
 pool_lock() {
   mkdir -p "$pool/launch" 2>/dev/null || { echo "hive-pool.sh: cannot create $pool/launch" >&2; exit 3; }
@@ -155,20 +155,22 @@ put() {
   local tmp="$1.tmp.$$"
   { cat >"$tmp" && mv "$tmp" "$1"; } 2>/dev/null || { rm -f "$tmp"; echo "hive-pool.sh: cannot write $1" >&2; exit 3; }
 }
-# The end of the `full` backoff (epoch), 0 with none; a file that does not parse is none.
-full_until=0
-if [[ -f "$pool/full" ]]; then
-  fu=$(sed -n 's/^until=\([0-9]\{1,12\}\)$/\1/p' "$pool/full" 2>/dev/null || true)
+# read_clock: now, and the end of the `full` backoff (epoch, 0 with none; a file that does not
+# parse is none). full and take call it after pool_lock: a clock read before the lock can be
+# older than what another orchestrator wrote while this one waited (#750 review).
+read_clock() {
+  local fu=""
+  now=$(orch_now)
+  full_until=0
+  [[ ! -f "$pool/full" ]] || fu=$(sed -n 's/^until=\([0-9]\{1,12\}\)$/\1/p' "$pool/full" 2>/dev/null || true)
   [[ -z "$fu" ]] || full_until=$((10#$fu))
-fi
+}
 
 if [[ "$cmd" == full ]]; then
   pool_lock
+  read_clock
   until_t=$((now + 10#$for_s))
-  if [[ -f "$pool/full" ]]; then
-    fu=$(sed -n 's/^until=\([0-9]\{1,12\}\)$/\1/p' "$pool/full" 2>/dev/null || true)
-    [[ -z "$fu" ]] || ((10#$fu <= until_t)) || until_t=$((10#$fu))
-  fi
+  ((full_until <= until_t)) || until_t=$full_until
   printf 'until=%d\n' "$until_t" | put "$pool/full"
   at=""; orch_iso_into at "$until_t"
   echo "full until $at"
@@ -206,11 +208,15 @@ fi
 
 # Running counts as `repo<TAB>n` lines plus one `=<TAB>total` line.
 if [[ -n "$workers" ]]; then
-  counts=$(awk -F' — ' '
+  # A header count past max_n is refused, like --running (#750 review): exit 2 with the reason.
+  counts=$(awk -F' — ' -v max="$max_n" '
     /^[0-9]+ need input/ {
       for (i = 1; i <= split($0, part, "·"); i++) {
         s = part[i]; gsub(/^[[:space:]]+|[[:space:]]+$/, "", s)
-        if (s ~ /^[0-9]+ need input$/ || s ~ /^[0-9]+ running$/) head += s + 0
+        if (s !~ /^[0-9]+ need input$/ && s !~ /^[0-9]+ running$/) continue
+        v = s; sub(/ .*/, "", v)
+        if (length(v) > 4 || v + 0 > max) { bad = s; exit 2 }
+        head += v + 0
       }
       next
     }
@@ -222,7 +228,10 @@ if [[ -n "$workers" ]]; then
       if (r !~ /^[a-z0-9._-]+\/[a-z0-9._-]+$/) next
       n[r]++; listed++
     }
-    END { for (r in n) printf "%s\t%d\n", r, n[r]; printf "=\t%d\n", (head > listed ? head : listed) }' "$workers")
+    END {
+      if (bad != "") { printf "%s: a running count is a whole number up to %d, not: %s", FILENAME, max, bad; exit 2 }
+      for (r in n) printf "%s\t%d\n", r, n[r]; printf "=\t%d\n", (head > listed ? head : listed)
+    }' "$workers") || usage_err "$counts"
 else
   counts=$(tr ',' '\n' <<<"$running" | awk -F= 'NF == 2 { r = tolower($1); n[r] += $2; t += $2 }
     END { for (r in n) printf "%s\t%d\n", r, n[r]; printf "=\t%d\n", t }')
@@ -280,21 +289,25 @@ pool_prog='
     end'
 
 if [[ "$cmd" != take ]]; then
+  read_clock
   pool_jq "$cmd" ""
   exit 0
 fi
 
 # take: one launch token, under the lock, past the backoff, the pacer and this repository's free.
 pool_lock
+read_clock
+# A launch or token stamped after now (a clock stepped back, or another host's skew) is live, never
+# dropped: only an entry 60 s (a launch) or 300 s (a token) older than now is swept.
 recent=""
 if [[ -f "$pool/launches" ]]; then
-  recent=$(awk -F'\t' -v now="$now" 'NF == 2 && $1 ~ /^[0-9]+$/ && $1 <= now && now - $1 < 60 && $2 ~ /^[a-z0-9._-]+\/[a-z0-9._-]+$/' "$pool/launches")
+  recent=$(awk -F'\t' -v now="$now" 'NF == 2 && $1 ~ /^[0-9]+$/ && length($1) <= 12 && now - $1 < 60 && $2 ~ /^[a-z0-9._-]+\/[a-z0-9._-]+$/' "$pool/launches")
 fi
 held="" n_launch=0
 for t in "$pool/launch"/tok-*; do
   [[ -f "$t" ]] || continue
   read -r t_repo t_at _ <"$t" || true
-  if [[ "$t_repo" =~ ^[a-z0-9._-]+/[a-z0-9._-]+$ && "$t_at" =~ ^[0-9]{1,12}$ ]] && ((10#$t_at <= now && now - 10#$t_at < 300)); then
+  if [[ "$t_repo" =~ ^[a-z0-9._-]+/[a-z0-9._-]+$ && "$t_at" =~ ^[0-9]{1,12}$ ]] && ((now - 10#$t_at < 300)); then
     # A token still held after its launch left the 60 s window counts on its own.
     ((now - 10#$t_at < 60)) || held+="$t_repo"$'\n'
   else

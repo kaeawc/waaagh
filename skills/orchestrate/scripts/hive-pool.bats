@@ -199,6 +199,21 @@ beat() { ORCHESTRATE_NOW=$((ORCHESTRATE_NOW - ${3:-0})) "$HP" beat --repo "$1" -
   [ "${lines[0]}" = "o/a share=2 demand=2 running=0" ]
 }
 
+@test "a hive_workers header count over 1000 exits 2, as the usage header says (#750 review)" {
+  beat o/a 2
+  printf '0 need input · 99999999999999999999 running\n' >"$BATS_TEST_TMPDIR/huge.txt"
+  run hp report --repo o/a --workers "$BATS_TEST_TMPDIR/huge.txt"
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"a running count is a whole number up to 1000"* ]]
+  printf '1001 need input · 0 running\n' >"$BATS_TEST_TMPDIR/over.txt"
+  run hp free --repo o/a --workers "$BATS_TEST_TMPDIR/over.txt"
+  [ "$status" -eq 2 ]
+  printf '1000 need input · 0 running\n' >"$BATS_TEST_TMPDIR/max.txt"
+  run hp free --repo o/a --workers "$BATS_TEST_TMPDIR/max.txt"
+  [ "$status" -eq 0 ]
+  [ "$output" = 0 ]
+}
+
 @test "the usage header says every count from outside is capped at 1000 (#725)" {
   run "$HP" --help
   [ "$status" -eq 0 ]
@@ -314,6 +329,26 @@ beat() { ORCHESTRATE_NOW=$((ORCHESTRATE_NOW - ${3:-0})) "$HP" beat --repo "$1" -
   echo 30 >"$POOL/hive-cap"
   ORCHESTRATE_NOW=1790510441 run hp take --repo o/a --running ""
   [ "$status" -eq 0 ]
+  [ "$(wc -l <"$POOL/launches" | tr -d ' ')" = 20 ]
+}
+
+@test "take: a launch and token dated after now (a later clock took the last slot first) are live and kept (#750 review)" {
+  beat o/a 1
+  ORCHESTRATE_NOW=1790510401 run hp take --repo o/a --running ""
+  [ "$status" -eq 0 ]
+  tokb=$output
+  run hp take --repo o/a --running ""
+  [ "$status" -eq 4 ]
+  [ -e "$tokb" ]
+  [ "$(cat "$POOL/launches")" = "$(printf '1790510401\to/a')" ]
+}
+
+@test "take: 20 launches dated after now still hold the pacer, and none is dropped (#750 review)" {
+  beat o/a 9
+  mkdir -p "$POOL"
+  for i in $(seq 1 20); do printf '%s\to/other\n' "$((ORCHESTRATE_NOW + 1))"; done >"$POOL/launches"
+  run hp take --repo o/a --running ""
+  [ "$status" -eq 5 ]
   [ "$(wc -l <"$POOL/launches" | tr -d ' ')" = 20 ]
 }
 
