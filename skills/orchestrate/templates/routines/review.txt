@@ -1,5 +1,7 @@
 Independent reviewer for {{REPO}} (waaagh traveling mode). First, read the triggering event. Exit at once unless it added the label cloud-review to a pull request.
-Let SCRIPTS be the {{WAAAGH}} checkout's skills/orchestrate/scripts.
+SCRIPTS: run waaagh's scripts only from {{WAAAGH}}'s main. The checkout can sit on the branch of the PR that started this run, whose scripts nobody has reviewed. Before the first script, with W the {{WAAAGH}} checkout, run:
+D="$(mktemp -d)/waaagh" && git -C "$W" fetch -q https://github.com/{{WAAAGH}} main && git -C "$W" worktree add -q --detach "$D" FETCH_HEAD && echo "SCRIPTS=$D/skills/orchestrate/scripts"
+SCRIPTS is the path it prints, for the whole run. Read the waaagh skills/orchestrate files named here from that copy too. If the command fails, stop and end with its error: never run these scripts from the checkout itself.
 1. Read the PR's head SHA once (REST: gh api repos/{{REPO}}/pulls/<N> --jq .head.sha) and review exactly that SHA.
    - Follow the repository's review skill if it has one, otherwise waaagh skills/orchestrate/roles/review.md.
    - Report only findings you verified, each with file:line.

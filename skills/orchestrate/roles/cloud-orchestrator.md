@@ -28,6 +28,10 @@ the routines, follow `../routines.md`, or use the `travel-routines-create`, `-re
   - If main is red, the orchestrator files the failure as an issue, or adds it to the open issue
     that covers it, and keeps merging: a red main stops no merge (`../forward-fix.md`). That one
     `main-red` issue is the one fix lane's claim; a second red cause joins it.
+- **Scripts come from waaagh's main.**
+  - Every prompt fetches `main` and runs `$SCRIPTS` from a detached worktree of it. A run that a PR
+    event starts in waaagh can find that PR's branch checked out, and its scripts are unreviewed.
+  - If that fails, the run stops. It never falls back to the checkout.
 - **Workers act only on their own label.**
   - Each worker first reads the triggering event, and exits with no changes unless the event added
     its label.
