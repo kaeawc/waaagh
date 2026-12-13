@@ -59,6 +59,7 @@ git-net.bats	21
 github-outage.bats	9
 gql-read.bats	3
 hive-brain.bats	28
+hive-launch.bats	3
 holds.bats	35
 host-budget.bats	33
 host-load-gaps.bats	7
