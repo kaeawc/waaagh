@@ -1,0 +1,43 @@
+# Bazel build of the workspace's crates, beside Cargo (docs/bazel.md). Cargo.toml and Cargo.lock stay
+# the source of truth: crate_universe reads every third-party crate from them.
+bazel_dep(name = "platforms", version = "1.1.0")
+bazel_dep(name = "rules_rust", version = "0.75.0")
+bazel_dep(name = "toolchains_buildbuddy", version = "0.0.4")
+
+rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
+rust.toolchain(
+    edition = "2024",
+    # The same version as rust-toolchain.toml.
+    versions = ["1.99.1"],
+)
+use_repo(rust, "rust_toolchains")
+
+register_toolchains("@rust_toolchains//:all")
+
+crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate")
+crate.from_cargo(
+    name = "crates",
+    cargo_lockfile = "//:Cargo.lock",
+    manifests = [
+        "//:Cargo.toml",
+        "//apps/waaagh:Cargo.toml",
+        "//crates/waaagh-classify:Cargo.toml",
+        "//crates/waaagh-client:Cargo.toml",
+        "//crates/waaagh-core:Cargo.toml",
+        "//crates/waaagh-db:Cargo.toml",
+        "//crates/waaagh-jobs:Cargo.toml",
+        "//crates/waaagh-server:Cargo.toml",
+        "//crates/waaagh-telemetry:Cargo.toml",
+        "//crates/waaagh-testkit:Cargo.toml",
+        "//crates/waaagh-tls:Cargo.toml",
+    ],
+)
+use_repo(crate, "crates")
+
+# The remote machines (--config=rbe): Ubuntu 24.04 with GCC 13. A digest, not `latest`: the image is
+# part of every action's cache key, so a moving tag would hide what a cached result was built with.
+buildbuddy = use_extension("@toolchains_buildbuddy//:extensions.bzl", "buildbuddy")
+buildbuddy.platform(
+    container_image = "docker://gcr.io/flame-public/rbe-ubuntu24-04@sha256:be9853fc45092d2cf2bda3abed30d22182881659a50bf35c7125161d7cfc8a75",
+)
+buildbuddy.gcc_toolchain(gcc_major_version = "13")

@@ -1,0 +1,158 @@
+name: CI
+
+# Three jobs: `check` (format, lint, test), `policy` (what needs no compiling) and `ci`, the one to
+# require. What was cut from the template, and what to run by hand instead: docs/ci.md.
+#
+# This runs a stranger's code on every pull request from a fork, so it uses no secret, no
+# environment and a read-only token (the e2e test a_fork_reaches_no_secret_and_no_environment).
+#
+# Pushes to main share one concurrency group that never cancels: while a run goes, the newest push
+# waits and replaces any older waiting one. A pull request cancels its own superseded runs.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # CI builds from a restored cache, never from incremental state: skip writing it.
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  RUST_BACKTRACE: short
+  RUSTUP_MAX_RETRIES: 10
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      # A pull request runs only the steps its files can affect; main runs them all.
+      - id: changes
+        run: scripts/ci/changes.sh
+        env:
+          EVENT: ${{ github.event_name }}
+      # In the background: pulled and ready by the time the tests are built.
+      - if: steps.changes.outputs.rust == 'true'
+        run: scripts/ci/services.sh start 17
+      - if: steps.changes.outputs.rust == 'true'
+        uses: ./.github/actions/toolchain
+        with:
+          save: "true"
+      - if: steps.changes.outputs.rust == 'true'
+        run: cargo fmt --all --check
+      - if: steps.changes.outputs.rust == 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: check
+          save-if: ${{ github.event_name == 'push' }}
+      - id: tools
+        if: steps.changes.outputs.rust == 'true'
+        run: echo "list=$(scripts/ci/tools.sh install-action cargo-nextest)" >> "$GITHUB_OUTPUT"
+      - if: steps.changes.outputs.rust == 'true'
+        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        with:
+          tool: ${{ steps.tools.outputs.list }}
+      # recover.sh: a broken cache gets its narrow fix and one retry (docs/ci.md).
+      - name: Clippy, default features
+        if: steps.changes.outputs.rust == 'true'
+        run: scripts/ci/recover.sh cargo clippy --locked --all-targets --profile ci -- -D warnings
+      - name: Clippy, all features
+        if: steps.changes.outputs.rust == 'true'
+        run: scripts/ci/recover.sh cargo clippy --locked --all-targets --all-features --profile ci -- -D warnings
+      # Doctests are off, so this is what finds a broken link in the docs.
+      - name: Docs
+        if: steps.changes.outputs.rust == 'true'
+        run: scripts/ci/recover.sh cargo doc --locked --workspace --no-deps --all-features --profile ci
+        env:
+          RUSTDOCFLAGS: -D warnings
+      # On the in-memory fakes. Property tests use a fixed seed, so a result is reproducible.
+      # leak-check.sh fails a run that leaves a test directory or process behind.
+      - name: Tests
+        if: steps.changes.outputs.rust == 'true'
+        run: scripts/leak-check.sh scripts/ci/recover.sh cargo nextest run --locked --workspace --features waaagh/full --cargo-profile ci --profile ci
+        env:
+          PBT_SEED: "20261212"
+          PBT_FAILURE_DIR: none
+      - name: Data layer on real Postgres and Valkey
+        if: steps.changes.outputs.rust == 'true'
+        run: |
+          scripts/ci/services.sh wait
+          cargo nextest run --locked --workspace --features waaagh/full --cargo-profile ci --profile ci \
+            -E 'binary(e2e) & test(/postgres|valkey|on_test_backend/)'
+        env:
+          WAAAGH_TEST_DATABASE_URL: postgres://waaagh:waaagh@localhost:5417/waaagh?sslmode=disable
+          WAAAGH_TEST_VALKEY_URL: redis://localhost:6379/0
+      - name: loom
+        if: steps.changes.outputs.rust == 'true' && steps.changes.outputs.loom == 'true'
+        run: scripts/verify.sh --require loom
+
+  # Nothing here compiles this repository.
+  policy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - id: changes
+        run: scripts/ci/changes.sh
+        env:
+          EVENT: ${{ github.event_name }}
+      - id: tools
+        run: echo "list=$(scripts/ci/tools.sh install-missing shellcheck typos zizmor cargo-deny cargo-shear)" >> "$GITHUB_OUTPUT"
+      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        with:
+          tool: ${{ steps.tools.outputs.list }}
+      - run: scripts/ci/actionlint.sh
+      # Workflows, shell scripts, spelling, workflow security, links, and the scripts' own tests.
+      - run: scripts/lint.sh --require
+      - run: scripts/check-unsafe.sh
+      - run: scripts/ci/repo-rules.sh
+      # One version per crate, licenses, sources and RustSec advisories. These two only read the
+      # manifests, so GitHub's preinstalled Rust does.
+      - run: cargo deny --locked check
+        env:
+          RUSTUP_TOOLCHAIN: stable
+      - run: cargo shear
+        env:
+          RUSTUP_TOOLCHAIN: stable
+      - name: TLA+ safety
+        if: steps.changes.outputs.tla == 'true'
+        run: scripts/verify.sh --require tla
+
+  # The one check to require. On main it also lists the merges this run covers.
+  ci:
+    if: always()
+    needs: [check, policy]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/ci
+      - run: scripts/ci/result.sh
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          EVENT: ${{ github.event_name }}
+          WORKFLOW: ci.yml
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          GH_TOKEN: ${{ github.token }}

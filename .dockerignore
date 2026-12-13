@@ -1,0 +1,6 @@
+target
+.git
+certs
+.env
+.env.*
+user.bazelrc
