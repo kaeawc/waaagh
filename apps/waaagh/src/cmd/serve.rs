@@ -1,0 +1,123 @@
+use crate::backend::DbArgs;
+use crate::tlsargs::ServerTls;
+use anyhow::Context as _;
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+
+#[derive(clap::Args)]
+pub(crate) struct Args {
+    /// Address to listen on. Everything it serves is public.
+    #[arg(long, env = "WAAAGH_ADDR", default_value = "127.0.0.1:8080")]
+    addr: String,
+    /// Address for `/metrics` and `/readyz`, which show internals and ask for no secret: it must not
+    /// be reachable from the internet. Unset: they aren't served.
+    #[arg(long, env = "WAAAGH_INTERNAL_ADDR")]
+    internal_addr: Option<String>,
+    /// Grace period for in-flight requests on shutdown.
+    #[arg(long, value_parser = super::duration, default_value = "10s")]
+    shutdown_timeout: Duration,
+    /// Apply pending migrations before serving. Without a database it only warns.
+    #[arg(long, env = "WAAAGH_MIGRATE_ON_BOOT")]
+    migrate: bool,
+    /// Run background job workers in this process (Postgres-backed with --database-url). They query
+    /// the database several times a second, even when idle.
+    #[arg(long, env = "WAAAGH_JOBS")]
+    jobs: bool,
+    #[command(flatten)]
+    db: DbArgs,
+    #[command(flatten)]
+    tls: ServerTls,
+}
+
+pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
+    let clock: waaagh_core::clock::SharedClock = Arc::new(waaagh_core::clock::System);
+    let tls = a.tls.config(&[waaagh_tls::ALPN_H2, waaagh_tls::ALPN_HTTP11])?;
+
+    // A hosted service is deployed before its database exists, and has to pass its health check then.
+    if a.db.database_url.is_none() {
+        tracing::warn!("DATABASE_URL is not set: running without a database");
+    } else if a.migrate {
+        let applied = crate::backend::migrator(&a.db, false)?.up_all().await?;
+        tracing::info!(?applied, "migrations applied");
+    }
+    let metrics = Arc::new(waaagh_telemetry::metrics::Metrics::new("waaagh", env!("CARGO_PKG_VERSION")));
+    let state = waaagh_server::AppState::new(waaagh_server::Config {
+        clock: clock.clone(),
+        probes: crate::backend::probes(&a.db)?,
+        // A suspended Neon compute takes a moment to wake.
+        probe_timeout: Duration::from_secs(10),
+        metrics: metrics.clone(),
+        ..Default::default()
+    });
+    // Once, at boot: the health check never asks the database, so a wrong URL has to fail here.
+    if let Some(bad) = state.probe_all().await.into_iter().find(|p| !p.healthy) {
+        anyhow::bail!("{} is not answering: {}", bad.name, bad.err.unwrap_or_default());
+    }
+
+    let app = waaagh_server::router(state.clone());
+    let listener = bind(&a.addr).await?;
+    let internal = match &a.internal_addr {
+        Some(addr) => Some(bind(addr).await?),
+        None => None,
+    };
+
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let stopped = move || {
+        let mut rx = stop_rx.clone();
+        async move {
+            let _ = rx.wait_for(|s| *s).await;
+        }
+    };
+    let worker = if a.jobs {
+        let store = crate::backend::job_store(&a.db, clock.clone()).await?;
+        let job_metrics = metrics.with_registry(waaagh_jobs::JobMetrics::register);
+        Some(tokio::spawn(super::jobs::runner(store, clock).metrics(job_metrics).run(stopped())))
+    } else {
+        None
+    };
+    let internal = match internal {
+        Some(listener) => {
+            tracing::info!("metrics and readiness at http://{}", listener.local_addr()?);
+            Some(tokio::spawn(serve_internal(listener, state.clone(), stopped())))
+        }
+        None => None,
+    };
+
+    let scheme = if tls.is_some() { "https" } else { "http" };
+    tracing::info!(
+        addr = %listener.local_addr()?,
+        postgres = a.db.database_url.is_some(),
+        jobs = a.jobs,
+        "listening on {scheme}://{} (h1 + h2{})",
+        listener.local_addr()?,
+        if tls.is_some() { "" } else { "c" }
+    );
+    let shutdown = async move {
+        waaagh_server::shutdown_signal().await;
+        tracing::info!("shutdown requested; failing readiness and draining");
+        state.set_shutting_down();
+        let _ = stop_tx.send(true);
+    };
+    let opts = waaagh_server::ServeOptions { tls, shutdown_timeout: a.shutdown_timeout, ..Default::default() };
+    waaagh_server::serve(listener, app, opts, shutdown).await?;
+    if let Some(w) = worker {
+        let _ = w.await;
+    }
+    if let Some(i) = internal {
+        let _ = i.await;
+    }
+    Ok(())
+}
+
+async fn bind(addr: &str) -> anyhow::Result<tokio::net::TcpListener> {
+    tokio::net::TcpListener::bind(addr).await.with_context(|| format!("listening on {addr}"))
+}
+
+/// Serves metrics and probes beside the public listener until `stopped` resolves.
+async fn serve_internal(listener: tokio::net::TcpListener, state: waaagh_server::AppState, stopped: impl Future<Output = ()>) {
+    let opts = waaagh_server::ServeOptions { shutdown_timeout: Duration::from_secs(1), ..Default::default() };
+    if let Err(e) = waaagh_server::serve(listener, waaagh_server::internal_router(state), opts, stopped).await {
+        tracing::error!(error = %e, "the internal listener stopped");
+    }
+}

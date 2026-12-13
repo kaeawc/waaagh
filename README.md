@@ -105,6 +105,7 @@ marketplaces do not auto-update by default; turn it on under `/plugin` → Marke
 | `external-lane.sh` | External agent lanes (hosted coding agents steered through chat, `skills/orchestrate/external-agents.md`): `reserve` claims an issue in `lanes.tsv` before the dispatch (deduping a session still working with no PR) under a per-agent hourly cap, `bind` keys it by session ID, `release` drops it; `reconcile` against the live sessions (unknown, dead, pending) and `pool` (fewer free candidates than idle lanes) |
 | `decision.sh` | Owner decisions: `record` the "Owner decision (YYYY-MM-DD): ..." comment and clear `needs-decision`, `batch` the open ones into one question with every recommendation listed, `default` takes a stated default instead of a blocking question and queues it, `defaults` lists those for the report, `steps` lists owner-only steps; with `campaign.sh close-policy` and `issue-close.sh --as completed` (`skills/orchestrate/owner-decisions.md`) |
 | `relay.sh` | Peer-session relay ledger (`relay.tsv` in the state dir): `send` composes the message with the owner's words quoted verbatim and an ACK/DONE reply contract, `reply` applies a peer's ACK/DONE lines, `say` gives the exact queued / delivered / acknowledged / done wording for the owner, `check` exits 4 on messages past their window; for Hive workers, `send --hive` prints the `hive_message_session` call, `hive-ack` reads a saved follow answer, `resend` is the one resend and `hive-guard` checks a resume or a 409 relaunch (`skills/orchestrate/session-topology.md`) |
+| `hive-pool.sh` | One weighted fair share of the Hive account's running-session slots across every orchestrator (#718): `beat` publishes a repository's demand to the pool directory, `share`, `free` and `report` read a saved `hive_workers` answer (or `--running` counts); `engine-route.sh plan --free hive=auto` uses `free` (`skills/orchestrate/hive-pool.md`) |
 | `gate-slot.sh`, `heavy-build-slot.sh` | Host-wide gate semaphore (default 3) with a per-repo gate environment; named exclusive classes (`--class db`, or `gate_class` in `gate-env.sh`) for checks that must never run at once, such as DB-backed suites (#396); Gradle/Xcode builds run alone with capped workers; each lane gets a private build output dir (TMPDIR, XDG cache, Xcode derived data, Gradle project cache) from `build-dirs.tsv` (`_build_dirs.sh`, overridable per repo); bounded waits, stale-holder reclaim |
 | `shared-build.sh` | Verification and device lanes on one tree fingerprint build once: the first builds into a commit-keyed shared dir under a lock and writes a completion marker, the others wait (bounded) and reuse the artifacts read-only or as a copy; implementation lanes build privately; pruned to a keep count and size cap (`wt-cleanup.sh` build rows) |
 | `update-pace.sh` | Pace CI-starting branch updates (#219): `run --pr N...` calls update-branch in the order given, `gate` / `record` pace other pushers (the merge queue's base merges, the rebase bot); a per-pass cap, a gap between updates and an optional host-load gate (HOLD, BACKOFF or a heavy build defers the rest to the next pass). Off unless `ORCHESTRATE_UPDATE_CAP` / `_GAP` / `_HOST_GATE` are set: set them when CI runs on self-hosted runners on the lanes' host |
@@ -170,7 +171,69 @@ and from `<state dir>/lane-rules.md`.
   roots, pattern kills and quitting Simulator.app; inside a lane worktree it also blocks deletions
   and shell writes outside the lane (`skills/orchestrate/lane-safety.md`).
 
+## The hosted service
+
+waaagh is becoming a service on Fly, so that orchestration doesn't stop when a Mac does. The plan:
+[docs/hosted-service.md](docs/hosted-service.md). **Today it is a skeleton**, made from the
+[rust-build template](docs/template.md): an HTTP server with a health check and one static page, a
+database with migrations, and a background job queue. Everything above this section is the plugin,
+which works without it.
+
+How it is hosted, what a stranger can reach, and the one-time setup:
+[docs/hosting.md](docs/hosting.md). Working on it: [AGENTS.md](AGENTS.md) and
+[CONTRIBUTING.md](CONTRIBUTING.md).
+
+### Quick start
+
+```bash
+cargo run -p waaagh -- serve                             # http://127.0.0.1:8080, no database
+cargo run -p waaagh -- get http://127.0.0.1:8080/healthz # {"status":"ok"}
+```
+
+With Postgres, through Docker:
+
+```bash
+cargo run -p waaagh -- devup up postgres && eval "$(cargo run -q -p waaagh -- devup env)"
+cargo run -p waaagh --features postgres -- serve --migrate
+```
+
+`DATABASE_URL` is the app's database. `DATABASE_URL_DIRECT` is the same database without a
+connection pooler in between, for migrations and the job queue's `LISTEN`; leave it out when there
+is no pooler. `sslmode` is `disable`, `prefer` (the default) or `require`.
+
+### Commands
+
+`waaagh --help` lists them; `waaagh <command> --help` gives the flags. Only `serve` and `migrate` matter
+to the hosted service.
+
+| Command | |
+| --- | --- |
+| `waaagh serve` | the server (`--database-url`, `--migrate`, `--jobs`, `--internal-addr`) |
+| `waaagh migrate status\|up\|up-one\|down\|force\|list` | schema migrations (`--fake` needs no database) |
+| `waaagh jobs ping\|counts\|work` | enqueue, count and run background jobs |
+| `waaagh get`, `waaagh loadgen` | HTTP/1.1 + HTTP/2 client, load generator |
+| `waaagh cert` | self-signed certificates for development |
+| `waaagh devup up\|down\|ps\|logs\|restart\|env` | the local stack in [docker-compose.yml](docker-compose.yml) |
+| `waaagh scaffold crate\|command <name>` | generate a new crate or subcommand (`--dry-run`; never overwrites) |
+| `waaagh inspect --scenario steady\|bursty\|noisy` | the event bus under load, as a streaming report |
+
+### API
+
+The public listener (`--addr`) answers anyone. The internal one (`--internal-addr`, off by default)
+must not be reachable from the internet. Any other path is a 404.
+
+| Route | Listener | |
+| --- | --- | --- |
+| `GET /` | public | a static page that says what this is |
+| `GET /healthz` | public | the process answers; it never asks the database |
+| `GET /readyz` | internal | asks the database; 503 once shutdown starts |
+| `GET /metrics` | internal | Prometheus text: request counts and latency per route (and job counters with `--jobs`) |
+
+Errors use one envelope: `{"error": {"code": "...", "message": "..."}}`.
+
 ## Development
+
+The plugin and its shell engine (the service: [docs/development.md](docs/development.md)):
 
 ```
 shellcheck -S warning -x skills/orchestrate/scripts/*.sh skills/orchestrate/scripts/gh-shim/gh dev/*.sh
@@ -179,6 +242,8 @@ dev/test.sh --ignore-sigpipe   # the same with SIGPIPE ignored, as on GitHub's r
 dev/test.sh --bashcov-shellopts   # the same with bashcov's exported errexit/nounset/pipefail (CI runs this)
 git config core.hooksPath dev/githooks   # the pre-push check, dev/pre-push.sh: only what the push affects, 120 s cap
 dev/coverage.sh             # line coverage per script (needs: gem install bashcov)
+dev/lane-safety-oracle.sh --cases 2000 --seed 7   # generated commands vs lane-safety.sh, allowed ones run in a sandbox (#490)
+dev/lane-safety-ast-diff.sh  # lane-safety.sh's tokenizer vs shfmt's AST over testdata/lane-safety (#641; needs shfmt, else skipped)
 dev/coverage.sh skills/orchestrate/scripts/job-log.bats   # only these suites: partial numbers, said so
 dev/coverage.sh --changed   # only the suites naming scripts changed vs origin/main, then their floors (a lane's check: seconds to a few minutes; a full run is ~20 min)
 dev/coverage.sh --check dev/coverage-floor.tsv   # floors vs the last run; CI runs them on main and on PRs that change scripts (coverage.yml)

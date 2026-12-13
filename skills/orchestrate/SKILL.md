@@ -148,6 +148,11 @@ engine's claims before dispatching, so that two engines never take the same issu
   policy or admission bypass) goes to a worker at once. To hold a Hive or cloud PR for a fix-first
   repair, mark it draft (`gh pr ready N --undo`) and record `review-ledger.sh fix`. After the new
   head gets a `ship`, mark it ready again (`gh pr ready N`).
+- **One pass for every engine's PRs:** the PR shepherd (`roles/pr-shepherd.md`, `scripts/shepherd.sh
+  pass`, #454) prints one action per open PR (review, hold, repair, re-review, ready, merge,
+  follow-up) from the ledger and `pr-ready.sh`, does the draft hold and the merges itself, and
+  lists the PRs that merged before their review returned. Never hand-write a merge, watch or
+  review loop, or keep verdicts outside `review-ledger.sh`.
 - Before you push a local fix to a Hive branch, check that its PR is still open and its worker has
   ended (the PR is a single-writer branch). Run Hive workers that touch the same file one at a time.
 - A worker's question belongs to the owner: relay it word for word and never answer it yourself.
@@ -179,7 +184,8 @@ engine's claims before dispatching, so that two engines never take the same issu
   host for a quiet-host measurement and is refused while any device claim is live; `status` lists
   every holder. `claim` prints a token; release with `--token` (or `--name` once the
   holder PID is dead). From a short-lived subshell use `--no-pid`. Dead or reused-PID holders are
-  reclaimable; `--state-dir`/`ORCHESTRATE_DEVICE_LOCK_DIR` work outside a repo. Never run
+  reclaimable; a `--host` claim is one file for the whole host (`<state root>/host-claim.lock`,
+  #626) unless `--state-dir`/`ORCHESTRATE_DEVICE_LOCK_DIR` names one shared dir. Never run
   concurrent whole-suite sweeps on one host.
 - **Device-call safety.** Every device call names its device explicitly or runs inside a held
   session: a sessionless call can auto-target the user's own device. Never read a device-listing
@@ -206,6 +212,8 @@ engine's claims before dispatching, so that two engines never take the same issu
   `jj workspace add "$("$SCRIPTS/wt-root.sh" path <lane>)"`). On macOS the plugin's
   `worktree-guard.sh` hook refuses any other path and any path it cannot spell out: resolve
   `wt-root.sh path` first, then pass the literal path to `git worktree add`; see `skills/orchestrate/host-load.md` → Worktrees out of Spotlight.
+  In a Rust repository with `ORCHESTRATE_CARGO_SEED=1`, run `"$SCRIPTS/cargo-seed.sh" seed --dir <path>`
+  next, before any edit (host-load.md → Cargo targets seeded from a main-branch baseline).
 - **Never edit a running shell script in place.** Bash reads scripts incrementally, so an in-place
   edit corrupts the live run. Write the new version beside it and `mv` it into place.
 - **Check lane identity and artifacts, not the word "completed".** The lane's worktree must show
@@ -481,7 +489,8 @@ whenever an agent reports or a PR changes. Do not tick on a timer unless the own
    branch `work/<issue>-<slug>`, whoever drives the lane. Nothing may select PRs by that name:
    the merge bot selects by author and readiness and excludes by labels, and `pr-ready.sh` reports
    any otherwise-ready PR an exclusion hid as `ready-but-skipped=<n>`. Hive and cloud work goes
-   through the same claim check (`--agent hive:<session>` / `cloud:<trigger>`).
+   through the same claim check (`--agent hive:<session>` / `cloud:<trigger>`), and `engine-route.sh plan` (`routing.md`, "Across engines") chooses the
+   engine per issue from every engine's claims, so no issue goes to two engines.
 7. **Report** only what changed, in the fixed order of `reporting.md`: main health, merges,
    dispatches, closes, owner blockers, then the cumulative counts from
    `"$SCRIPTS/counters.sh" show` (bump them as events happen), never from recall. Keep it to a few
@@ -783,7 +792,10 @@ their wall caps, and lanes re-run them, which makes it worse.
 - **Finished worktrees** go through `"$SCRIPTS/wt-cleanup.sh"` (dry run; `--apply` to remove): only
   clean, idle, pushed, unlocked, unprotected worktrees nobody is working in, via `git worktree
   remove` without `--force`. A worktree that is any process's cwd is never removed; run it each
-  tick with `--pr-closed` and a worktree budget (`--max-count`, `--max-gb`).
+  tick with `--pr-closed` and a worktree budget (`--max-count`, `--max-gb`). In a Rust repository add
+  `--cargo` to sweep quarantined cargo targets and oversized `incremental/` dirs too, and run a
+  lane's cargo gates through `cargo-seed.sh recover` (host-load.md → Cargo targets seeded from a
+  main-branch baseline).
 - **Admission names the cause.** `"$SCRIPTS/host-load.sh"` admits a lane only below 1.5x the CPU
   count with 8 GB free, and lists the top processes by CPU and RSS with their worktrees. When
   Spotlight or `fseventsd` leads, shrink the worktree set and raise the owner action. Thresholds,

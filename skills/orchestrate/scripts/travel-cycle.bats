@@ -60,6 +60,26 @@ calls() { [ -f "$FX/calls" ] || { echo 0; return; }; grep -cF -- "$1" "$FX/calls
   [ "$(calls main-health)" -eq 0 ]
 }
 
+@test "another repository's push during the pass costs nothing; a lease that stays held is reported" {
+  git clone -q "$T/store.git" "$T/other" 2>/dev/null
+  # The push lands in the middle of the pass, after the lease is taken.
+  stub main-health.sh '"$REAL/travel-store.sh" journal --actor x --action n --push --store "$OTHER" --repo o/other >/dev/null'
+  REAL="$SCRIPTS" OTHER="$T/other" run cyc
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"pass merged=0 "*"main=green" ]]
+  [[ "$(git -C "$T/store.git" show main:o__r/LEASE)" == "holder=none "* ]]
+  [[ "$(git -C "$T/store.git" show main:o__r/journal.tsv)" == *$'\tpass\t'* ]]
+  # The store stops taking pushes after the lease: the summary says the lease is still held.
+  git -C "$T/store.git" config core.hooksPath "$T/store.git/hooks"   # test_helper turns hooks off
+  stub main-health.sh 'printf "#!/bin/sh\nexit 1\n" >"$BARE/hooks/pre-receive"; chmod +x "$BARE/hooks/pre-receive"'
+  BARE="$T/store.git" run cyc
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"pass merged=0 "*"main=green store=lease-not-released" ]]
+  # And a lease that cannot be taken says why.
+  run cyc --holder cloud-run:1
+  [[ "$output" == *"push failed"*"skipped=store-unwritable" ]]
+}
+
 @test "merge: only READY, App success at the head, ledger ship, no repair, not held; then the lease is released" {
   # pr-ready.sh prints heads abbreviated to 9 characters; the merge reads the full SHA from the PR.
   printf '5\tREADY\t%s\tMERGEABLE\t3\t-\n6\tREADY\t%s\tMERGEABLE\t3\t-\n7\tREADY\t%s\tMERGEABLE\t3\t-\n' "${H40:0:9}" "${B40:0:9}" "${C40:0:9}" >"$FX/rows"
@@ -153,6 +173,22 @@ calls() { [ -f "$FX/calls" ] || { echo 0; return; }; grep -cF -- "$1" "$FX/calls
   [ "$(calls 'issues/24/labels')" -eq 0 ]
   # A repair added within the hour is not added again.
   [ "$(calls 'issues/11/labels -f labels[]=cloud-repair')" -eq 0 ]
+}
+
+@test "a repair whose worker left no REPAIR-END is ended once its label is gone and it is stale" {
+  # 90: label gone, old. 91: still labelled. 92: label gone, but recent. 93: not an open PR.
+  # 94: a local session's repair, which only that session ends.
+  pr 90; pr 91 cloud-repair; pr 92; pr 94
+  printf '90\tlabel:cloud-repair\t2026-11-20T00:00:00Z\n91\tlabel:cloud-repair\t2026-11-20T00:00:00Z\n92\tlabel:cloud-repair\t%s\n93\tlabel:cloud-repair\t2026-11-20T00:00:00Z\n94\tsess_1\t2026-11-20T00:00:00Z\n' \
+    "$(jq -rn '1795200000 - 3600 | todateiso8601')" >"$FX/inflight-"
+  run cyc --dry-run
+  [[ "$output" == *"would end the repair on #90"* ]]
+  [ "$(calls 'review-ledger.sh repaired')" -eq 0 ]
+  run cyc
+  [ "$status" -eq 0 ]
+  [ "$(calls 'review-ledger.sh repaired')" -eq 1 ]
+  [ "$(calls 'review-ledger.sh repaired --repo o/r --pr 90 --session label:cloud-repair')" -eq 1 ]
+  grep -q $'\trepair-ended\titem=90 ' "$T/store/o__r/journal.tsv"
 }
 
 @test "stale worker labels are removed; attribution lines are stripped from worker PRs" {
@@ -640,4 +676,32 @@ set_issue() { jq "(.[] | select(.number == $1)) |= ($2)" "$FX/issues.json" >"$FX
   printf '5\tBLOCK\t%s\tMERGEABLE\t3\tthreads=1\t-\n' "${H40:0:9}" >"$FX/rows"
   run cyc --stale-hours 999999
   [[ "$output" == *"repairs=0 "* ]]
+}
+
+@test "route: a request whose label GitHub refused is retried after --route-hours, not --route-again-hours" {
+  for n in 40 41; do unrouted "$n"; done
+  unrouted 77 route-request   # an open request, without the label
+  # The comment posts; adding cloud-triage is refused.
+  printf '#!/usr/bin/env bash\necho "gh $*" >>"$FX/calls"\ncase "$*" in *"issues/77/labels"*) exit 1 ;; esac\n' >"$T/bin/gh"
+  run cyc
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"cloud-triage could not be added to #77"* ]]
+  [[ "$output" == *"route-request issue #77 supply=0 batch=40,41"* ]]
+  # Within --route-hours: nothing new. Past it, well inside --route-again-hours: asked again.
+  export ORCHESTRATE_NOW=$((ORCHESTRATE_NOW + 7 * 3600)); : >"$FX/calls"
+  run cyc
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"route-request issue #77 supply=0 batch=40,41"* ]]
+  [ "$(calls 'issues/77/comments')" -eq 1 ]
+}
+
+@test "route: a request whose label was added still waits --route-again-hours for the same batch" {
+  for n in 40 41; do unrouted "$n"; done
+  unrouted 77 route-request
+  run cyc
+  [[ "$output" == *"route-request issue #77 supply=0 batch=40,41"* ]]
+  export ORCHESTRATE_NOW=$((ORCHESTRATE_NOW + 7 * 3600)); : >"$FX/calls"
+  run cyc
+  [[ "$output" != *"batch=40,41"* ]]
+  [[ "$output" == *"nothing unrouted to route"* ]]
 }

@@ -186,6 +186,21 @@ STUB
   [ "$status" -eq 3 ]
   run tn '[{"isResolved":false,"comments":[{"id":"PRRC_only"}]}]'
   [ "$status" -eq 3 ]
+  # an id or link under a field this script does not know still ties the thread
+  [ "$(tn '[{"resolved":false,"thread":{"notes":[{"link":"https://github.com/o/r/pull/5#discussion_r12"}]}}]' | jq -r '.reviewThreads.nodes[0].id')" = 11 ]
+  [ "$(tn '[{"resolved":false,"line":4,"notes":[{"rest":20}]}]' | jq -r '.reviewThreads.nodes[0].id')" = 20 ]
+  # ids of two threads: no guess
+  run tn '[{"resolved":false,"notes":[{"rest":20},{"rest":11}]}]'
+  [ "$status" -eq 3 ]
+  # a resolved thread nothing ties is left out; the open one beside it still counts
+  [ "$(tn '[{"resolved":true,"id":"PRRT_a"},{"resolved":false,"comment_id":20}]' | jq -c '[.reviewThreads.nodes[].id]')" = '["20"]' ]
+  [ "$(tn '[{"resolved":true,"id":"PRRT_a"}]' | jq -c .reviewThreads.nodes)" = '[]' ]
+  # the error names the fields, not their values
+  printf '%s' '[{"isResolved":false,"id":"PRRT_secret"}]' >"$FX/t-threads"
+  PATH="$BATS_TEST_TMPDIR/tbin:$PATH" run "$SCRIPTS/gh-rest-pr.sh" thread-nodes --repo o/r --pr 5
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"(thread fields: id isResolved)"* ]]
+  [[ "$output" != *PRRT_secret* ]]
 }
 
 @test "resolve over REST: answered threads by their comment id, journaled and read back" {

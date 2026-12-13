@@ -1,0 +1,7 @@
+# Text files are LF in every checkout, Windows included: a CRLF fixture or script changes what a
+# test reads and breaks bash. Binary files are never converted.
+* text=auto eol=lf
+*.png binary
+*.ico binary
+*.icns binary
+*.woff2 binary

@@ -329,6 +329,56 @@ verify the same tree need its artifacts once, not once each:
 - **Stagger device boots.** Start the build first, then boot devices one at a time rather than
   every emulator at once, through `scripts/boot-slot.sh` (below).
 
+## Cargo targets seeded from a main-branch baseline
+
+Every Rust lane worktree built its whole dependency graph cold: on one host 37 lane `target/` dirs
+held 131 GB, and a cold `cargo check --workspace --all-targets` took 28.4 s wall and 113 s CPU
+against 19.6 s and 52 s with the dependency units cloned in (#451). A shared `CARGO_TARGET_DIR` is
+not the fix: cargo serializes on its lock, workspace crates of different trees share a unit hash,
+and path-embedded outputs leak between trees. `scripts/cargo-seed.sh` seeds instead:
+
+- **Dependencies only.** Cargo judges a path crate fresh by mtime, so a cloned target newer than
+  the lane's sources marks an edited crate `Fresh` and skips compiling it (a `compile_error!` edit
+  went uncompiled). A baseline therefore keeps only registry and git units, which are judged by
+  version, features and profile: every path crate's `deps`, `build` and `.fingerprint` entries go,
+  and so do `incremental/`, `doc/` and everything else in a profile dir.
+- **The baseline**: `cargo-seed.sh baseline --dir <detached checkout of main>` (default command
+  `heavy-build-slot.sh -- cargo check --workspace --all-targets`), one per cargo workspace, at
+  `<build root>/cargo-baseline/<repo>/<ws>/<key>/`. The key hashes `rustc -vV`, `Cargo.lock`,
+  the `.cargo/config.toml` files, the `[profile.*]` tables, `RUSTFLAGS` and `CARGO_*`; a key that
+  exists is reused, so run it nightly and on a lock or toolchain change. It builds in a tmp dir,
+  writes `.done` and renames into place; the last two keys stay.
+- **The seed**: with `ORCHESTRATE_CARGO_SEED=1`, `cargo-seed.sh seed --dir <worktree>` right after
+  `git worktree add` (the WorktreeCreate hook runs it for Claude Code's own trees). It clones
+  `deps`, `build` and `.fingerprint` (APFS clones, never hard links) from the exact key, else the
+  newest baseline of the same toolchain. It never seeds a tree with changes or a `target/`, and
+  runs the repo's `scripts/worktree-init.sh` instead when there is one. Off by default until a
+  pilot shows no seeding-attributed failures.
+- **Recovery, narrowest first.** `cargo-seed.sh classify < log` names the signature and its fix:
+  E0460 or E0786 `cargo clean -p <crate>`; an incremental ICE, delete that `incremental/`; rustdoc
+  "invalid template", delete `target/*/doc`; E0463 for core or std is a missing `rustup target`,
+  never a clean. Retry once; never retry an ordinary compile error. Only when the narrow fix also
+  fails, `cargo-seed.sh quarantine --dir <workspace>` renames `target` to
+  `target.quarantine-<epoch>`, records it, adds `target.quarantine-*/` to the checkout's
+  `info/exclude` (so the tree stays clean and `git add -A` never takes it), and reseeds; retry once
+  more. A gate gets all of this by running its cargo command through
+  `cargo-seed.sh recover --dir <workspace> -- "$SCRIPTS/gate-slot.sh" -- cargo test ...`: it
+  classifies a failure, applies the narrow fix and reruns once, quarantines and reruns a last time
+  when the fix did not hold, and never reruns an ordinary error. Each step is a `cargo-seed` row on
+  stderr; the exit code is the command's last.
+- **Budget.** `cargo-seed.sh sweep --dir <worktree>... [--apply]` removes quarantined targets after
+  24 hours unless a process is inside, prunes `target/*/incremental` above 3 GB unless a process
+  works in that workspace (a running cargo would lose it mid-build), and reports target size (du,
+  which counts shared clone blocks again) against free space (df). `wt-cleanup.sh --cargo` runs it
+  over the main and every worktree that stays; a worktree it removes takes its `target/` and
+  quarantined targets with it (both ignored). On cloud and Hive VMs set `CARGO_INCREMENTAL=0` and
+  `CARGO_PROFILE_DEV_DEBUG=0`.
+- **Nightly refresh.** Keep one detached checkout of the default branch for the baseline (never a
+  lane) and, on hosts that opted in, schedule `git -C <it> fetch -q origin && git -C <it> checkout
+  -q --detach origin/<default> && cargo-seed.sh baseline --dir <it>` nightly (launchd or cron, set
+  up by the owner). An unchanged key is reused, so a run with no lock or toolchain change costs only
+  the key.
+
 ## Device boots are gated on load
 
 Three local lanes once booted simulators within the same minute: a watchOS simulator, an iOS 18
@@ -359,6 +409,23 @@ build overlapped. The lane count is the wrong unit; booted devices and boots per
   boot's own when its name is passed (`--lock-name`, or `ORCHESTRATE_DEVICE_LOCK_NAME`), its token
   is `ORCHESTRATE_DEVICE_LOCK_TOKEN` (never its holder PID: sibling lanes share one `claude`
   ancestor), so a lane that claims and then boots passes `--lock-name`; a claim with `--device` under the caller's own host claim records the device there.
+- **A host claim is host-wide** (#626): it lives in `<state root>/host-claim.lock`
+  (`~/.claude/orchestrate/host-claim.lock`), whatever repo the claimant or the booting lane is in,
+  or outside any repo. Device locks stay per repo; a host claim is refused while a device lock is
+  live in any repo dir under the state root, and a device claim in any repo is refused while the
+  host claim is live (one flock, `host-claim.lock.flock`, orders them). A `--state-dir` or `--path`
+  that names a repo's own file under the state root (as `travel.sh` does) still sees the host
+  claim. `ORCHESTRATE_DEVICE_LOCK_DIR` (or `--state-dir`/`--path`) naming a dir outside the state
+  root instead keeps everything, the host claim included, in that one dir: a claim made there is
+  not seen by callers that do not name it, so set it for every party or for none. A checkout whose
+  repo cannot be read (several remotes, gh offline) warns and uses `<state root>/device.lock` for
+  its device locks. `boot-slot.sh` resolves the files once (`device-lock.sh where`), so its
+  polling makes no gh call. Older plugin copies read only their repo's `device.lock`: while the
+  host claim is live, that file in the claimant's repo (and in any repo where a current copy has
+  run since) holds a copy of the host lock, which every older copy there reads as the live holder,
+  so it claims no device and no host. An older copy in another repo does not see the claim (it
+  never saw another repo's), and one run under the claimant's own name can record into or release
+  the copy rather than the claim.
 - **The gate is in the lane's brief**, not left to the orchestrator noticing a spike
   (`roles/verification.md`, `roles/verify-batch.md`).
 - **On a spike, pause lanes; do not abort them.** Message the running device lanes to stop

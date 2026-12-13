@@ -94,7 +94,9 @@ has() { grep -qF -- "$2" "$1" || { echo "missing in ${1#"$ROOT"/}: $2"; return 1
   T="$ROOT/skills/orchestrate/traveling-mode.md"
   has "$T" "A cloud session cannot start cloud sessions; labels can"
   has "$T" "the push must fast-forward"
-  has "$T" "If the push is rejected, another writer exists. Stop without acting."
+  has "$T" "redoes its command from the start"
+  has "$T" "pass stops without acting (\`skipped=store-unwritable\`)"
+  has "$T" "pushed history never changes"
   has "$T" "worker-review has the App broker post the commit status \`orchestrate/review\`"
   has "$T" "GitHub refuses an author's own approval"
   has "$T" "Pushes made with Actions' \`GITHUB_TOKEN\` start no workflows"
@@ -136,4 +138,16 @@ has() { grep -qF -- "$2" "$1" || { echo "missing in ${1#"$ROOT"/}: $2"; return 1
   awk '/^## Adopt/{a=1;next} /^## /{a=0} a && /^[0-9]+\. \*\*/' "$PA" >"$BATS_TEST_TMPDIR/adopt"
   [ "$(wc -l <"$BATS_TEST_TMPDIR/adopt")" -ge 5 ]
   ! grep -vE '#[0-9]+' "$BATS_TEST_TMPDIR/adopt" || { echo "an adopted item names no issue"; return 1; }
+}
+
+@test "one PR shepherd pass replaces hand-written merge, watch and review loops (#454)" {
+  has "$SKILL" "\`roles/pr-shepherd.md\`"
+  has "$ROLES/pr-shepherd.md" "the moment the"
+  has "$ROLES/pr-shepherd.md" "Never keep verdicts in a scratchpad file"
+  has "$ROLES/README.md" "\`pr-shepherd.md\`"
+  export ORCHESTRATE_STATE_DIR="$BATS_TEST_TMPDIR/state"
+  run "$ROOT/skills/orchestrate/scripts/tick.sh" init --repo o/r
+  [ "$status" -eq 0 ]
+  has "$ORCHESTRATE_STATE_DIR/o__r/tick.md" "roles/pr-shepherd.md"
+  ! grep -q "READY rows go to the merge bot" "$ORCHESTRATE_STATE_DIR/o__r/tick.md"
 }

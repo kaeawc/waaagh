@@ -263,3 +263,35 @@ brow() { printf '%s\n' "$output" | awk -F'\t' -v p="$ORCHESTRATE_BUILD_ROOT/$1" 
   [ -z "$(brow fb)$(brow rel)$(brow mainwt)" ]
   for n in fb rel mainwt; do [ -d "$ORCHESTRATE_BUILD_ROOT/$n/out" ]; done
 }
+
+@test "#451: a removed lane takes its target/ and quarantined targets; --cargo sweeps the trees that stay" {
+  printf 'target/\n' >>"$M/.git/info/exclude"
+  export ORCHESTRATE_CARGO_WORKSPACES=. ORCHESTRATE_STATE_DIR="$BATS_TEST_TMPDIR/state"   # the lanes hold no Cargo.toml
+  for n in done stays; do lane "$n"; commit "$n" "$n" x "$n"; done
+  git -C "$BATS_TEST_TMPDIR/done" push -q origin done:main; sync
+  for n in done stays; do
+    mkdir -p "$BATS_TEST_TMPDIR/$n/target/debug/deps"
+    ORCHESTRATE_NOW=1000 "$SCRIPTS/cargo-seed.sh" quarantine --dir "$BATS_TEST_TMPDIR/$n" >/dev/null
+    mkdir -p "$BATS_TEST_TMPDIR/$n/target/debug"
+  done
+  head -c 2097152 /dev/zero >"$BATS_TEST_TMPDIR/stays/target/debug/big"
+  mkdir -p "$BATS_TEST_TMPDIR/stays/target/debug/incremental"
+  head -c 2097152 /dev/zero >"$BATS_TEST_TMPDIR/stays/target/debug/incremental/big"
+  idle done
+  ORCHESTRATE_CARGO_INCREMENTAL_CAP_MB=1 run wtc --cargo
+  [ "$status" -eq 0 ]
+  [[ "$(verdict done)" == $'remove\tclean, idle'* ]]
+  [[ "$output" == *$'cargo\t'"$BATS_TEST_TMPDIR/stays/target.quarantine-1000"$'\tremove: quarantined over 24h ago'* ]]
+  [[ "$output" == *$'cargo\t'"$BATS_TEST_TMPDIR/stays/target/debug/incremental"$'\tprune: 2 MB over the 1 MB cap'* ]]
+  [[ "$output" == *$'cargo\t'*$'\tbudget: targets '* ]]
+  ORCHESTRATE_CARGO_INCREMENTAL_CAP_MB=1 run wtc --cargo --apply
+  [[ "$(verdict done)" == $'removed\tclean, idle'* ]]
+  [ ! -e "$BATS_TEST_TMPDIR/done" ]
+  [[ "$output" == *$'cargo\t'"$BATS_TEST_TMPDIR/stays/target.quarantine-1000"$'\tremoved: '* ]]
+  [ ! -e "$BATS_TEST_TMPDIR/stays/target.quarantine-1000" ]
+  [ ! -e "$BATS_TEST_TMPDIR/stays/target/debug/incremental" ]
+  [ -f "$BATS_TEST_TMPDIR/stays/target/debug/big" ]
+  # Without --cargo, no cargo rows.
+  run wtc
+  [[ "$output" != *$'cargo\t'* ]]
+}

@@ -135,7 +135,7 @@
 #   more than 2 globbed path parts, unquoted zsh glob syntax (( ), ^, **/, # after a glob character,
 #   ~ past the start), a brace around an unknown variable or beside a quoted brace or comma, and a
 #   word over 4096 characters or 64 braces are refused unexpanded (#387; asked outside a lane).
-#   A check undecided after 6 seconds fails closed (#388): denied in a known lane or for a
+#   A check undecided after 120 seconds fails closed (#388): denied in a known lane or for a
 #   subagent's call, asked elsewhere, well before the hook's 30-second timeout, which blocks it (#570).
 #   Denied only in a known lane (payload agent_id, $WAAAGH_LANE_ROOT, or an active lanes.tsv row
 #   under the state root); in any other linked worktree, the owner's own session, they ask.
@@ -203,9 +203,12 @@
 #   worktree of the same repository without a cd into it. `rm -r "$VAR"` is judged by VAR's value
 #   when a top-level literal assignment (VAR=..., export VAR=...) that runs unconditionally set it
 #   and VAR appears nowhere else but in data (quotes, a quoted heredoc body or a comment given to a
-#   plain command).
+#   plain command). A write through such a "$VAR" is judged by the value too, a relative value where
+#   it is used (after any cd), a trailing / kept, so VAR=link/ deletes through the link (#490).
 # Output: nothing (allow; the normal permission flow continues) or one hookSpecificOutput JSON
 #   object with permissionDecision deny|ask and the reason. WAAAGH_LANE_SAFETY=off disables it.
+#   WAAAGH_LANE_SAFETY_DUMP=tokens prints, instead, the words, quoting, assignments and command
+#   positions it judged (lane-safety-dump.sh), for dev/lane-safety-ast-diff.sh (#641).
 # Exit: 0 decided (or not a Bash or edit call); 1 cannot run (no jq, unreadable payload; non-blocking);
 #   2 bad usage: any argument but -h (the hook takes none; exit 2 blocks the call, so a mis-wired
 #   hook is loud rather than silently off).
@@ -370,12 +373,14 @@ user_home() {
 # the literal text. globbed WORD: WORD holds a glob character. deep_glob WORD: one sits before a
 # later `/` (a final part's glob is judged by the directory it lists, check_delete). At most
 # glob_max matches (and brace words) are judged in the whole command (each costs a few forks): more
-# is too many. A timed-out hook must not decide (hooks.json gives it 30 seconds and blocks on a timeout), so the
+# is too many. A timed-out hook must not decide (hooks.json gives it 600 seconds and blocks on a timeout), so the
 # expansion is bounded before it runs (#387 review): the literal word is judged first and a word
 # already refused is never expanded; a word with more than glob_parts_max globbed path parts is
 # refused unexpanded (`/System/*/*/*/*/*/*/*/x` walks the disk for minutes); and once the hook has
-# run hook_budget seconds ($SECONDS), what is left to expand or judge is refused.
-glob_max=100 glob_left=100 glob_parts_max=2 hook_budget=3
+# run hook_budget seconds ($SECONDS; half the deadline, at least 3), what is left to expand or judge
+# is refused.
+glob_max=100 glob_left=100 glob_parts_max=2 hook_budget=$((deadline / 2))
+((hook_budget >= 3)) || hook_budget=3
 globbed() { [[ "$1" == *[*?[]* ]]; }
 deep_glob() { local x=${1#*[*?[]}; [[ "$1" != "$x" && "$x" == */* ]]; }
 over_time() { ((SECONDS >= hook_budget)); }
@@ -939,8 +944,12 @@ local_props() {
 # a quoted heredoc body or a -X option word given to a plain command (SAFE in tokenize: not a shell,
 # wrapper, builtin that takes names, or function), and only while every command word in the text is
 # a plain command of a fixed allowlist or a path, with no arithmetic on an expansion (bare_count). A setter of NAME anywhere else, in
-# code this shell runs or in a child shell's script, keeps NAME unknowable.
-var_names=() var_vals=() var_raw=() vars_text="" vars_mask=""
+# code this shell runs or in a child shell's script, keeps NAME unknowable. A setter whose name word
+# the hook cannot spell out (`declare "$n=/"`, `read "$n"`, `printf -v "$n"`, arithmetic on an
+# expansion: the "blind" line of `tokenize ct`, bcheck) may set any variable, so it keeps every one
+# unknowable (vars_blind, #637), and a deletion through ~, $HOME, $PWD or $TMPDIR asks too. The
+# names the shell itself sets or reads specially (RANDOM, _, SECONDS, HOME...) are never recorded.
+var_names=() var_vals=() var_raw=() vars_text="" vars_mask="" vars_blind=no
 # bare_count NAME: occurrences of NAME in vars_text other than $NAME and ${NAME}. In a data span of
 # vars_mask (`tokenize ct`: a comment, or a quoted string, quoted heredoc body or -X option word
 # given to a SAFE command, when nothing in the text can make data code or a name) NAME counts only
@@ -969,7 +978,7 @@ bare_count() {
 subst_var() {
   local w=$1 name rest k
   # Only the top-level shell holds them: bash -c and eval bodies run where they may be unset.
-  [[ "${depth:-0}" == 0 ]] || return 1
+  [[ "${depth:-0}" == 0 && $vars_blind == no ]] || return 1
   if [[ "$w" =~ ^\$\{([A-Za-z_][A-Za-z0-9_]*)\}(.*)$ || "$w" =~ ^\$([A-Za-z_][A-Za-z0-9_]*)([/.-].*)?$ ]]; then
     name=${BASH_REMATCH[1]} rest=${BASH_REMATCH[2]}
   else return 1; fi
@@ -987,7 +996,7 @@ subst_var() {
 # environment, so the hook's own (the default) is what the command's shell starts with.
 cmd_lit() {
   local name k
-  [[ "${depth:-0}" == 0 && "$vars_text" != *IFS* && "$IFS" == $' \t\n' ]] || return 1
+  [[ "${depth:-0}" == 0 && $vars_blind == no && "$vars_text" != *IFS* && "$IFS" == $' \t\n' ]] || return 1
   if [[ "$1" =~ ^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$ || "$1" =~ ^\$([A-Za-z_][A-Za-z0-9_]*)$ ]]; then name=${BASH_REMATCH[1]}; else return 1; fi
   for ((k = ${#var_names[@]} - 1; k >= 0; k--)); do
     [[ "${var_names[k]}" == "$name" ]] || continue
@@ -997,6 +1006,9 @@ cmd_lit() {
   return 1
 }
 
+tilde="~"
+var_why="path built from a variable; expand and echo the literal path first"
+blind_why="a setter in the command names a variable the hook cannot read (declare \"\$n=...\", read \"\$n\", printf -v \"\$n\", arithmetic on an expansion), so no variable's value is known"
 # check_delete WORD BASE WHAT [REC]: a deletion target; REC (default yes) is recursive (rm -r, find
 # -delete), no a single entry (rm without -r, unlink, #384). A brace expansion is judged word by
 # word, a zsh glob refused (pre_words). The literal word is judged first; when it passes, a glob
@@ -1016,10 +1028,18 @@ check_delete() {
     return 0
   fi
   if subst_word "$w" "$base"; then ww=$sw
+    # A setter the hook cannot read may have moved HOME, PWD or TMPDIR (#637): still judged as spelled
+    # out above, so a protected path still denies, and asked.
+    unmark "$w"
+    if [[ $vars_blind == yes && $rec == yes && -n "$lane" && ( "$w" == "$tilde" || "$w" == "$tilde"/* || "$um" =~ ^\$\{?(HOME|PWD|TMPDIR)([}/]|$) ) ]]; then
+      lane_deny "$what $w: HOME, PWD or TMPDIR may have moved: $blind_why; spell the path out"
+    fi
   elif s=$(subst_var "$w"); then ww=$s
   else
     # A single entry built from a variable is judged like a write (check_write), which cannot see it.
-    [[ $rec == no || -z "$lane" ]] || lane_deny "$what $w: path built from a variable; expand and echo the literal path first"
+    local why=$var_why
+    [[ $vars_blind == no ]] || why="$var_why ($blind_why)"
+    [[ $rec == no || -z "$lane" ]] || lane_deny "$what $w: $why"
     return 0
   fi
   mk="${#denies}.${#asks}"
@@ -1211,8 +1231,12 @@ check_write() {
     done
     return 0
   fi
-  subst_word "$w" "$base" || return 0
-  local ww=$sw
+  # A variable the hook cannot spell out is no path it can judge; one a literal assignment set is
+  # judged by its value, as check_delete judges it (`X=../x; echo y > "$X"`, #490).
+  local ww s
+  if subst_word "$w" "$base"; then ww=$sw
+  elif s=$(subst_var "$w"); then ww=$s
+  else return 0; fi
   mk="${#denies}.${#asks}"
   judge_write "$ww" "$base" "$what $w"
   [[ "${#denies}.${#asks}" == "$mk" ]] || return 0
@@ -1247,6 +1271,14 @@ real_ok() {
   ! in_allowed "$1" || return 0
   for a in ${allowed_p[@]+"${allowed_p[@]}"}; do ! inside "$1" "$a" || return 0; done
   claude_memory_p "$1" || owner_sibling "$1" || { [[ $known_lane != yes ]] && claude_user_dir_p "$1"; }
+}
+# lname SRC: the name a link to SRC gets in a directory, SRC's last part; a literal variable's value
+# (`X=up/README; ln -s "$X" ../d` makes ../d/README, #490).
+lname() {
+  local t=$1 v
+  if v=$(subst_var "$t"); then t=$v; fi
+  t=${t%/}
+  printf '%s' "${t##*/}"
 }
 # check_ln BASE ARG...: ln (#384). Each link is a write at the link path; its target (a relative
 # symlink target resolves against the link's directory, a hard link's or ln -r's against BASE) is
@@ -1336,13 +1368,13 @@ check_ln() {
   ((${#words[@]})) || return 0
   if [[ -n "$tdir" ]]; then
     srcs=("${words[@]}")
-    for t in "${srcs[@]}"; do t=${t%/}; links+=("$tdir/${t##*/}"); done
+    for t in "${srcs[@]}"; do links+=("$tdir/$(lname "$t")"); done
   elif ((${#words[@]} == 1)); then
-    t=${words[0]%/}; srcs=("${words[0]}") links=("${t##*/}")
+    srcs=("${words[0]}") links=("$(lname "${words[0]}")")
   else
     L=${words[${#words[@]} - 1]} srcs=("${words[@]:0:${#words[@]}-1}")
     if [[ $notdir == no ]] && t=$(expand "$L" "$base") && [[ -d "$t" ]]; then
-      for t in "${srcs[@]}"; do t=${t%/}; links+=("$L/${t##*/}"); done
+      for t in "${srcs[@]}"; do links+=("$L/$(lname "$t")"); done
     else
       for t in "${srcs[@]}"; do links+=("$L"); done
     fi
@@ -1703,7 +1735,7 @@ git_env_note() {
 # name, an arithmetic expression or code in this shell; shells and wrappers (sh -c, env, xargs, find,
 # ssh, nohup...) are left out, so their scripts stay code.
 tokenize() {
-  LC_ALL=C awk -v US="$US" -v OP="$OP" -v NL=$'\035' -v MK="$MK" -v RG="$RG" -v CT="${1:-}" '
+  LC_ALL=C awk -v US="$US" -v OP="$OP" -v NL=$'\035' -v MK="$MK" -v RG="$RG" -v CT="${1:-}" -v QF="${2:-}" '
   BEGIN {
     split("printf echo grep egrep fgrep rg sed awk gawk jq yq cat head tail cut tr sort uniq wc git gh python3 python node perl ruby mkdir touch cp mv rm ln ls diff tee date basename dirname realpath readlink shellcheck actionlint bats curl tar base64 shasum sha256sum xxd od paste comm nl fold column seq sleep mktemp chmod du df file true false :", w, " ")
     for (k in w) SAFE[w[k]] = 1
@@ -1724,7 +1756,10 @@ tokenize() {
     # Builtins that take a variable name, perhaps from an expansion (`export "$(<f)=/"`, review P1).
     split("export typeset declare local readonly unset integer float private let getopts zparseopts print", w, " ")
     for (k in w) NW[w[k]] = 1
-    G = 0; nd = 0; psn = 0; top = 0
+    # Builtins whose words name the variables they set (bcheck, #637).
+    split("export typeset declare local readonly unset integer float private let getopts zparseopts read mapfile readarray getln vared sysread select coproc", w, " ")
+    for (k in w) SET[w[k]] = 1
+    G = 0; B = 0; nd = 0; psn = 0; top = 0
   }
   # mk(c): c quoted or escaped, marked when the shell would expand it unquoted (MK above).
   function mk(c,   k) { k = index("{},()#^~*", c); return k ? substr(MK, k, 1) : c }
@@ -1801,6 +1836,52 @@ tokenize() {
     return !((t == "test" || t == "[" || t == "[[") && ex == 3)
   }
   function or1(x, b) { return (int(x / b) % 2) ? x : x + b }
+  # bcheck(a, n): sets B when the command (tokens a[1..n]) may set a variable whose name the hook
+  # cannot spell out (#637): a setter (SET) or a command named by an expansion given a word whose
+  # name part (before its first =) holds an expansion (`declare "$n=/"`, `read "$n"`); a nameref
+  # (declare/typeset/local -n) or a let with any expansion; a printf/print -v or print -A name
+  # that holds one; a printf or print -f format with a conversion other than %s, %b and %q (a
+  # number is read as arithmetic) or one the hook cannot read, given an expansion; an arithmetic
+  # test (-eq...) on an expansion. The target of a redirection is not a name.
+  function bcheck(a, n,   k, j, t, c, x, nmx, nr, f, fk, ref) {
+    for (k = 1; k <= n; k++) {
+      t = a[k]
+      if (isasg(t)) continue
+      if (substr(t, 1, 1) == OP) { k++; continue }
+      if ((t in TK) || (t in PM)) continue
+      break
+    }
+    if (k > n) return
+    c = a[k]; x = 0; nmx = 0; nr = 0; fk = 0; ref = 0
+    for (j = k + 1; j <= n; j++) {
+      t = a[j]
+      if (substr(t, 1, 1) == OP) { j++; continue }
+      if (substr(xf, j, 1) != "1") {
+        if (t ~ /^-[A-Za-z]*n/) nr = 1
+        if ((c == "printf" || c == "print") && t ~ /^-[A-Za-z]*[vA]/) { ref = j }
+        if (c == "print" && t ~ /^-[A-Za-z]*f$/) fk = j + 1
+        if (c == "printf" && !fk && t !~ /^-/ && j != ref + 1) fk = j
+        continue
+      }
+      x = 1
+      f = t; if (index(f, "=")) f = substr(f, 1, index(f, "=") - 1)
+      if (f ~ /[$`]/) nmx = 1
+      if ((c == "printf" || c == "print") && (j == ref + 1 && ref || t ~ /^-[A-Za-z]*[vA]/)) B = 1
+      if (c == "printf" && !fk && t !~ /^-/ && j != ref + 1) fk = j
+    }
+    if (!x) return
+    if ((c in SET) || substr(xf, k, 1) == "1") {
+      if (nmx || c == "let" || (nr && (c == "declare" || c == "typeset" || c == "local"))) B = 1
+    }
+    if ((c == "printf" || c == "print") && fk && fk <= n) {
+      if (substr(xf, fk, 1) == "1") { if (fk < n) B = 1 }
+      else {
+        f = unmk(a[fk]); gsub(/%%/, "", f); gsub(/%[-+ #0]*[0-9]*(\.[0-9]*)?[sbq]/, "", f)
+        if (index(f, "%")) for (j = fk + 1; j <= n; j++) if (substr(xf, j, 1) == "1") B = 1
+      }
+    }
+    if ((c == "test" || c == "[" || c == "[[") && !cmdok(a, n)) B = 1
+  }
   # cmdsafe(a, n): the command word (a[CWI]) is in SAFE, spelled out; printf with a literal format
   # of %s, %b and %q conversions only.
   function cmdsafe(a, n,   k, t, f) {
@@ -1820,7 +1901,7 @@ tokenize() {
   function emit(term,   a, n, k, sf, t) {
     flush()
     if (CT) {
-      n = split(toks, a, US); gcheck(a, n)
+      n = split(toks, a, US); gcheck(a, n); bcheck(a, n)
       if (n && !cmdok(a, n)) G = 1
       if (top) {
         sf = cmdsafe(a, n)
@@ -1829,7 +1910,8 @@ tokenize() {
       }
       psn = 0
     }
-    if (ntok) put(term "\036" toks "\036" cmdsubs "\036" xf)
+    # QF (the dump, #641): a fifth field, one character per token, 1 when any of it is quoted.
+    if (ntok) put(term "\036" toks "\036" cmdsubs "\036" xf (QF ? "\036" qf : ""))
     else if (term ~ /^(&&|\|\||\||&|;|nl)$/) put("op\036" term "\036\036")
     toks = ""; ntok = 0; cmdsubs = ""; last = ""; xf = ""; qf = ""
   }
@@ -2034,8 +2116,16 @@ tokenize() {
     if (buf ~ /\$\[[^]]*[$`]/ || buf ~ /\$\{[^}]*\[[^]]*[$`]/ || buf ~ /\$[A-Za-z_][A-Za-z0-9_]*\[[^]]*[$`]/ || buf ~ /\$\{[A-Za-z_][A-Za-z0-9_]*:([$`]|[^-=+?}$`][^}]*[$`])/) G = 1
     # An arithmetic body ((( )) or $(( ))) holding an expansion may assign a name it reads from data.
     for (r = buf; (p = index(r, "((")); r = substr(r, p + 2)) { e = index(substr(r, p + 2), "))"); if (!e || substr(r, p + 2, e - 1) ~ /[$`]/) G = 1 }
+    # B (#637): arithmetic may set a name it reads from data: the forms above, a subscript holding an
+    # expansion (`[[ -v X[$N] ]]`, `unset X[$N]`), a zsh flag holding one or naming indirectly
+    # (`${(l:$N:)x}`, `${(P)n::=/}`), `${!n:=...}`, and an arithmetic body ((( )), $(( )), $[ ]) that
+    # names any variable, whose value bash and zsh evaluate as an expression in turn (`$((N))`).
+    if (buf ~ /\$\[[^]]*[$`]/ || buf ~ /\$\{[^}]*\[[^]]*[$`]/ || buf ~ /\$[A-Za-z_][A-Za-z0-9_]*\[[^]]*[$`]/ || buf ~ /\$\{[A-Za-z_][A-Za-z0-9_]*:([$`]|[^-=+?}$`][^}]*[$`])/) B = 1
+    if (buf ~ /[A-Za-z_][A-Za-z0-9_]*\[[^]]*[$`]/ || buf ~ /\$\{\([^)]*([$`]|P)/ || buf ~ /\$\{![^}]*=/ || buf ~ /\$\[[^]]*[A-Za-z_]/) B = 1
+    for (r = buf; (p = index(r, "((")); r = substr(r, p + 2)) { e = index(substr(r, p + 2), "))"); if (!e || substr(r, p + 2, e - 1) ~ /[$`A-Za-z_]/) B = 1 }
     print G
     for (k = 1; k <= nd; k++) print dlo[k] " " dhi[k]
+    if (B) print "blind"
   }'
 }
 
@@ -2102,7 +2192,8 @@ analyze() {
   [[ "$text" != *$'\035'* ]] || text=${text//$'\035'/$'\n'}
   if ((depth == 0)); then
     vars_text=$text var_names=() var_vals=() var_raw=() env_gwt=() env_gdir=() env_gbad="" env_gcom=""
-    vars_mask=$(tokenize ct <<<"$text") straight=yes
+    vars_mask=$(tokenize ct <<<"$text") straight=yes vars_blind=no
+    [[ "$vars_mask" != *$'\n'blind ]] || vars_blind=yes
   fi
   while IFS= read -r line; do
     term=${line%%$'\036'*} rest=${line#*$'\036'}
@@ -2286,6 +2377,9 @@ quiet_kill() {
 # subshell, brace group and function, runs unconditionally too: recorded when nothing in the text
 # can make data code (the G line of vars_mask is 0) and its value names no directory the cwd decides:
 # an absolute path, ~ or $HOME (HOME never assigned), or a recorded $NAME.
+# re_special: names bash or zsh sets, reads specially or keeps apart from an assignment's value
+# (`RANDOM=/x; rm -rf $RANDOM` removes a number), never recorded (#637).
+re_special='(RANDOM|SRANDOM|SECONDS|EPOCHSECONDS|EPOCHREALTIME|LINENO|BASHPID|PPID|UID|EUID|GROUPS|HISTCMD|SHLVL|BASH_[A-Z0-9_]*|FUNCNAME|DIRSTACK|PIPESTATUS|_|HOME|PWD|OLDPWD|IFS|TMPDIR|ERRNO|TTYIDLE|argv|status|pipestatus|path|cdpath|fpath|manpath|psvar|mailpath)'
 record_vars() {
   local term=$1 d=$2 nr=$3 w v mode=straight; shift 3
   [[ $d == 0 && $cursub == 0 && $nr == 0 && "$term" =~ ^(\;|nl|\&\&|end)$ ]] || return 0
@@ -2299,7 +2393,7 @@ record_vars() {
   for w in "$@"; do
     [[ "$w" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]
     local name=${BASH_REMATCH[1]} val=${BASH_REMATCH[2]}
-    [[ -n "$val" ]] || continue
+    [[ -n "$val" && ! "$name" =~ ^$re_special$ ]] || continue
     if [[ $mode == loose ]]; then
       # shellcheck disable=SC2088 # the word's own text: an unquoted ~ (a quoted one is marked)
       case "$val" in
@@ -2309,11 +2403,18 @@ record_vars() {
         *) continue ;;
       esac
     fi
-    if v=$(expand "$val" "$cur") || { v=$(subst_var "$val") && v=$(expand "$v" "$cur"); }; then
-      # The value as written too, for a command word that names it (cmd_lit, #609).
-      unmark "$val"
-      var_names+=("$name") var_vals+=("$v") var_raw+=("$um")
+    # A relative value stays relative: the shell resolves it where it is used, after any cd
+    # (`X=../../m; cd sub && echo y > "$X"`). A trailing / stays too: `rm -r "$X"` with X=link/
+    # deletes what the link leads to, not the link (#490).
+    if subst_word "$val" "$cur"; then v=$sw
+    elif v=$(subst_var "$val"); then :
+    else continue; fi
+    if [[ "$v" == /* ]]; then
+      if [[ "$v" == */ ]]; then v=$(resolve "$v"); v=${v%/}/; else v=$(resolve "$v"); fi
     fi
+    # The value as written too, for a command word that names it (cmd_lit, #609).
+    unmark "$val"
+    var_names+=("$name") var_vals+=("$v") var_raw+=("$um")
   done
 }
 
@@ -4371,6 +4472,9 @@ analyze_simple() {
         # mv takes its sources away (#465), and so does rsync --remove-source-files (#467; a remote
         # host:path source is not this machine's): each is judged by take_source.
         if [[ $c == mv ]]; then
+          # Under xargs the input becomes sources (appended, or the -I replace string) or the
+          # destination, which the hook cannot see: `echo ~/f | xargs -I{} mv {} x` takes ~/f (#490).
+          [[ $via_xargs == no ]] || glob_refuse "xargs mv" "it moves the paths read from its input, which the hook cannot see; list them and mv literal paths"
           for t in ${srcs[@]+"${srcs[@]}"}; do take_source "$t" "$base" "mv source"; done
         elif [[ $c == rsync && $rsrm == yes ]]; then
           for t in ${srcs[@]+"${srcs[@]}"}; do
@@ -4429,7 +4533,7 @@ analyze_simple() {
 }
 
 # Test hook: stall the checks this many seconds (since the hook started) to exercise the deadline.
-if [[ "${WAAAGH_LANE_SAFETY_TEST_STALL:-}" =~ ^[0-9]$ ]]; then
+if [[ "${WAAAGH_LANE_SAFETY_TEST_STALL:-}" =~ ^[0-9]{1,2}$ ]]; then
   while ((SECONDS < WAAAGH_LANE_SAFETY_TEST_STALL)); do :; done
 fi
 # The tokenizer marks quoted characters with the bytes \021-\031 (and a zsh range with \032), a
@@ -4448,6 +4552,9 @@ elif [[ "$tool" == Bash ]]; then
   t=${cmd//&&/} t=${t//>&/} t=${t//&>/} t=${t//<&/} t=${t//|&/}
   if [[ "$t" == *'&'* ]]; then line_bg=yes; fi
   analyze "$cmd" "$cwd"
+  # WAAAGH_LANE_SAFETY_DUMP=tokens: print what the hook judged instead of a decision (#641).
+  # shellcheck source=lane-safety-dump.sh
+  if [[ "${WAAAGH_LANE_SAFETY_DUMP:-}" == tokens ]]; then . "$(dirname "${BASH_SOURCE[0]}")/lane-safety-dump.sh"; dump_tokens "$cmd"; exit 0; fi
   if ((${#unseen_ev[@]})) && [[ $line_dw == yes ]]; then
     glob_refuse "${unseen_ev[0]}" "it runs code the hook cannot see, and the line also writes or deletes, whose paths that code can change (cd, variables, functions); keep the setup apart from writes and deletions"
   fi
@@ -4468,17 +4575,18 @@ jq -cn --arg d "$decision" --arg r "$um" \
 }
 
 # --- deadline (#387 review, #388) ---------------------------------------------------------------
-# Claude Code gives the hook 30 seconds (hooks.json, #570) and blocks a call whose hook times out,
+# Claude Code gives the hook 600 seconds (hooks.json, #702) and blocks a call whose hook times out,
 # but an older Claude Code without onFailure lets it through. So the checks run in a worker process
-# (lane_main, its output to a file) while a watchdog, which spawns nothing, waits deadline seconds (default 6) and then signals this process,
+# (lane_main, its output to a file) while a watchdog, which spawns nothing, waits deadline seconds (default 120) and then signals this process,
 # its recorded parent ($$, never a pattern). On that signal this process kills the worker (its own
 # recorded PID) and prints the fail-closed decision: deny when the call is a subagent's or the
 # session a known lane (lane_main marks it in the temp dir), ask otherwise. Exactly one decision is
 # printed, and only by this process: the normal path ignores the signal before it prints the
 # worker's decision. Without a temp dir or a FIFO there is no watchdog, and the checks run inline.
-# WAAAGH_LANE_SAFETY_DEADLINE (1-6) shortens the deadline for tests.
-deadline=${WAAAGH_LANE_SAFETY_DEADLINE:-24}
-[[ "$deadline" =~ ^[1-6]$ ]] || deadline=6
+# WAAAGH_LANE_SAFETY_DEADLINE (1-530) changes it; anything else is 120. It is long because a check
+# that needs 0.1 s of processor time can wait 25 s for it on a busy Mac (#702).
+deadline=${WAAAGH_LANE_SAFETY_DEADLINE:-120}
+[[ "$deadline" =~ ^[1-9][0-9]{0,2}$ ]] && ((deadline <= 530)) || deadline=120
 wd=""
 # An unwritable TMPDIR falls back to /tmp, so the deadline still holds.
 if ! { wd=$(mktemp -d "${TMPDIR:-/tmp}/lane-safety.XXXXXX" 2>/dev/null) || wd=$(mktemp -d /tmp/lane-safety.XXXXXX 2>/dev/null); } ||

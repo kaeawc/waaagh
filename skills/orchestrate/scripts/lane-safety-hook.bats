@@ -94,8 +94,9 @@ instrument() {
   [[ "$(reason)" == *"failed its self-check"*"exit 1"* ]]
 }
 
-@test "a copy that never finishes gives ask within the canary's 6 seconds (#598)" {
+@test "a copy that never finishes gives ask within the canary's time (#598)" {
   printf '#!/usr/bin/env bash\nexec sleep 30\n' >"$D/lane-safety.sh"
+  export WAAAGH_LANE_SAFETY_DEADLINE=4
   s=$SECONDS
   hook 'ls'
   [ "$rc" -eq 0 ]
@@ -113,6 +114,17 @@ instrument() {
   hook 'uptime'
   [ "$rc" -eq 0 ]
   [ -z "$out" ]
+}
+
+@test "lane-safety.sh gets 120 seconds, or what WAAAGH_LANE_SAFETY_DEADLINE says up to 530 (#702)" {
+  printf '#!/usr/bin/env bash\necho "$WAAAGH_LANE_SAFETY_DEADLINE" >>"%s"\nexit 2\n' "$T/limits" >"$D/lane-safety.sh"
+  chmod +x "$D/lane-safety.sh"
+  stamp
+  hook 'ls'
+  for v in 300 530 531 0 x; do WAAAGH_LANE_SAFETY_DEADLINE=$v hook 'ls'; done
+  [ "$(paste -sd ' ' "$T/limits")" = "120 300 530 120 120 120" ]
+  # The self-check (60) and the longest call (532) fit the timeout Claude Code gives the hook.
+  (($(jq '.hooks.PreToolUse[].hooks[] | select(.command | endswith("/lane-safety-hook.sh")).timeout' "$SCRIPTS/../../../hooks/hooks.json") >= 595))
 }
 
 @test "exit 2 passes through with its stderr (#598)" {

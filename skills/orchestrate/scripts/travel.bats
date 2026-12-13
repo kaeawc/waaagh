@@ -85,6 +85,22 @@ store_file() { git -C "$T/store" show "origin/main:o__r/$1" 2>/dev/null; }
   [ ! -f "$SD/TRAVELING" ]
 }
 
+@test "enter and status see a host claim made from the repo's checkout, with the real device-lock.sh (#626)" {
+  printf '#!/usr/bin/env bash\nexec "%s/device-lock.sh" "$@"\n' "$SCRIPTS" >"$S/device-lock.sh"
+  "$SCRIPTS/device-lock.sh" claim --name measure --no-pid --host --repo o/r >/dev/null
+  run tr_ status
+  [[ "$output" == *"o/r: "*"device lock held name=measure pid=0 age=0 live=yes"* ]]
+  run tr_ enter --app-id 1 --apply
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"a live device lock is held (held name=measure pid=0 age=0 live=yes)"* ]]
+  [ ! -f "$SD/TRAVELING" ]
+  # The copy that keeps older plugin copies out of o/r is still there.
+  [ "$(tail -n 1 "$SD/device.lock")" = copy=host-claim ]
+  "$SCRIPTS/device-lock.sh" release --name measure --repo o/r >/dev/null
+  run tr_ status
+  [[ "$output" == *"device lock free"* ]]
+}
+
 @test "exit refuses a cloud run's live lease, then takes the campaign back and restores the host" {
   echo true >"$FX/var-POOLS"
   tr_ enter --app-id 1 --runner-var POOLS --apply >/dev/null

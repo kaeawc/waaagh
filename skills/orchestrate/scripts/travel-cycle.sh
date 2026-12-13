@@ -26,7 +26,9 @@
 #               a red main is one worklane's job while the rest keep merging). Red: file the
 #               main-red issue (or comment on the open one) with cloud-triage, once per set of red
 #               runs; that issue is the one fix lane's claim
-#   3 settle    review-ledger.sh settle; mirror the App's orchestrate/review statuses into the
+#   3 settle    review-ledger.sh settle; end a repair --stale-hours old whose PR no longer carries
+#               cloud-repair (its worker ended without a REPAIR-END comment): the PR stays held until
+#               a review says ship; mirror the App's orchestrate/review statuses into the
 #               ledger; confirm earlier merge requests that GitHub shows merged; remove worker
 #               labels older than --stale-hours with no activity since; remove cloud-dispatched
 #               from an issue whose work/<N>-auto PR merged after its latest dispatch (a "Part of
@@ -61,7 +63,9 @@
 #   8 hygiene   strip Co-Authored-By and "Generated with" lines from bodies of PRs on work/*-auto
 #   9 release   journal the pass and release the lease
 # Output: progress lines, then one summary line:
-#   pass merged=<n> reviews=<n> repairs=<n> dispatched=<n> main=<green|red|unknown> [skipped=<why>]
+#   pass merged=<n> reviews=<n> repairs=<n> dispatched=<n> main=<green|red|unknown> [skipped=<why>] [store=<what>]
+#   store= appears only when the store missed a write: lease-not-released (it stays held until it
+#   expires), lease-lost (it expired and another run took it), journal-rows-lost:<n>
 # Exit: 0 the pass ran, or was skipped (mode local, lease held) | 3 the store or GitHub could not be
 #   read where the pass cannot go on | 2 usage
 set -euo pipefail
@@ -105,14 +109,27 @@ route_low=${route_low:-$((busy * 2))}
 export ORCHESTRATE_STATE_DIR=$store ORCHESTRATE_GH_API=${ORCHESTRATE_GH_API:-rest}
 ns=${repo//\//__} sdir="$store/$ns"
 now=$(orch_now)
-merged=0 reviews=0 repairs=0 dispatched=0 main=unknown
+merged=0 reviews=0 repairs=0 dispatched=0 main=unknown leased=no lost_rows=0
 
 ts() { orch_run travel-store.sh "$@" --store "$store" --repo "$repo"; }
 say() { printf '%s\n' "$*"; }
 journal() { # ACTION DETAIL
-  [[ "$dry" == yes ]] || ts journal --actor "$holder" --action "$1" --detail "$2" >/dev/null || true
+  [[ "$dry" == yes ]] || ts journal --actor "$holder" --action "$1" --detail "$2" >/dev/null || lost_rows=$((lost_rows + 1))
 }
-finish() { say "pass merged=$merged reviews=$reviews repairs=$repairs dispatched=$dispatched main=$main${1:+ skipped=$1}"; exit 0; }
+# release: give the lease back, once; what went wrong, if anything, goes in $store_note.
+store_note=""
+release() {
+  [[ "$leased" == yes ]] || return 0
+  leased=no
+  local rc=0; ts lease release --holder "$holder" >/dev/null || rc=$?
+  case "$rc" in 0) ;; 4) store_note=lease-lost ;; *) store_note=lease-not-released ;; esac
+}
+finish() {
+  release
+  ((lost_rows == 0)) || store_note="${store_note:+$store_note,}journal-rows-lost:$lost_rows"
+  say "pass merged=$merged reviews=$reviews repairs=$repairs dispatched=$dispatched main=$main${1:+ skipped=$1}${store_note:+ store=$store_note}"
+  exit 0
+}
 read_json() { orch_run gh-read.sh --json -- api "$1" 2>/dev/null; }
 # write ARGS...: a GitHub write (gh api ...), or its `would` line under --dry-run.
 write() { if [[ "$dry" == yes ]]; then say "would gh $*"; else gh "$@" >/dev/null; fi; }
@@ -123,9 +140,10 @@ remove_label() { write api -X DELETE "repos/$repo/issues/$1/labels/$2"; }
 mode=$(ts mode) || { echo "travel-cycle.sh: the store could not be read" >&2; exit 3; }
 [[ "$mode" == traveling ]] || finish mode-local
 if [[ "$dry" == no ]]; then
-  rc=0; ts lease take --holder "$holder" >/dev/null 2>&1 || rc=$?
-  case "$rc" in 0) ;; 4) finish lease-held ;; *) finish store-unwritable ;; esac
-  trap 'ts lease release --holder "$holder" >/dev/null 2>&1 || true' EXIT
+  rc=0; err=$(ts lease take --holder "$holder" 2>&1 >/dev/null) || rc=$?
+  case "$rc" in 0) ;; 4) finish lease-held ;; *) printf '%s\n' "$err" >&2; finish store-unwritable ;; esac
+  leased=yes
+  trap release EXIT   # a pass that dies before finish
 fi
 
 # --- 2 main health -------------------------------------------------------------------------------
@@ -194,6 +212,20 @@ review_covers() { # SHA ANSWERED: the App's status at SHA is success and newer t
 
 # --- 3 settle ------------------------------------------------------------------------------------
 [[ "$dry" == yes ]] || orch_run review-ledger.sh settle --repo "$repo" >/dev/null 2>&1 || true
+# A worker that ends without its REPAIR-END comment leaves the repair in flight for good: every ship
+# is then refused and the PR never merges. Its label gone (removed by the worker, or as stale
+# below) and --stale-hours passed, the repair is over. The hold stays until a review says ship.
+while IFS=$'\t' read -r n session since; do
+  [[ "$n" =~ ^[0-9]+$ && "$session" == label:cloud-repair ]] || continue
+  jq -e --argjson n "$n" 'any(.[]; .number == $n)' <<<"$prs" >/dev/null 2>&1 || continue
+  has_label "$n" cloud-repair && continue
+  age=$(( (now - $(jq -rn --arg t "$since" '$t | fromdateiso8601' 2>/dev/null || echo "$now")) / 3600 ))
+  ((age >= stale_h)) || continue
+  if [[ "$dry" == yes ]]; then say "would end the repair on #$n (${age}h, label gone)"; continue; fi
+  orch_run review-ledger.sh repaired --repo "$repo" --pr "$n" --session "$session" --note "no REPAIR-END comment; cloud-repair label gone" >/dev/null 2>&1 || continue
+  say "repair on #$n ended (${age}h, label gone, no REPAIR-END)"
+  journal repair-ended "item=$n idle_h=$age"
+done < <(orch_run review-ledger.sh inflight --repo "$repo" 2>/dev/null || true)
 while IFS=$'\t' read -r n verdict head _; do
   [[ "$n" =~ ^[0-9]+$ && "$head" =~ ^[0-9a-f]{7,40}$ ]] || continue
   st=$(app_state "$head")
@@ -449,7 +481,8 @@ if ((supply < route_low)); then
   retry='[]'
   [[ "$req" != *" true" ]] || retry=$(awk -F'\t' '$3 == "route-request" { d = $4 } END { sub(/.*batch=/, "", d); gsub(/,/, "\n", d); print d }' \
     "$sdir/journal.tsv" 2>/dev/null | jq -R 'tonumber? // empty' | jq -sc .) || retry='[]'
-  asked=$(awk -F'\t' -v t="$(orch_iso $((now - route_again_h * 3600)))" '$3 == "route-request" && $1 > t {
+  # A request journaled "unlabelled" (comment posted, cloud-triage refused) never started a run: not asked.
+  asked=$(awk -F'\t' -v t="$(orch_iso $((now - route_again_h * 3600)))" '$3 == "route-request" && $1 > t && $4 !~ / unlabelled=yes /{
       sub(/.*batch=/, "", $4); gsub(/,/, "\n", $4); print $4 }' "$sdir/journal.tsv" 2>/dev/null | jq -R 'tonumber? // empty' | jq -sc .) || asked='[]'
   # Only issues we opened: on a public repository a stranger's issue must not reach a worker unattended.
   ours=$(printf '%s\n' "$me" "${repo%%/*}" "$app" 'github-actions[bot]' | jq -R . | jq -sc .)
@@ -469,7 +502,7 @@ if ((supply < route_low)); then
     if [[ "$req" == *" true" ]]; then say "route supply=$supply: request #${req%% *} still in flight"
     else say "route supply=$supply: last request at $last"; fi
   else
-    issue=${req%% *}
+    issue=${req%% *} unlabelled=""
     text=$(printf 'Traveling mode is short of routed work: %s dispatchable `%s` issues, fewer than %s (travel-cycle.sh).\n\nRoute these unrouted open issues, oldest first, at most %s: %s\n\nExcluded from routing (never route an issue carrying one): %s.\n\nworker-triage routes each with issue-route.sh set and comments a summary here.' \
       "$supply" "$ready_label" "$route_low" "$route_cap" "$batch" "$(printf '%s\n' "${exclude[@]}" | paste -sd, - | sed 's/,/, /g')")
     if [[ "$dry" == yes ]]; then
@@ -479,7 +512,7 @@ if ((supply < route_low)); then
       if [[ "$req" == *" true" ]]; then remove_label "$issue" cloud-triage 2>/dev/null || true; fi
       if gh api -X POST "repos/$repo/issues/$issue/comments" -f body="$text" >/dev/null 2>&1; then
         # Journaled either way, so a label GitHub refuses does not bring a comment every pass.
-        add_label "$issue" cloud-triage 2>/dev/null || say "route: cloud-triage could not be added to #$issue"
+        add_label "$issue" cloud-triage 2>/dev/null || { unlabelled=" unlabelled=yes"; say "route: cloud-triage could not be added to #$issue"; }
       else issue=""; fi
     else
       issue=$(gh api -X POST "repos/$repo/issues" -f title="Route unrouted issues (traveling mode)" \
@@ -487,7 +520,7 @@ if ((supply < route_low)); then
     fi
     if [[ "$dry" == yes ]]; then :
     elif [[ ! "$issue" =~ ^[0-9]+$ ]]; then say "route supply=$supply: the request could not be posted; the next pass tries again"
-    else journal route-request "issue=$issue supply=$supply batch=$batch"; say "route-request issue #$issue supply=$supply batch=$batch"; fi
+    else journal route-request "issue=$issue supply=$supply${unlabelled} batch=$batch"; say "route-request issue #$issue supply=$supply batch=$batch"; fi
   fi
 fi
 

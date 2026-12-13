@@ -183,3 +183,44 @@ EOF
   expect ask "L=$LANE/x; e''cho 'L'; rm -rf \$L" "path built from a variable"
   done_
 }
+
+@test "a setter whose name word the hook cannot spell out keeps every variable unknowable (#637)" {
+  # The repro: L may be set by a name the hook cannot read.
+  expect ask "n=\$(printf '\\x4c'); declare \"\$n=/\"; rm -rf \$L" "names a variable the hook cannot read"
+  local s
+  for s in 'declare "$n=/"' 'typeset "$n=/"' 'export "$n=/"' 'local "$n=/"' 'readonly "$n=/"' \
+    'declare -- "$n"=/' 'declare ${n}=/' 'printf -v "$n" /' 'print -v "$n" /' 'read "$n" <<</' \
+    'mapfile "$n" <<</' 'readarray -t "$n" <<</' 'getopts a "$n"' 'unset "$n"' 'let "$n=0"' \
+    'declare -n r="$n"; r=/' ': ${!n:=/}'; do
+    expect ask "L=$LANE/x; $s; rm -rf \$L" "names a variable the hook cannot read"
+    # Order does not save it: a loop runs the setter before the next deletion.
+    expect ask "L=$LANE/x; for i in 1 2; do rm -rf \$L; $s; done"
+  done
+  # HOME, PWD and TMPDIR may move too: a deletion through them asks.
+  expect ask "n=\$(printf '\\x48OME'); declare \"\$n=/\"; rm -rf ~/x" "names a variable the hook cannot read"
+  expect ask "declare \"\$n=/\"; rm -rf \$PWD/x"
+  # A literal path is still judged as written.
+  expect allow "L=$LANE/x; declare \"\$n=/\"; rm -rf $LANE/y"
+  done_
+}
+
+@test "arithmetic that may set a name read from data keeps every variable unknowable (#637)" {
+  local s
+  for s in "printf '%d' \$N" "print -f '%d' \$N" "printf \"\$f\" \$N" '[[ -v X[$N] ]]' '[[ $N -eq 1 ]]' \
+    'echo $((N))' 'echo $[N]'; do
+    expect ask "L=$LANE/x; $s; rm -rf \$L"
+  done
+  done_
+}
+
+@test "names the shell sets itself are never recorded; plain setters still expand (#637)" {
+  expect ask "R=$LANE/x; RANDOM=$LANE/x; rm -rf \$RANDOM"
+  expect ask "SECONDS=$LANE/x; rm -rf \$SECONDS"
+  expect ask "_=$LANE/x; rm -rf \$_"
+  # Setters whose names the hook reads, and expansions that name no variable, leave L known.
+  expect allow "L=$LANE/x; printf '%s\\n' \"\$x\"; rm -rf \$L"
+  expect allow "L=$LANE/x; read -r line <<<\"\$x\"; rm -rf \$L"
+  expect allow "L=$LANE/x; export PATH=\"\$PATH:/y\"; rm -rf \$L"
+  expect allow "L=$LANE/x; printf -v y '%s' \"\$x\"; rm -rf \$L"
+  done_
+}
