@@ -71,6 +71,7 @@ lane-build-dirs.bats	21
 lane-claim-gaps.bats	14
 lane-forbidden.bats	57
 lane-safety-gaps.bats	74
+lane-safety-oracle.bats	180
 lane-safety-quiet.bats	109
 lane-safety.bats	82
 large-payloads.bats	7

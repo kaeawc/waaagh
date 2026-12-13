@@ -203,7 +203,8 @@
 #   worktree of the same repository without a cd into it. `rm -r "$VAR"` is judged by VAR's value
 #   when a top-level literal assignment (VAR=..., export VAR=...) that runs unconditionally set it
 #   and VAR appears nowhere else but in data (quotes, a quoted heredoc body or a comment given to a
-#   plain command).
+#   plain command). A write through such a "$VAR" is judged by the value too, a relative value where
+#   it is used (after any cd), a trailing / kept, so VAR=link/ deletes through the link (#490).
 # Output: nothing (allow; the normal permission flow continues) or one hookSpecificOutput JSON
 #   object with permissionDecision deny|ask and the reason. WAAAGH_LANE_SAFETY=off disables it.
 # Exit: 0 decided (or not a Bash or edit call); 1 cannot run (no jq, unreadable payload; non-blocking);
@@ -1211,8 +1212,12 @@ check_write() {
     done
     return 0
   fi
-  subst_word "$w" "$base" || return 0
-  local ww=$sw
+  # A variable the hook cannot spell out is no path it can judge; one a literal assignment set is
+  # judged by its value, as check_delete judges it (`X=../x; echo y > "$X"`, #490).
+  local ww s
+  if subst_word "$w" "$base"; then ww=$sw
+  elif s=$(subst_var "$w"); then ww=$s
+  else return 0; fi
   mk="${#denies}.${#asks}"
   judge_write "$ww" "$base" "$what $w"
   [[ "${#denies}.${#asks}" == "$mk" ]] || return 0
@@ -1247,6 +1252,14 @@ real_ok() {
   ! in_allowed "$1" || return 0
   for a in ${allowed_p[@]+"${allowed_p[@]}"}; do ! inside "$1" "$a" || return 0; done
   claude_memory_p "$1" || owner_sibling "$1" || { [[ $known_lane != yes ]] && claude_user_dir_p "$1"; }
+}
+# lname SRC: the name a link to SRC gets in a directory, SRC's last part; a literal variable's value
+# (`X=up/README; ln -s "$X" ../d` makes ../d/README, #490).
+lname() {
+  local t=$1 v
+  if v=$(subst_var "$t"); then t=$v; fi
+  t=${t%/}
+  printf '%s' "${t##*/}"
 }
 # check_ln BASE ARG...: ln (#384). Each link is a write at the link path; its target (a relative
 # symlink target resolves against the link's directory, a hard link's or ln -r's against BASE) is
@@ -1336,13 +1349,13 @@ check_ln() {
   ((${#words[@]})) || return 0
   if [[ -n "$tdir" ]]; then
     srcs=("${words[@]}")
-    for t in "${srcs[@]}"; do t=${t%/}; links+=("$tdir/${t##*/}"); done
+    for t in "${srcs[@]}"; do links+=("$tdir/$(lname "$t")"); done
   elif ((${#words[@]} == 1)); then
-    t=${words[0]%/}; srcs=("${words[0]}") links=("${t##*/}")
+    srcs=("${words[0]}") links=("$(lname "${words[0]}")")
   else
     L=${words[${#words[@]} - 1]} srcs=("${words[@]:0:${#words[@]}-1}")
     if [[ $notdir == no ]] && t=$(expand "$L" "$base") && [[ -d "$t" ]]; then
-      for t in "${srcs[@]}"; do t=${t%/}; links+=("$L/${t##*/}"); done
+      for t in "${srcs[@]}"; do links+=("$L/$(lname "$t")"); done
     else
       for t in "${srcs[@]}"; do links+=("$L"); done
     fi
@@ -2309,11 +2322,18 @@ record_vars() {
         *) continue ;;
       esac
     fi
-    if v=$(expand "$val" "$cur") || { v=$(subst_var "$val") && v=$(expand "$v" "$cur"); }; then
-      # The value as written too, for a command word that names it (cmd_lit, #609).
-      unmark "$val"
-      var_names+=("$name") var_vals+=("$v") var_raw+=("$um")
+    # A relative value stays relative: the shell resolves it where it is used, after any cd
+    # (`X=../../m; cd sub && echo y > "$X"`). A trailing / stays too: `rm -r "$X"` with X=link/
+    # deletes what the link leads to, not the link (#490).
+    if subst_word "$val" "$cur"; then v=$sw
+    elif v=$(subst_var "$val"); then :
+    else continue; fi
+    if [[ "$v" == /* ]]; then
+      if [[ "$v" == */ ]]; then v=$(resolve "$v"); v=${v%/}/; else v=$(resolve "$v"); fi
     fi
+    # The value as written too, for a command word that names it (cmd_lit, #609).
+    unmark "$val"
+    var_names+=("$name") var_vals+=("$v") var_raw+=("$um")
   done
 }
 
@@ -4371,6 +4391,9 @@ analyze_simple() {
         # mv takes its sources away (#465), and so does rsync --remove-source-files (#467; a remote
         # host:path source is not this machine's): each is judged by take_source.
         if [[ $c == mv ]]; then
+          # Under xargs the input becomes sources (appended, or the -I replace string) or the
+          # destination, which the hook cannot see: `echo ~/f | xargs -I{} mv {} x` takes ~/f (#490).
+          [[ $via_xargs == no ]] || glob_refuse "xargs mv" "it moves the paths read from its input, which the hook cannot see; list them and mv literal paths"
           for t in ${srcs[@]+"${srcs[@]}"}; do take_source "$t" "$base" "mv source"; done
         elif [[ $c == rsync && $rsrm == yes ]]; then
           for t in ${srcs[@]+"${srcs[@]}"}; do
