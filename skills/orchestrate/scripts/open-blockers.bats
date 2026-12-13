@@ -206,3 +206,19 @@ JSON
   [ "${lines[2]}" = "82 BLOCKED by #85" ]
   [ "${lines[3]}" = "83 BLOCKED by #85" ]
 }
+
+@test "no longer blocked by issue #N, and by several issues, count none of them; plain blocked by still counts" {
+  issue 90 open $'No longer blocked by issue #85'
+  issue 91 open $'No longer blocked by #85'
+  issue 92 open $'No longer blocked by issues #85 and #86'
+  issue 93 open 'Blocked by #85'
+  issue 94 open 'Blocked by issue #85'
+  issue 85 open; issue 86 open
+  run ob 90 91 92 93 94
+  [ "$status" -eq 3 ]
+  [ "${lines[0]}" = "90 clear" ]
+  [ "${lines[1]}" = "91 clear" ]
+  [ "${lines[2]}" = "92 clear" ]
+  [ "${lines[3]}" = "93 BLOCKED by #85" ]
+  [ "${lines[4]}" = "94 BLOCKED by #85" ]
+}
