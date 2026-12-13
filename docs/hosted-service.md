@@ -203,7 +203,20 @@ A pull request's text and code are data: they are drawn as text, never run or lo
 Every failure prints a replay token and gets a named test. **The bats suites are the parity test:** a
 script becomes a wrapper that calls `waaagh`, and its suite must still pass.
 
-CI uses the template's tools: `one-unit`, `repo-rules`, `ci-verdict`, `lock-rules`, `release-plan`.
+CI uses the template's tools: `repo-rules`, `ci-verdict`, `lock-rules`, `release-plan`. `one-unit` is
+a tool for working here, not a CI step: CI runs every test, because `one-unit affected` lints the crates
+that use a changed crate but tests only the changed ones. AGENTS.md has the two commands.
+
+Measured 2026-12-13 on an Apple M3 Max (16 cores) at load average about 100, `CARGO_BUILD_JOBS=4`, one
+comment edit in `crates/waaagh-core` (reverted after), warm build cache:
+
+| Check | Time |
+|---|---|
+| `one-unit affected origin/main --ignore ...` (AGENTS.md): clippy and test `waaagh-core`, clippy its five dependents | 3.8 s (16.2 s on the first run, which also built) |
+| `cargo lint && cargo t`: the whole workspace, 135 tests under nextest | 20.0 s (12.0 s on a second, fully cached run) |
+
+The host was busy with other builds, so the times are noisy; the gap is the point, not the digits. The
+suite also passes under plain `cargo test`, which is what `one-unit` runs.
 
 ## Phases
 
