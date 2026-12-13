@@ -17,6 +17,8 @@ jobs:
   scripts:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      BASH32_SHA256: 3fa9daf85ebf35068f090ce51283ddeeb3c75eb5bc70b1a4a7cb05868bfe06a4
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # bats from its pinned release (commit checked), instead of apt-get update + install.
@@ -65,20 +67,40 @@ jobs:
       # unbound under set -u before 4.4, #397) run it as $BASH32. BASH32_REQUIRED=1 makes them fail
       # instead of skip when it is missing. gnu89 (in CC, so the build-time helpers get it too), as the
       # 2006 sources predate C99 and C23 rules; bison, as the release's y.tab.c is older than its patched parse.y.
+      # The built binary is cached (key: OS + the tarball's checksum + a version suffix), so a GNU
+      # outage costs nothing once main has saved it; a miss tries the mirrors in order (#736).
+      - name: Cache bash 3.2
+        id: bash32-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/bash32-bin
+          key: bash32-${{ runner.os }}-${{ env.BASH32_SHA256 }}-v1
       - name: Build bash 3.2
-        env:
-          BASH32_SHA256: 3fa9daf85ebf35068f090ce51283ddeeb3c75eb5bc70b1a4a7cb05868bfe06a4
+        if: steps.bash32-cache.outputs.cache-hit != 'true'
         run: |
           command -v bison >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq bison >/dev/null; }
           d="$RUNNER_TEMP/bash32" && mkdir -p "$d" && cd "$d"
-          curl -fsSLO https://ftp.gnu.org/gnu/bash/bash-3.2.57.tar.gz
-          echo "$BASH32_SHA256  bash-3.2.57.tar.gz" | sha256sum -c -
+          got=
+          for base in https://ftpmirror.gnu.org/bash/ https://mirrors.kernel.org/gnu/bash/ https://ftp.gnu.org/gnu/bash/; do
+            if curl -fsSL --connect-timeout 20 --retry 3 --retry-all-errors -o bash-3.2.57.tar.gz "${base}bash-3.2.57.tar.gz" &&
+              echo "$BASH32_SHA256  bash-3.2.57.tar.gz" | sha256sum -c -; then
+              got=$base
+              break
+            fi
+            echo "::warning::bash 3.2.57 from $base failed or did not match its checksum"
+          done
+          test -n "$got" || { echo "::error::no mirror served bash-3.2.57.tar.gz matching $BASH32_SHA256"; exit 1; }
+          echo "bash-3.2.57.tar.gz from $got"
           tar xzf bash-3.2.57.tar.gz && cd bash-3.2.57
           gcc --version | head -1
           ./configure --quiet --without-bash-malloc --disable-nls CC="gcc -std=gnu89" CFLAGS="-O1 -w" >/dev/null
           make -j"$(nproc)" -s >/dev/null
-          ./bash -c 'echo "$BASH_VERSION"' | grep -q '^3\.2\.57'
-          { echo "BASH32=$PWD/bash"; echo "BASH32_REQUIRED=1"; } >>"$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/bash32-bin" && cp bash "$RUNNER_TEMP/bash32-bin/bash"
+      - name: Export bash 3.2
+        run: |
+          v=$("$RUNNER_TEMP/bash32-bin/bash" -c "printf %s \"\$BASH_VERSION\"")
+          case $v in 3.2.57*) ;; *) echo "::error::bash 3.2.57 expected, got '$v'"; exit 1 ;; esac
+          { echo "BASH32=$RUNNER_TEMP/bash32-bin/bash"; echo "BASH32_REQUIRED=1"; } >>"$GITHUB_ENV"
       # shfmt (mvdan/sh) from its pinned release (checksum checked), off PATH, for the lane-safety AST
       # cross-check (dev/lane-safety-ast-diff.sh, #641): SHFMT_REQUIRED=1 makes its tests fail
       # instead of skip without it. The pre-#646 hook it must catch is fetched by commit.
