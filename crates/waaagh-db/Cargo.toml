@@ -18,15 +18,15 @@ workspace = true
 
 [features]
 # Off by default: the migration list, Migrator trait and fakes build without any database crate.
-postgres = ["dep:tokio-postgres", "dep:deadpool-postgres", "dep:crc32fast", "dep:tokio-rustls"]
-valkey = ["dep:redis"]
+postgres = ["dep:tokio-postgres", "dep:deadpool-postgres", "dep:crc32fast", "dep:tokio-rustls", "dep:tokio", "dep:tracing", "dep:waaagh-tls"]
+valkey = ["dep:redis", "dep:waaagh-tls"]
 
 [dependencies]
 waaagh-core.workspace = true
-waaagh-tls.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
-tracing.workspace = true
+tokio = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+waaagh-tls = { workspace = true, optional = true }
 crc32fast = { workspace = true, optional = true }
 deadpool-postgres = { workspace = true, optional = true }
 redis = { workspace = true, optional = true }

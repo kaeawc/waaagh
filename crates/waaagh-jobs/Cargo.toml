@@ -17,13 +17,13 @@ doctest = false
 workspace = true
 
 [features]
-postgres = ["waaagh-db/postgres"]
+postgres = ["dep:waaagh-db", "waaagh-db/postgres"]
 # `waaagh_jobs::conformance`: the Store contract suite, for running against other stores (e2e).
 conformance = []
 
 [dependencies]
 waaagh-core.workspace = true
-waaagh-db.workspace = true
+waaagh-db = { workspace = true, optional = true }
 prometheus-client.workspace = true
 ring.workspace = true
 serde.workspace = true
