@@ -56,7 +56,7 @@ ENV=env_0123abc
     [ "$(jq -c '[.job_config.ccr.session_context.sources[].git_repository.url]' <<<"$output")" = '["https://github.com/o/r","https://github.com/kaeawc/waaagh"]' ]
     p=$(jq -r '.job_config.ccr.events[0].data.message.content' <<<"$output")
     [[ "$p" == *'"$SCRIPTS/app-broker.sh" dispatch --repo o/r --workflow <file> --ref '* && "$p" == *'app-broker.sh" result --repo o/r'* ]]
-    [[ "$p" == *"kaeawc/waaagh checkout"* && "$p" != *"{{"* ]]
+    [[ "$p" == *"SCRIPTS: run waaagh's scripts only from kaeawc/waaagh's main."* && "$p" != *"{{"* ]]
   done
   run rt render --role review --repo o/r --env "$ENV"
   [ "$(jq -r '.job_config.ccr.session_context.sources | length' <<<"$output")" -eq 2 ]
@@ -103,7 +103,7 @@ ENV=env_0123abc
   p=$(jq -r '.job_config.ccr.events[0].data.message.content' <<<"$output")
   [[ "$p" == *"cloud-triage"* && "$p" == *"repos/o/r/actions/runs/"* && "$p" != *"{{"* ]]
   # The session has no Actions write (#648): the App re-runs, and the prompt never POSTs a rerun.
-  [[ "$p" == *'"$SCRIPTS/app-broker.sh" rerun --repo o/r --run <id>'* && "$p" == *"kaeawc/waaagh checkout"* ]]
+  [[ "$p" == *'"$SCRIPTS/app-broker.sh" rerun --repo o/r --run <id>'* && "$p" == *"SCRIPTS: run waaagh's scripts only from kaeawc/waaagh's main."* ]]
   [[ "$p" != *"POST repos/o/r/actions/runs/"* ]]
   # waaagh's own triage routine lists it once.
   run rt render --role triage --repo kaeawc/waaagh --env "$ENV"
@@ -185,6 +185,52 @@ ENV=env_0123abc
   touch "$FX/labels-fail"
   run rt labels --repo o/r
   [ "$status" -eq 3 ]
+}
+
+# The setup block of a rendered prompt: the line that makes the worktree.
+setup_line() {
+  rt render --role "$1" --repo kaeawc/waaagh --env "$ENV" |
+    jq -r '.job_config.ccr.events[0].data.message.content' | grep '^D="\$(mktemp -d)/waaagh" && '
+}
+
+@test "render: every role sets SCRIPTS up the same way, once, before the first script runs" {
+  want=$(setup_line orchestrator)
+  for r in orchestrator implement repair review triage; do
+    [ "$(setup_line "$r")" = "$want" ]
+    p=$(rt render --role "$r" --repo o/r --env "$ENV" | jq -r '.job_config.ccr.events[0].data.message.content')
+    [[ "${p%%'D="$(mktemp -d)'*}" != *'"$SCRIPTS/'* ]]
+    [[ "$p" == *"never run these scripts from the checkout itself"* ]]
+    [[ "$p" != *"checkout's skills/orchestrate/scripts"* ]]
+  done
+}
+
+@test "render: the setup line runs main's scripts while a PR's branch is checked out, and fails closed" {
+  export GIT_CONFIG_GLOBAL="$T/gitconfig" GIT_CONFIG_NOSYSTEM=1
+  git config --global user.name t; git config --global user.email t@example.invalid
+  git config --global init.defaultBranch main
+  up="$T/up" s=skills/orchestrate/scripts
+  git init -q "$up"; mkdir -p "$up/$s"
+  echo old >"$up/$s/x.sh"; git -C "$up" add .; git -C "$up" commit -qm old
+  git clone -q "$up" "$T/co"
+  git -C "$T/co" switch -qc work/pr; echo pr >"$T/co/$s/x.sh"; git -C "$T/co" commit -qam pr
+  echo dirty >"$T/co/dirty"
+  echo main >"$up/$s/x.sh"; git -C "$up" commit -qam main   # the checkout's origin/main is now stale
+  git config --global "url.$up.insteadOf" https://github.com/kaeawc/waaagh
+  line=$(setup_line orchestrator)
+  run env W="$T/co" TMPDIR="$T" bash -c "$line"
+  [ "$status" -eq 0 ]
+  [[ "$output" == SCRIPTS=/*"/$s" ]]
+  [ "$(cat "${output#SCRIPTS=}/x.sh")" = main ]
+  [ "$(git -C "$T/co" branch --show-current)" = work/pr ]
+  [ "$(cat "$T/co/$s/x.sh") $(cat "$T/co/dirty")" = "pr dirty" ]
+  # A second run in a reused sandbox gets its own copy.
+  run env W="$T/co" TMPDIR="$T" bash -c "$line"
+  [ "$status" -eq 0 ]
+  # No fetch, no SCRIPTS, even with an old FETCH_HEAD to fall back on.
+  mv "$up" "$up.gone"
+  run env W="$T/co" TMPDIR="$T" bash -c "$line"
+  [ "$status" -ne 0 ]
+  [[ "$output" != *SCRIPTS=* ]]
 }
 
 @test "usage" {

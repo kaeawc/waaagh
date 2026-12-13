@@ -359,11 +359,25 @@ and path-embedded outputs leak between trees. `scripts/cargo-seed.sh` seeds inst
   "invalid template", delete `target/*/doc`; E0463 for core or std is a missing `rustup target`,
   never a clean. Retry once; never retry an ordinary compile error. Only when the narrow fix also
   fails, `cargo-seed.sh quarantine --dir <workspace>` renames `target` to
-  `target.quarantine-<epoch>`, records it, and reseeds; retry once more.
+  `target.quarantine-<epoch>`, records it, adds `target.quarantine-*/` to the checkout's
+  `info/exclude` (so the tree stays clean and `git add -A` never takes it), and reseeds; retry once
+  more. A gate gets all of this by running its cargo command through
+  `cargo-seed.sh recover --dir <workspace> -- "$SCRIPTS/gate-slot.sh" -- cargo test ...`: it
+  classifies a failure, applies the narrow fix and reruns once, quarantines and reruns a last time
+  when the fix did not hold, and never reruns an ordinary error. Each step is a `cargo-seed` row on
+  stderr; the exit code is the command's last.
 - **Budget.** `cargo-seed.sh sweep --dir <worktree>... [--apply]` removes quarantined targets after
-  24 hours unless a process is inside, prunes `target/*/incremental` above 3 GB, and reports target
-  size (du, which counts shared clone blocks again) against free space (df). On cloud and Hive VMs
-  set `CARGO_INCREMENTAL=0` and `CARGO_PROFILE_DEV_DEBUG=0`.
+  24 hours unless a process is inside, prunes `target/*/incremental` above 3 GB unless a process
+  works in that workspace (a running cargo would lose it mid-build), and reports target size (du,
+  which counts shared clone blocks again) against free space (df). `wt-cleanup.sh --cargo` runs it
+  over the main and every worktree that stays; a worktree it removes takes its `target/` and
+  quarantined targets with it (both ignored). On cloud and Hive VMs set `CARGO_INCREMENTAL=0` and
+  `CARGO_PROFILE_DEV_DEBUG=0`.
+- **Nightly refresh.** Keep one detached checkout of the default branch for the baseline (never a
+  lane) and, on hosts that opted in, schedule `git -C <it> fetch -q origin && git -C <it> checkout
+  -q --detach origin/<default> && cargo-seed.sh baseline --dir <it>` nightly (launchd or cron, set
+  up by the owner). An unchanged key is reused, so a run with no lock or toolchain change costs only
+  the key.
 
 ## Device boots are gated on load
 
