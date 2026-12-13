@@ -1,0 +1,19 @@
+//! The HTTP server, on axum + hyper.
+//!
+//! [`router`] is what the internet reaches and [`internal_router`] what only the operator does;
+//! [`serve`] runs either on any listener over HTTP/1.1 and HTTP/2 (negotiated by ALPN under TLS, or
+//! detected from the h2c preface in plaintext), with bounded graceful shutdown.
+
+mod api;
+mod error;
+mod health;
+mod serve;
+mod state;
+
+pub use api::{internal_router, router};
+pub use error::{ApiError, ErrorDetail, ErrorEnvelope};
+#[cfg(feature = "postgres")]
+pub use health::PgProbe;
+pub use health::{Probe, ProbeFuture, ProbeResult};
+pub use serve::{ServeOptions, serve, shutdown_signal};
+pub use state::{AppState, Config};

@@ -1,0 +1,92 @@
+//! Builds storage backends from flags/env. Postgres needs its cargo feature; asking for it in a
+//! binary built without is an error that says which feature to enable.
+
+#[cfg_attr(not(feature = "postgres"), expect(unused_imports, reason = "used by the `postgres` feature"))]
+use anyhow::{Context as _, bail};
+use std::sync::Arc;
+use waaagh_core::clock::SharedClock;
+use waaagh_db::migrate::{FakeMigrator, MIGRATIONS, Migrator};
+use waaagh_jobs::{MemStore, Store};
+
+#[derive(clap::Args, Clone, Debug, Default)]
+pub(crate) struct DbArgs {
+    /// Postgres URL, e.g. <postgres://user:pass@localhost:5432/app?sslmode=disable> (feature `postgres`).
+    #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
+    pub database_url: Option<String>,
+    /// Postgres URL that bypasses a connection pooler, for migrations (a session lock) and the job
+    /// queue's LISTEN, which a transaction pooler such as Neon's breaks. Default: the database URL.
+    #[arg(long, env = "DATABASE_URL_DIRECT", hide_env_values = true)]
+    pub database_url_direct: Option<String>,
+    /// Postgres pool size.
+    #[arg(long, default_value_t = 16)]
+    pub db_pool_size: usize,
+}
+
+impl DbArgs {
+    /// The URL for work that needs its own Postgres session: the direct one, else the app's.
+    pub(crate) fn session_url(&self) -> Option<&str> {
+        self.database_url_direct.as_deref().or(self.database_url.as_deref())
+    }
+}
+
+#[cfg(feature = "postgres")]
+fn pool(a: &DbArgs) -> anyhow::Result<Option<waaagh_db::pg::Pool>> {
+    a.database_url.as_deref().map(|url| waaagh_db::pg::pool(url, a.db_pool_size).context("postgres pool")).transpose()
+}
+
+fn require_postgres(a: &DbArgs) -> anyhow::Result<()> {
+    if a.session_url().is_some() && !cfg!(feature = "postgres") {
+        bail!("DATABASE_URL is set but this build lacks the `postgres` feature (cargo build -p waaagh --features postgres)");
+    }
+    Ok(())
+}
+
+/// What the server depends on: the database, when there is one.
+pub(crate) fn probes(a: &DbArgs) -> anyhow::Result<Vec<Arc<dyn waaagh_server::Probe>>> {
+    require_postgres(a)?;
+    #[cfg(feature = "postgres")]
+    if let Some(p) = pool(a)? {
+        return Ok(vec![Arc::new(waaagh_server::PgProbe(p))]);
+    }
+    Ok(Vec::new())
+}
+
+/// The job store: Postgres (with LISTEN) when `DATABASE_URL` is set, otherwise in-memory.
+#[cfg_attr(not(feature = "postgres"), expect(clippy::unused_async, reason = "awaits only with `postgres`"))]
+pub(crate) async fn job_store(a: &DbArgs, clock: SharedClock) -> anyhow::Result<Arc<dyn Store>> {
+    require_postgres(a)?;
+    #[cfg(feature = "postgres")]
+    if let (Some(p), Some(url)) = (pool(a)?, a.session_url()) {
+        return Ok(Arc::new(waaagh_jobs::PgStore::new(p, Some(url)).await.context("job store")?));
+    }
+    Ok(Arc::new(MemStore::new(clock)))
+}
+
+pub(crate) fn migrator(a: &DbArgs, fake: bool) -> anyhow::Result<Box<dyn Migrator>> {
+    if fake {
+        return Ok(Box::new(FakeMigrator::new(MIGRATIONS)));
+    }
+    require_postgres(a)?;
+    #[cfg(feature = "postgres")]
+    if let Some(url) = a.session_url() {
+        // One connection at a time: the migrator holds its lock on it.
+        return Ok(Box::new(waaagh_db::pg::PgMigrator::new(waaagh_db::pg::pool(url, 2).context("postgres pool")?)));
+    }
+    bail!("set --database-url / DATABASE_URL (or pass --fake)")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sessions_use_the_direct_url_when_there_is_one() {
+        let url = |pooled: Option<&str>, direct: Option<&str>| {
+            let a = DbArgs { database_url: pooled.map(str::to_owned), database_url_direct: direct.map(str::to_owned), ..DbArgs::default() };
+            a.session_url().map(str::to_owned)
+        };
+        assert_eq!(url(None, None), None);
+        assert_eq!(url(Some("pooled"), None).as_deref(), Some("pooled"));
+        assert_eq!(url(Some("pooled"), Some("direct")).as_deref(), Some("direct"));
+    }
+}

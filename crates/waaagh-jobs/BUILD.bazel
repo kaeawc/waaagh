@@ -1,0 +1,13 @@
+load("//bazel:crate.bzl", "waaagh_library")
+
+exports_files(["Cargo.toml"])
+
+waaagh_library(
+    name = "waaagh-jobs",
+    # The e2e suite runs the Store contract suite; Cargo turns this on for every test build too.
+    crate_features = ["conformance"],
+    deps = [
+        "//crates/waaagh-core",
+        "//crates/waaagh-db",
+    ],
+)
