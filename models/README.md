@@ -79,6 +79,17 @@ models, `approval-refresh-lock/` and `device-lock/` (below).
 | `mkdir-lock/FlockLock.tla` | the kernel flock that replaces it; `Inherit` gives children the fd |
 | `mkdir-lock/mkdir_lock.qnt` | the Quint twin (no PID reuse, no 1 min lock age) |
 
+### Pause points (#489)
+
+Counterexamples replay as bats tests through `orch_pause` points named after the model's actions
+(the procedure: [`docs/controlled-interleavings.md`](../docs/controlled-interleavings.md), "From a
+counterexample to a test"). When a model action moves, move its point too.
+
+| Point | Script | Model action | Replayed in |
+|---|---|---|---|
+| `main-sync.locked` | `main-sync.sh`, right after the lock is taken | `FlockLock` `Try(p)` into `cs`; `kill -9` here is `Die(p)` in `cs` | `main-sync.bats`: SESSEE (`MkdirLock.cfg`), and its dead-holder variant |
+| `main-sync.busy` | `main-sync.sh`, after a failed try, once per pass of the wait loop | `FlockLock` `Try(p)` not enabled (the lock is held); in `MkdirLock` the waiter's `ChkDir` to `ChkLive` | `main-sync.bats`: SESSEE |
+
 ### Running TLC
 
 Needs Java 11 or later and `tla2tools.jar` v1.8.0 or later (the `ALIAS` trace view needs 1.8).

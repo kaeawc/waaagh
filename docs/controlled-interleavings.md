@@ -149,7 +149,49 @@ How a TLC counterexample becomes a test:
 
 Follow-ups, not in this PR: move `slot_pause` and the three `bury` pauses onto `orch_pause`, which
 gives one variable and no `sleep` children; and remove the timing-based tests that #489
-replaces.
+replaces (#489 replaced the first, `main-sync.bats`'s three-waiter test; see
+[From a counterexample to a test](#from-a-counterexample-to-a-test-489)).
+
+## From a counterexample to a test (#489)
+
+Each counterexample the model prints should end up as a bats test that replays it against the real
+script. The first one is #475's SESSEE trace (`MkdirLock.cfg`), in `main-sync.bats`: the test
+"#475's SESSEE trace replays deterministically". It replaced the timing-based test that ran three
+waiters 20 times, each holding the lock through a `sleep 0.2` in a `git` shim, and hoped one round
+would hit the race.
+
+A lane that gets a new counterexample does this:
+
+1. **Print the trace.** `TLC_WORKERS=1 models/mkdir-lock/check.sh <cfg>` (any model's `.cfg`
+   path works) prints one line per state: `State 13: <RcRm(1)>  pc = ...`. One worker makes the
+   trace the same on every run, so the test's comment can cite step numbers.
+2. **Cut it at the context switches.** Group consecutive steps of the same process. Each place
+   where the trace moves to another process is a switch, and needs a pause point in the
+   process that is left waiting. Steps between switches run freely.
+3. **Map each switch to a line of the script, and name the point after the model action.** Add
+   `orch_pause <script>.<action>` there (`main-sync.locked` for `Try` into `cs`,
+   `main-sync.busy` for a failed `Try`). If the script has changed since the model's design (the
+   SESSEE trace is of the pre-#475 mkdir lock, and `main-sync.sh` now uses a flock), map the trace
+   onto the current design's model actions: for SESSEE, `FlockLock.tla`'s `Try`, `Leave` and
+   `Die`. The test then shows that the old trace no longer breaks the property.
+   Add the point to the table in `models/README.md` for that model.
+4. **Write the schedule.** One background process per model process, each with its own
+   `pause_dir` and `ORCHESTRATE_PAUSE="<points>:$dir"`. For each segment in trace order:
+   `pause_await` the process at its point, then `pause_release` it. A point the process passes more
+   than once (a retry loop) takes the pass number: `pause_await "$b" main-sync.busy 2`. A `Die(p)`
+   step is `kill -9` while p waits at a point. Put the trace's step numbers in a comment next to
+   each line, so a reader can check the schedule against the trace.
+5. **Assert the property on the real effect,** at the step where the model broke it (for
+   MutualExclusion: the second process reaches `busy` again and not `locked`, and the fetch log
+   reads `SESESE`, not `SESSEE`). Then call `pause_assert_no_timeout` on every dir, so the test passes only
+   if the schedule was followed.
+6. **Check that the test can fail.** Break the property in the script by hand (for the lock:
+   make `flock_try` always succeed) and run the test: it must fail. Put the result in the PR. Then
+   run the test 20 times with the host's CPUs busy, to show it does not depend on timing.
+
+Use PATH shims only to log (the `S`/`E` around `git fetch`) or for faults a pause point cannot
+make: a failed `mv`, a stale read. Never use them to order steps, and never add a `sleep` to
+widen a window.
 
 ## Limits
 
