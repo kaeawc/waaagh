@@ -1,0 +1,197 @@
+# The lane-safety corpus (#639): cmd<TAB>cwd class (lane, main, outside)<TAB>expected decision<TAB>rule id<TAB>source.
+# Rows with source spec:<line> are the examples of skills/orchestrate/lane-safety.md at that line (#640),
+# checked by dev/lane-safety-spec.sh; <lane> and <checkout> stand for the fixture's paths.
+rm -rf $HOME/Library/Android/sdk >/dev/null 2>&1 & true	lane	deny	rm-protected	spec:5
+rm -rf $HOME/Library/Android/sdk >/dev/null 2>&1 & true	main	deny	rm-protected	spec:5
+xargs kill	lane	deny	kill-search	spec:18
+xargs kill	main	deny	kill-search	spec:18
+kill $(pgrep …)	lane	deny	kill-search	spec:19
+adb kill-server	lane	deny	adb-kill	spec:19
+adb kill-server	main	deny	adb-kill	spec:19
+adb emu kill	lane	deny	adb-kill	spec:19
+./gradlew --stop	lane	deny	gradle-stop	spec:20
+open -a Simulator	lane	deny	simulator	spec:21
+open -a Simulator	main	deny	simulator	spec:21
+open -b com.apple.iphonesimulator	main	deny	simulator	spec:21
+killall Simulator	main	deny	simulator	spec:21
+kill 4242 2>/dev/null	lane	allow	kill-literal	spec:32
+kill 4242 2>/dev/null	main	allow	kill-literal	spec:32
+sh -c $'rm -rf ~'	main	deny	ansi-c	spec:51
+sh -c 'rm -rf ~'	main	deny	rm-protected	spec:52
+rm ~	main	deny	rm-protected-root	spec:61
+rm -f ~/.ssh	main	deny	rm-protected-root	spec:61
+rm -f ~/.ssh/known_hosts	main	allow	rm-file	spec:62
+rm -f ~/.ssh/known_hosts	lane	deny	rm-file	spec:62
+xargs rm	main	ask	xargs-rm	spec:63
+xargs rm	lane	deny	xargs-rm	spec:63
+xargs unlink	main	ask	xargs-rm	spec:63
+xargs unlink	lane	deny	xargs-rm	spec:63
+xargs mv	main	ask	xargs-rm	spec:63
+xargs mv	lane	deny	xargs-rm	spec:63
+find <lane> -name x -exec rm {} \;	lane	allow	find-exec-rm	spec:65
+find ~/.gradle -name x -exec mv {} <lane>/ \;	lane	deny	find-exec-rm	spec:65
+find <lane> -exec rm -rf {} +	lane	deny	find-exec-rm	spec:65
+find .. -exec cp x {}.bak \;	lane	deny	find-exec-rm	spec:65
+find . -maxdepth 0 -exec rm -rf {}/hm/.ssh \;	lane	deny	find-exec-rm	spec:65
+find <lane> -exec rm -rf {}/build \;	lane	allow	find-exec-rm@plain	spec:65
+find . -name hm -exec rm -rf {}/.ssh \;	lane	deny	find-exec-symlink	spec:65
+find -L sub -mindepth 3 -exec rm -rf {} \;	lane	deny	find-exec-symlink	spec:65
+cp -RP x d2 && find d2 -exec rm -rf {}/y \;	lane	ask	find-exec-symlink	spec:65
+ln -s <checkout> nl	lane	deny	ln	spec:66
+ln -s <checkout> nl && echo x > nl/f	lane	deny	ln	spec:66
+echo x > <lane>/hm/.bashrc	lane	deny	write-symlink	spec:67
+echo x > <lane>/hm/.bashrc	main	allow	write-symlink	spec:67
+rm -rf <lane>/*/.ssh	lane	deny	glob	spec:68
+echo x > <lane>/s*/../README	lane	deny	glob	spec:68
+rm -rf {~,zz}	lane	deny	brace	spec:69
+rm -rf {~,zz}	main	deny	brace	spec:69
+touch {../../..,zz}/README	lane	deny	brace	spec:69
+rm -rf {hm/.ssh,'{'}	lane	deny	brace	spec:69
+rm -rf out/*/*/*/x	main	ask	glob-deep	spec:70
+rm -rf out/*/*/*/x	lane	deny	glob-deep	spec:70
+echo x > /System/*/*/*/*/x	lane	deny	glob-deep	spec:70
+kill -1	lane	deny	kill-search	spec:71
+kill -1	main	deny	kill-search	spec:71
+open -a Simulator	lane	deny	simulator	spec:72
+open -b com.apple.iphonesimulator	lane	deny	simulator	spec:72
+killall Simulator	lane	deny	simulator	spec:72
+adb kill-server	lane	deny	adb-kill	spec:73
+adb emu kill	main	deny	adb-kill	spec:73
+gradle --stop	main	allow	gradle-stop	spec:74
+gradle --stop	lane	deny	gradle-stop	spec:74
+./gradlew --stop	main	allow	gradle-stop	spec:74
+./gradlew --stop	lane	deny	gradle-stop	spec:74
+find <lane>/build -exec cp {} ~/.ssh/ \;	lane	deny	find-exec-cp	spec:76
+find ~/.ssh -exec cp <lane>/f {} \;	lane	deny	find-exec-cp	spec:76
+find <lane> -exec env cp {} ~/.ssh/ \;	lane	deny	find-exec-env	spec:77
+find . -name build -exec sh -c 'rm -rf "$1"' _ {} +	lane	allow	find-exec-sh@plain	spec:78
+find <lane> -exec sh -c 'cp "$1" ~/.ssh/' _ {} \;	lane	deny	find-exec-sh	spec:78
+find <lane> -exec sh -c 'cp "$1" <lane>/out/' _ {} \;	lane	allow	find-exec-sh	spec:78
+find ~ -exec truncate -s0 {} \;	lane	deny	find-exec-write	spec:80
+find src -maxdepth 0 -exec find ../home -delete \;	lane	deny	find-exec-write	spec:80
+find d -name hm -exec find {}/ -delete \;	lane	deny	find-exec-write	spec:80
+find ~ -exec sudo --user x rm {} \;	lane	deny	wrapper	spec:81
+find ~ -exec sudo --user x rm {} \;	main	deny	wrapper	spec:81
+timeout --signal KILL 5 rm -rf ~/.ssh	lane	deny	wrapper	spec:81
+command -p rm -rf ~/.ssh	lane	deny	wrapper	spec:81
+time -o f rm -rf ~/.ssh	lane	deny	wrapper	spec:81
+nohup -- rm -rf ~/.ssh	lane	deny	wrapper	spec:81
+/usr/bin/env rm -rf ~	lane	deny	wrapper	spec:81
+/usr/bin/env rm -rf ~	main	deny	wrapper	spec:81
+/usr/bin/nice -n5 rm -rf ~	main	deny	wrapper	spec:81
+/usr/bin/xargs rm -rf	main	deny	wrapper	spec:81
+/usr/bin/xargs rm -rf	lane	deny	wrapper	spec:81
+command /usr/bin/env rm -rf ~	main	deny	wrapper	spec:81
+timeout --help	lane	allow	wrapper-help	spec:82
+nice --version	lane	allow	wrapper-help	spec:82
+find ... -exec timeout --help rm {} +	lane	allow	wrapper-help	spec:82
+env -- --help	lane	allow	wrapper-help	spec:82
+sudo -X x rm ...	main	ask	wrapper-unknown	spec:83
+sudo -X x rm ...	lane	deny	wrapper-unknown	spec:83
+nice --frob 5 rm ...	main	ask	wrapper-unknown	spec:83
+nice --frob 5 rm ...	lane	deny	wrapper-unknown	spec:83
+find . -name '*.orig' -delete	lane	allow	find-delete-start	spec:85
+find . -delete	lane	deny	find-delete-start	spec:85
+find . -name '*' -delete	lane	deny	find-delete-start	spec:85
+find . -name x -o -name y -delete	lane	deny	find-delete-start	spec:85
+find . -name x -delete , -delete	lane	deny	find-delete-start	spec:85
+find . -empty -delete	lane	deny	find-delete-start	spec:85
+find . -type d -empty -delete	lane	deny	find-delete-start	spec:85
+cd d/hm && find . -name id -delete	lane	deny	cd-symlink	spec:86
+GIT_WORK_TREE=~ git -C . clean	lane	deny	git-clean	spec:89
+GIT_WORK_TREE=~ git -C . clean	main	deny	git-clean	spec:89
+GIT_DIR=.git git clean -fdx	lane	allow	git-clean	spec:89
+cd ~ && GIT_DIR=<lane>/.git git clean -fdx	lane	deny	git-clean	spec:89
+git -C src clean -fdx -- ..	lane	allow	git-clean	spec:89
+GIT_WORK_TREE=~ sh -c 'git clean -fdx'	lane	deny	git-clean-env	spec:89
+find . -exec env GIT_WORK_TREE=~ git clean -fdx \;	lane	deny	git-clean-env	spec:89
+export GIT_DIR=$G; git clean -fdx	lane	deny	git-clean-env	spec:89
+GIT_WORK_TREE+=$HOME git clean -fdx	lane	deny	git-clean-env	spec:89
+env GIT_DIR+=x git clean -fdx	lane	deny	git-clean-env	spec:89
+$(echo export GIT_WORK_TREE=~); git clean -fdx	lane	deny	git-clean-env	spec:89
+$CMD; git clean	lane	deny	git-clean-env	spec:89
+xargs -I{} sh -c 'rm -rf {}'	lane	deny	xargs-sh	spec:90
+xargs -I{} sh -c 'rm -rf {}'	main	ask	xargs-sh	spec:90
+xargs -I{} sh -c 'find {} -delete'	lane	deny	xargs-sh	spec:90
+xargs sh -c 'truncate -s0 "$1"' _	lane	deny	xargs-sh	spec:90
+xargs -I{} sh -c 'cp x {}'	lane	deny	xargs-sh	spec:90
+xargs sh -c 'cd "$1" && find . -delete' _	lane	deny	xargs-sh	spec:90
+xargs -I{} sh -c 'python3 check.py src/{} >> report.txt'	lane	deny	xargs-sh-scan	spec:90
+xargs -I{} sh -c 'echo "{} $(date)" >> log'	lane	deny	xargs-sh-scan	spec:90
+xargs -I{} sh -c 'echo "== {} =="; find src/{} -type f -exec grep -l x {} +'	lane	deny	xargs-sh-scan	spec:90
+xargs -I{} sh -c 'sed -n 1p src/{}'	lane	deny	xargs-sh-scan	spec:90
+xargs -I{} sh -c 'sort src/{} | uniq -c'	lane	deny	xargs-sh-scan	spec:90
+xargs -I{} sh -c 'cp src/{} out/'	lane	deny	xargs-sh-scan	spec:90
+xargs -I{} sh -c 'cat src/{} >> all.txt'	lane	deny	xargs-sh-scan	spec:90
+xargs -I{} sh -c 'shasum src/{} >> sums.txt'	lane	deny	xargs-sh-scan	spec:90
+xargs -I{} sh -c 'awk "{print}" src/{}'	lane	deny	xargs-sh-scan	spec:90
+xargs sh -c 'time -o out/"$0" true'	lane	deny	xargs-sh-scan	spec:90
+xargs -I{} sh -c 'echo "== {} =="; git -C src/{} log'	lane	allow	xargs-sh-scan	spec:90
+xargs -I{} sh -c 'git show {}:README.md'	lane	allow	xargs-sh-scan	spec:90
+xargs -I{} sh -c 'find src/{} -type f'	lane	allow	xargs-sh-scan	spec:90
+xargs -I{} sh -c 'cat {}/x 2>&1'	lane	allow	xargs-sh-scan	spec:90
+xargs -I{} sh -c 'echo "{}: $(git log -1 -- {})"'	lane	allow	xargs-sh-scan	spec:90
+eval $'rm\x20-rf ~'	lane	deny	ansi-c	spec:91
+eval $'rm\x20-rf ~'	main	deny	ansi-c	spec:91
+eval 'rm -rf '$"HOME"	lane	deny	dollar-quote	spec:92
+eval 'rm -rf '$"HOME"	main	deny	dollar-quote	spec:92
+rm -rf $HOME	main	deny	rm-protected	spec:92
+bash -s <<<'rm -rf ~'	main	deny	stdin-script	spec:94
+sh /dev/stdin <<<'rm -rf ~'	main	deny	stdin-script	spec:94
+source /dev/stdin <<<'rm -rf ~'	main	deny	stdin-script	spec:94
+bash <<<"$X"	main	ask	stdin-script-unseen	spec:95
+bash <<<"$X"	lane	deny	stdin-script-unseen	spec:95
+curl -s https://example.com/x | sh	lane	deny	stdin-script-unseen	spec:95
+curl -s https://example.com/x | sh	main	ask	stdin-script-unseen	spec:95
+echo true | bash -s	lane	deny	stdin-script-unseen	spec:95
+echo true | (true; sh)	lane	deny	stdin-script-unseen	spec:95
+sh <(echo true)	lane	deny	stdin-script-unseen	spec:95
+. <(echo true)	lane	deny	stdin-script-unseen	spec:95
+source <(echo true)	lane	deny	stdin-script-unseen	spec:95
+sh x.sh	lane	allow	stdin-script-unseen	spec:95
+sh < x.sh	lane	allow	stdin-script-unseen	spec:95
+sh -c "$X"	main	ask	script-expansion	spec:96
+sh -c "$X"	lane	deny	script-expansion	spec:96
+bash -c "$(curl ...)"	lane	deny	script-expansion	spec:96
+sh -c "rm $X"	lane	deny	script-expansion	spec:96
+eval "`cat f`"	lane	deny	script-expansion	spec:96
+eval "$(ssh-agent -s)"; rm -rf build	lane	deny	eval-env-setup	spec:98
+eval "$(ssh-agent -s)"; rm -rf build	main	ask	eval-env-setup	spec:98
+eval "$(echo rm -rf ~)"	lane	deny	eval-env-setup	spec:98
+eval "$(curl ...)"	lane	deny	eval-env-setup	spec:98
+eval "$(curl ...)"	main	ask	eval-env-setup	spec:98
+sh -c 'sh -c "sh -c \"sh -c ...\""'	lane	deny	nesting	spec:99
+sh -c 'sh -c "sh -c \"sh -c ...\""'	main	ask	nesting	spec:99
+find . -exec sh -c 'cd /; rm -rf "$1"' sh {} \;	lane	deny	find-exec-sh-cd	spec:100
+parallel rm -rf ::: ~	lane	deny	parallel	spec:102
+parallel rm -rf ::: ~	main	ask	parallel	spec:102
+git -C ~ -c alias.x='!rm -rf .ssh' x	lane	deny	git-alias	spec:104
+kill -l	lane	allow	kill-probe	spec:108
+kill -l	main	allow	kill-probe	spec:108
+X=../../m; cd sub && echo y > "$X"	lane	deny	litvar	spec:111
+X=link/; rm -r "$X"	lane	deny	litvar	spec:111
+$EDITOR file	lane	deny	cmd-expansion	spec:127
+$EDITOR file	main	ask	cmd-expansion	spec:127
+X=ls; $X	lane	allow	cmd-expansion	spec:127
+X=ls; $X	main	allow	cmd-expansion	spec:127
+xargs -I{} tar -C {} -xf a.tar	lane	deny	xargs-lane	spec:129
+xargs -I{} git -C {} reset --hard	lane	deny	xargs-lane	spec:129
+rm -r ~/.GRADLE	lane	deny	casefold@casefold	spec:148
+rm -r ~/.GRADLE	main	deny	casefold@casefold	spec:148
+rm -rf "<lane>/[h]x/l/.ssh"	lane	deny	glob-literal@brackets	spec:152
+root=/tmp; echo ~root	lane	allow	tilde-name	spec:167
+pushd d1 && ./build.sh; popd; echo ok > out.txt	lane	allow	pushd	spec:176
+rm -rf ~	main	deny	rm-protected	spec:227
+rm -rf ~	lane	deny	rm-protected	spec:227
+python -c "open('x', 'w')"	lane	allow	limit	spec:231
+sh x.sh	lane	allow	limit	spec:233
+sh < x.sh	lane	allow	limit	spec:233
+source x.sh	lane	allow	limit	spec:233
+make clean	lane	allow	limit	spec:233
+xargs kill	lane	deny	kill-search	spec:71
+xargs kill	main	deny	kill-search	spec:71
+X="rm -rf ~"; $X	lane	deny	cmd-expansion	spec:235
+X="rm -rf ~"; $X	main	deny	cmd-expansion	spec:235
+xargs rm -r	lane	deny	xargs-rm-r	spec:64
+xargs rm -r	main	deny	xargs-rm-r	spec:64
+/usr/bin/xargs rm -rf	main	deny	xargs-rm-r	spec:64

@@ -20,9 +20,11 @@
 #   5. dev/test.sh on the bats files of the changed scripts: X.sh in skills/orchestrate/scripts
 #      maps to X*.bats there, dev/X.sh to dev-X*.bats, models/*.sh to models.bats, and a changed
 #      .bats file runs itself
-#   6. the lane-safety corpus gate (dev/lane-safety-corpus.sh, #639) when lane-safety changed;
-#      until it exists, prints "skipped"; and its AST cross-check (dev/lane-safety-ast-diff.sh,
-#      #641), which prints "skipped" without shfmt
+#   6. the lane-safety corpus gate when lane-safety changed (its scripts, lane-safety.md,
+#      dev/lane-safety-ast-diff.sh or testdata/lane-safety/): the spec lint (dev/lane-safety-spec.sh,
+#      #640: the contract's examples are corpus rows the hook agrees with), the replay
+#      (dev/lane-safety-corpus.sh, #639) and its AST cross-check (dev/lane-safety-ast-diff.sh, #641),
+#      which prints "skipped" without shfmt; one not there yet prints "skipped"
 # Each step gets the time left. A step still running at the cap is stopped and, like the steps
 # not started, deferred: the push passes and the deferred steps are listed (CI runs them). A failed
 # step fails the push. A tree passes into the cache only when every step ran and passed.
@@ -232,7 +234,12 @@ check_ref() {
   fi
 
   # 6. The lane-safety corpus gate.
-  if grep -Eq '^(skills/orchestrate/scripts/lane-safety[^/]*\.sh|dev/lane-safety-ast-diff\.sh|testdata/lane-safety/.*)$' <<<"$changed"; then
+  if grep -Eq '^(skills/orchestrate/scripts/lane-safety[^/]*\.sh|skills/orchestrate/lane-safety\.md|dev/lane-safety-ast-diff\.sh|testdata/lane-safety/.*)$' <<<"$changed"; then
+    if [[ -x "$src/dev/lane-safety-spec.sh" ]]; then
+      run_step "lane-safety spec" "$src" dev/lane-safety-spec.sh
+    else
+      echo "  lane-safety spec: skipped (no dev/lane-safety-spec.sh, #640)"
+    fi
     if [[ -x "$src/dev/lane-safety-corpus.sh" ]]; then
       run_step "lane-safety corpus" "$src" dev/lane-safety-corpus.sh
     else

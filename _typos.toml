@@ -26,6 +26,8 @@ extend-exclude = [
     "hooks/",
     "models/",
     "skills/",
+    # The lane-safety corpus: commands and spans of skills/orchestrate/lane-safety.md, verbatim.
+    "testdata/lane-safety/",
     "README.md",
     "docs/controlled-interleavings.md",
     "docs/formal-verification*.md",

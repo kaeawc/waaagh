@@ -1,0 +1,3 @@
+# Disagreements between lane-safety.md examples and lane-safety.sh that are filed, not yet fixed
+# (#640): source<TAB>cwd class<TAB>cmd<TAB>the hook's decision<TAB>issue. dev/lane-safety-spec.sh passes a
+# row listed here while the hook still answers that decision, and fails once it agrees with the doc.
