@@ -7,3 +7,18 @@ coverage.log
 models/**/*_TTrace_*
 models/**/states/
 models/**/_apalache-out/
+# The service (Cargo workspace)
+/target
+/certs
+.env
+junit.xml
+lcov.info
+/bazel-*
+/user.bazelrc
+/MODULE.bazel.lock
+# tear-pbt saves local failures here and replays them first; a real bug becomes a named test.
+.tear-failures/
+__pycache__/
+/docs/verification/states/
+/docs/verification/*_TTrace_*
+/docs/verification/*.out

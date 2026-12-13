@@ -169,7 +169,69 @@ and from `<state dir>/lane-rules.md`.
   roots, pattern kills and quitting Simulator.app; inside a lane worktree it also blocks deletions
   and shell writes outside the lane (`skills/orchestrate/lane-safety.md`).
 
+## The hosted service
+
+waaagh is becoming a service on Fly, so that orchestration doesn't stop when a Mac does. The plan:
+[docs/hosted-service.md](docs/hosted-service.md). **Today it is a skeleton**, made from the
+[rust-build template](docs/template.md): an HTTP server with a health check and one static page, a
+database with migrations, and a background job queue. Everything above this section is the plugin,
+which works without it.
+
+How it is hosted, what a stranger can reach, and the one-time setup:
+[docs/hosting.md](docs/hosting.md). Working on it: [AGENTS.md](AGENTS.md) and
+[CONTRIBUTING.md](CONTRIBUTING.md).
+
+### Quick start
+
+```bash
+cargo run -p waaagh -- serve                             # http://127.0.0.1:8080, no database
+cargo run -p waaagh -- get http://127.0.0.1:8080/healthz # {"status":"ok"}
+```
+
+With Postgres, through Docker:
+
+```bash
+cargo run -p waaagh -- devup up postgres && eval "$(cargo run -q -p waaagh -- devup env)"
+cargo run -p waaagh --features postgres -- serve --migrate
+```
+
+`DATABASE_URL` is the app's database. `DATABASE_URL_DIRECT` is the same database without a
+connection pooler in between, for migrations and the job queue's `LISTEN`; leave it out when there
+is no pooler. `sslmode` is `disable`, `prefer` (the default) or `require`.
+
+### Commands
+
+`waaagh --help` lists them; `waaagh <command> --help` gives the flags. Only `serve` and `migrate` matter
+to the hosted service.
+
+| Command | |
+| --- | --- |
+| `waaagh serve` | the server (`--database-url`, `--migrate`, `--jobs`, `--internal-addr`) |
+| `waaagh migrate status\|up\|up-one\|down\|force\|list` | schema migrations (`--fake` needs no database) |
+| `waaagh jobs ping\|counts\|work` | enqueue, count and run background jobs |
+| `waaagh get`, `waaagh loadgen` | HTTP/1.1 + HTTP/2 client, load generator |
+| `waaagh cert` | self-signed certificates for development |
+| `waaagh devup up\|down\|ps\|logs\|restart\|env` | the local stack in [docker-compose.yml](docker-compose.yml) |
+| `waaagh scaffold crate\|command <name>` | generate a new crate or subcommand (`--dry-run`; never overwrites) |
+| `waaagh inspect --scenario steady\|bursty\|noisy` | the event bus under load, as a streaming report |
+
+### API
+
+The public listener (`--addr`) answers anyone. The internal one (`--internal-addr`, off by default)
+must not be reachable from the internet. Any other path is a 404.
+
+| Route | Listener | |
+| --- | --- | --- |
+| `GET /` | public | a static page that says what this is |
+| `GET /healthz` | public | the process answers; it never asks the database |
+| `GET /readyz` | internal | asks the database; 503 once shutdown starts |
+| `GET /metrics` | internal | Prometheus text: request counts and latency per route (and job counters with `--jobs`) |
+
+Errors use one envelope: `{"error": {"code": "...", "message": "..."}}`.
+
 ## Development
+
+The plugin and its shell engine (the service: [docs/development.md](docs/development.md)):
 
 ```
 shellcheck -S warning -x skills/orchestrate/scripts/*.sh skills/orchestrate/scripts/gh-shim/gh dev/*.sh

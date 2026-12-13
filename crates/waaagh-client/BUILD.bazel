@@ -1,0 +1,12 @@
+load("//bazel:crate.bzl", "waaagh_library")
+
+exports_files(["Cargo.toml"])
+
+waaagh_library(
+    name = "waaagh-client",
+    deps = [
+        "//crates/waaagh-core",
+        "//crates/waaagh-telemetry",
+        "//crates/waaagh-tls",
+    ],
+)

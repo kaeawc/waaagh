@@ -149,6 +149,47 @@ Rune compiled to WASM, from the same views as the desktop app, usable on a phone
 Rune's web target is marked experimental. Phase 0 checks it on the owner's phone: start-up time, text
 input and screen reader support. If it isn't good enough there, the owner decides before more is built on it.
 
+## Code review
+
+Reviewing a change in waaagh should be better than on GitHub, because waaagh knows what GitHub doesn't:
+what the reviewing agent found, what changed since you last looked, and why the PR can't merge yet.
+
+**Built from** the web app's own framework and
+[graft](https://github.com/anomalyco/graft), an MIT-licensed rebuild of GitHub Desktop in Rune:
+
+| Piece | Source |
+|---|---|
+| The diff itself: unified and split, word-level highlights, 80 languages, folds that expand, sticky file headers, line selection, comments between lines, only visible rows drawn | `rune_kit::diff`. It is newer and fuller than the diff view graft wrote for itself |
+| Image diffs (side by side, swipe, onion skin, difference), cards for binary files, submodules and very large files | graft's `diff_view.rs`, ported |
+| Hide whitespace, show more context, next and previous hunk by key | graft's options and rune-kit's keys |
+| Merge conflicts shown before anyone merges | graft's use of `git merge-tree` |
+| Checks beside the diff, with a rerun button | graft's foldout, reading waaagh's cache |
+| Git run as a subprocess with a time limit and typed errors | graft's `git-core`, for the host agent only |
+
+graft calls itself a one-night experiment and not polished. Its code is copied in pieces, with its license
+and tests of our own, and is not a dependency.
+
+**Where a diff comes from.** The service has no checkout. It reads both versions of a file from GitHub by
+their blob hash, which never changes, so each is fetched once. The browser computes the diff from the two
+texts, so context expands without another request. Uncommitted work in a lane on a Mac comes from the host
+agent, which runs `git diff` with external diff tools, text converters and hooks turned off, because a
+repository's own settings could otherwise run a program.
+
+**What waaagh adds:**
+
+- **Findings in place.** Each finding of the review agent sits on its line, with accept, dismiss and
+  "fix this". "Fix this" starts a repair worker with that finding and nothing else.
+- **Since you last looked.** A reviewed file stays folded until it changes; then only the new part shows.
+- **In reading order.** Risky files first (the rules' own list: workflows, migrations, permissions), then
+  code, then tests. Generated files and lockfiles are folded with a one-line summary.
+- **One bar at the top:** the checks, the review's verdict, open threads, and the one reason it can't merge.
+- **Keys for everything,** and the whole flow works on a phone in unified view.
+- **Comments are GitHub's.** They are posted to the PR, so anyone on GitHub sees the same threads.
+- **A review is for one commit.** If the branch moves while you read, the page says so, and approving asks
+  you to look at what is new.
+
+A pull request's text and code are data: they are drawn as text, never run or loaded as a page.
+
 ## Tear, and the other checks
 
 | What can go wrong | Check |
@@ -173,8 +214,8 @@ one repository at a time.
 |---|---|---|
 | **0. Skeleton** | The renamed template on Fly and Neon, GitHub sign-in, the CLI, stdio MCP, one Rune page | The owner signs in on a phone and sees the service's health; a stranger sees nothing |
 | **1. GitHub** | `waaagh-github`, webhooks, the cache; `gh-read.sh`, `gh-snapshot.sh` and others read from it. mek can start depending on the crate | For one working day, calls on the owner's login are under a quarter of the day before, and sampled answers match GitHub |
-| **2. See everything** | The web app's pages for every project; MCP over HTTP, read only | "Why isn't this PR merging" is answered from a phone, and by an agent |
-| **3. Send work** | Dispatch to Hive and Claude; the host agent; questions answered in the web app; the Slack test, then Slack | A Hive worker is started, asks, is answered and opens a PR, all without a terminal |
+| **2. See everything** | The web app's pages for every project; reading a PR's diff, findings and checks; MCP over HTTP, read only | "Why isn't this PR merging" is answered from a phone, and by an agent. A 5,000-line diff scrolls smoothly on that phone |
+| **3. Send work** | Dispatch to Hive and Claude; the host agent; questions answered and reviews written in the web app; the Slack test, then Slack | A Hive worker is started, asks, is answered and opens a PR, all without a terminal |
 | **4. Merge** | State, review gate and merging move to the service, in shadow first | Shadow agrees with the shell on every merge decision for three days; then one repository for two days; then the rest |
 | **5. Retire** | Remaining scripts ported or deleted; traveling mode, its 35 routines and the Git state store switched off | No script in `skills/` is more than a launcher |
 | **Beside 1 to 3: the safety hook** | `waaagh hook` replaces `lane-safety.sh` and `worktree-guard.sh` | Same decision as the shell on the whole corpus and on two days of real commands; 20 ms at the 99th percentile |
