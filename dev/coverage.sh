@@ -35,8 +35,10 @@
 #   --shard K/N  run only shard K of N (#295): every suite is weighed, in seconds, by its row in
 #                dev/coverage-weights.tsv (suite<TAB>seconds) or, with no row, by its @test count,
 #                and dealt heaviest first to the lightest shard (ties: by name, then the lower
-#                shard), so a new suite lands in some shard with no hand-kept list. Partial numbers
-#                as with FILE (subset.txt); an empty shard runs nothing and exits 0.
+#                shard), so a new suite lands in some shard with no hand-kept list. Each suite runs
+#                under a bashcov of its own and their resultsets are added up (#684: one bashcov
+#                slows as the directories it has seen pile up). Partial numbers as with FILE
+#                (subset.txt); an empty shard runs nothing and exits 0.
 #   --merge DIR  run no suites: add up the resultsets DIR/.resultset.json (one per shard) line by
 #                line into coverage/.resultset.json, with the shards' test.log files joined into
 #                coverage/test.log, and print the table as a run would. When the shards' subset.txt
@@ -189,7 +191,23 @@ ext="" # credit_extents' output, made where it is needed: the bashcov check runs
 # bashcov's output while it runs, kept outside the repo so a git add -A mid-run, or an interrupted
 # run, leaves no stray file at the root (#228); moved to coverage/test.log once bashcov exits.
 log=""
-trap '[[ -z "$ext" ]] || rm -f "$ext"; [[ -z "$log" ]] || rm -f "$log"' EXIT
+parts="" # a --shard run's per-suite resultsets, merged into coverage/ once the last suite ends
+trap '[[ -z "$ext" ]] || rm -f "$ext"; [[ -z "$log" ]] || rm -f "$log"; [[ -z "$parts" ]] || rm -rf "$parts"' EXIT
+
+# merge_resultsets OUT NAME RESULTSET...: one resultset under command NAME, the line counts of every
+# RESULTSET added up, each script keyed under this root. Fails when one cannot be read.
+merge_resultsets() {
+  local out=$1 name=$2
+  shift 2
+  jq -n --arg root "$root/" --arg name "$name" "$ROWS"'
+    reduce (inputs | .[] | .coverage | to_entries[]) as $e ({};
+      ([$e.key | path($root)] | .[0]) as $r | (if $r == null then $e.key else $root + $r end) as $k
+      | ($e.value | if type == "object" then .lines else . end) as $l
+      | (.[$k] // []) as $a
+      | .[$k] = [range(0; [($a | length), ($l | length)] | max) as $i
+          | if $a[$i] == null and $l[$i] == null then null else ($a[$i] // 0) + ($l[$i] // 0) end])
+    | {($name): {coverage: map_values({lines: .}), timestamp: (now | floor)}}' "$@" >"$out"
+}
 
 # check_floors: the --check verdict for $floor and $resultset; returns 0 or 3, exits 4 on bad input.
 # With $only set (newline-separated paths, --changed), only those scripts are judged.
@@ -298,14 +316,7 @@ if [[ "$mode" == merge ]]; then
   done
   ((${#rsets[@]})) || { echo "dev/coverage.sh: --merge: no resultset in any DIR" >&2; exit 4; }
   merged=$(mktemp)
-  jq -n --arg root "$root/" "$ROWS"'
-    reduce (inputs | .[] | .coverage | to_entries[]) as $e ({};
-      ([$e.key | path($root)] | .[0]) as $r | (if $r == null then $e.key else $root + $r end) as $k
-      | ($e.value | if type == "object" then .lines else . end) as $l
-      | (.[$k] // []) as $a
-      | .[$k] = [range(0; [($a | length), ($l | length)] | max) as $i
-          | if $a[$i] == null and $l[$i] == null then null else ($a[$i] // 0) + ($l[$i] // 0) end])
-    | {"dev/coverage.sh --merge": {coverage: map_values({lines: .}), timestamp: (now | floor)}}' "${rsets[@]}" >"$merged" ||
+  merge_resultsets "$merged" "dev/coverage.sh --merge" "${rsets[@]}" ||
     { rm -f "$merged"; echo "dev/coverage.sh: --merge: cannot read the resultsets as bashcov resultsets" >&2; exit 4; }
   logs=()
   for d in "${args[@]}"; do [[ ! -f "$d/test.log" ]] || logs+=("$(cd "$d" && pwd)/test.log"); done
@@ -428,7 +439,31 @@ cd "$root"
 rm -rf coverage
 rc=0
 log=$(mktemp)
-"$bashcov" --root "$root" -- dev/test.sh ${jobs[@]+"${jobs[@]}"} ${suites[@]+"${suites[@]}"} >"$log" 2>&1 || rc=$?
+if [[ -n "$shard" ]]; then
+  # One bashcov per suite (#684). bashcov keeps every working directory a traced line ran in and,
+  # for every later line, joins each of them to the line's script path, so a run slows as the
+  # directories pile up: a suite took 3 to 10 times as long late in a shard's run as early in one
+  # (merge-sensitive.bats: 50 s in Coverage run 49033963803 on 2026-12-12, 448 s in 49109253598 on
+  # 2026-12-13, test.log of shard 1), and the heaviest shard passed its 30 minutes.
+  # A fresh bashcov per suite starts with none; the per-suite resultsets are added up after.
+  parts=$(mktemp -d)
+  i=0
+  for s in "${suites[@]}"; do
+    i=$((i + 1))
+    "$bashcov" --root "$root" -- dev/test.sh ${jobs[@]+"${jobs[@]}"} "$s" >>"$log" 2>&1 || rc=$?
+    [[ ! -f coverage/.resultset.json ]] || mv coverage/.resultset.json "$parts/$i.json"
+    rm -rf coverage
+  done
+  if compgen -G "$parts/*.json" >/dev/null; then
+    mkdir -p coverage
+    merge_resultsets coverage/.resultset.json "dev/coverage.sh --shard $shard" "$parts"/*.json ||
+      { echo "dev/coverage.sh: cannot read a suite's resultset as a bashcov resultset" >&2; exit 4; }
+  fi
+  rm -rf "$parts"
+  parts=""
+else
+  "$bashcov" --root "$root" -- dev/test.sh ${jobs[@]+"${jobs[@]}"} ${suites[@]+"${suites[@]}"} >"$log" 2>&1 || rc=$?
+fi
 mkdir -p coverage
 mv "$log" coverage/test.log
 log=""
