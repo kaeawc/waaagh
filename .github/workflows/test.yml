@@ -79,6 +79,22 @@ jobs:
           make -j"$(nproc)" -s >/dev/null
           ./bash -c 'echo "$BASH_VERSION"' | grep -q '^3\.2\.57'
           { echo "BASH32=$PWD/bash"; echo "BASH32_REQUIRED=1"; } >>"$GITHUB_ENV"
+      # shfmt (mvdan/sh) from its pinned release (checksum checked), off PATH, for the lane-safety AST
+      # cross-check (dev/lane-safety-ast-diff.sh, #641): SHFMT_REQUIRED=1 makes its tests fail
+      # instead of skip without it. The pre-#646 hook it must catch is fetched by commit.
+      - name: Install shfmt
+        env:
+          SHFMT_VERSION: v3.10.0
+          SHFMT_SHA256: 1f57a384d59542f8fac5f503da1f3ea44242f46dff969569e80b524d64b71dbc
+          PRE646: cd46b4f00d79792c87438f6e34d67f69c70c5ee0
+        run: |
+          d="$RUNNER_TEMP/shfmt" && mkdir -p "$d"
+          curl -fsSL -o "$d/shfmt" "https://github.com/mvdan/sh/releases/download/$SHFMT_VERSION/shfmt_${SHFMT_VERSION}_linux_amd64"
+          echo "$SHFMT_SHA256  $d/shfmt" | sha256sum -c -
+          chmod +x "$d/shfmt"
+          "$d/shfmt" --version
+          git cat-file -e "$PRE646^{commit}" 2>/dev/null || git fetch -q --depth 1 origin "$PRE646"
+          { echo "SHFMT=$d/shfmt"; echo "SHFMT_REQUIRED=1"; } >>"$GITHUB_ENV"
       - name: Hostile git config (the suites must not depend on it)
         run: |
           git config --global commit.gpgsign true
