@@ -60,8 +60,9 @@ Every routine:
 
 - is created with `clear_mcp_connections: true`;
 - has the target repository as a source;
-- for the orchestrator only, also has the state store and kaeawc/waaagh as sources, so
-  `$SCRIPTS` is the waaagh checkout's `skills/orchestrate/scripts`.
+- has kaeawc/waaagh as a source, and the orchestrator also has the state store;
+- runs `$SCRIPTS` from a detached worktree of waaagh's `main`, made at the start of the run, never
+  from the checkout: a run that a PR event starts in waaagh can find that PR's branch checked out.
 
 No routine holds a GitHub App credential. A routine acts as the App only by asking the App broker
 (below) to act.

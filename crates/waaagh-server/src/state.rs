@@ -1,0 +1,77 @@
+use crate::health::{Probe, ProbeResult, run_all};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use waaagh_core::clock::{SharedClock, System};
+use waaagh_core::idgen::{IdGen, Random};
+use waaagh_telemetry::metrics::Metrics;
+
+pub struct Config {
+    pub clock: SharedClock,
+    pub ids: Arc<dyn IdGen>,
+    pub probe_timeout: Duration,
+    pub request_timeout: Duration,
+    /// What `/readyz` asks, such as the database.
+    pub probes: Vec<Arc<dyn Probe>>,
+    /// Prometheus registry served at `/metrics`; share it to add process-wide metrics.
+    pub metrics: Arc<Metrics>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            clock: Arc::new(System),
+            ids: Arc::new(Random::default()),
+            probe_timeout: Duration::from_secs(2),
+            request_timeout: Duration::from_secs(10),
+            probes: Vec::new(),
+            metrics: Arc::new(Metrics::new("waaagh", env!("CARGO_PKG_VERSION"))),
+        }
+    }
+}
+
+/// Shared, cheaply cloneable application state.
+#[derive(Clone)]
+pub struct AppState(pub(crate) Arc<Inner>);
+
+pub(crate) struct Inner {
+    pub clock: SharedClock,
+    pub ids: Arc<dyn IdGen>,
+    pub probes: Vec<Arc<dyn Probe>>,
+    pub metrics: Arc<Metrics>,
+    pub shutting_down: AtomicBool,
+    pub probe_timeout: Duration,
+    pub request_timeout: Duration,
+}
+
+impl AppState {
+    pub fn new(cfg: Config) -> Self {
+        AppState(Arc::new(Inner {
+            clock: cfg.clock,
+            ids: cfg.ids,
+            probes: cfg.probes,
+            metrics: cfg.metrics,
+            shutting_down: AtomicBool::new(false),
+            probe_timeout: cfg.probe_timeout,
+            request_timeout: cfg.request_timeout,
+        }))
+    }
+
+    /// Flips readiness to failing so load balancers drain before the listener closes.
+    pub fn set_shutting_down(&self) {
+        self.0.shutting_down.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.0.shutting_down.load(Ordering::SeqCst)
+    }
+
+    pub fn metrics(&self) -> &Arc<Metrics> {
+        &self.0.metrics
+    }
+
+    /// Asks every probe, in parallel.
+    pub async fn probe_all(&self) -> Vec<ProbeResult> {
+        run_all(&self.0.probes, self.0.probe_timeout).await
+    }
+}

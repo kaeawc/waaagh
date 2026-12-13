@@ -135,7 +135,7 @@
 #   more than 2 globbed path parts, unquoted zsh glob syntax (( ), ^, **/, # after a glob character,
 #   ~ past the start), a brace around an unknown variable or beside a quoted brace or comma, and a
 #   word over 4096 characters or 64 braces are refused unexpanded (#387; asked outside a lane).
-#   A check undecided after 6 seconds fails closed (#388): denied in a known lane or for a
+#   A check undecided after 120 seconds fails closed (#388): denied in a known lane or for a
 #   subagent's call, asked elsewhere, well before the hook's 30-second timeout, which blocks it (#570).
 #   Denied only in a known lane (payload agent_id, $WAAAGH_LANE_ROOT, or an active lanes.tsv row
 #   under the state root); in any other linked worktree, the owner's own session, they ask.
@@ -239,27 +239,38 @@ agent=$(jq -r '.agent_id // empty' <<<"$payload")
 [[ -n "$cmd" ]] || exit 0
 
 # --- decision log (#638) --------------------------------------------------------------------------
-# WAAAGH_LANE_SAFETY_LOG: on (the default), off, or an absolute file path; on writes
-# <state root>/lane-safety/decisions.tsv. log_decision DECISION IDS WHERE appends one line:
+# WAAAGH_LANE_SAFETY_LOG: on (the default), off, or an absolute file path; on (or any other value)
+# writes <state root>/lane-safety/decisions.tsv, made 0600 in a 0700 directory. log_decision DECISION IDS WHERE appends one line:
 #   ts (UTC)  decision (allow|ask|deny)  rule ids (comma list, - for none)  lane root or outside
 #   sha256 of the command  the command scrubbed (tokens and secret-named values redacted, tabs and
 #   newlines as spaces, cut to 500 characters)
 # Over WAAAGH_LANE_SAFETY_LOG_MAX bytes (default 1048576) the file moves to decisions.tsv.1 (one old
 # file kept) before the line is written. Logging never changes or fails a decision.
+# Any other value (a relative path, a typo) logs to the default file, so a mistake never turns the
+# log off unseen; only off does.
 log_file=""
 case "${WAAAGH_LANE_SAFETY_LOG:-on}" in
-  on) log_file=${ORCHESTRATE_STATE_DIR:-${HOME:-/nonexistent}/.claude/orchestrate}/lane-safety/decisions.tsv ;;
+  off) ;;
   /*) log_file=$WAAAGH_LANE_SAFETY_LOG ;;
+  *) log_file=${ORCHESTRATE_STATE_DIR:-${HOME:-/nonexistent}/.claude/orchestrate}/lane-safety/decisions.tsv ;;
 esac
 log_max=${WAAAGH_LANE_SAFETY_LOG_MAX:-1048576}
 [[ "$log_max" =~ ^[1-9][0-9]*$ ]] || log_max=1048576
 # A name holding token, secret, passw(or)d, api_key/apikey or access_key, in any case.
 secret_re='([Tt][Oo][Kk][Ee][Nn]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Pp][Aa][Ss][Ss][Ww]([Oo][Rr])?[Dd]|([Aa][Pp][Ii]|[Aa][Cc][Cc][Ee][Ss][Ss])_?[Kk][Ee][Yy])'
+# A credential header's name: Authorization, Proxy-Authorization, Cookie, or one ending -Key, -Token,
+# -Secret or -Auth (X-Api-Key, Private-Token), in any case.
+secret_hdr_re='(([Pp][Rr][Oo][Xx][Yy]-)?[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]|[Cc][Oo][Oo][Kk][Ii][Ee]|[-A-Za-z0-9_]*-([Kk][Ee][Yy]|[Tt][Oo][Kk][Ee][Nn]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Aa][Uu][Tt][Hh]))'
 # scrub_cmd: stdin's command, one line, with GitHub/API tokens, bearer and basic credentials, URL
-# passwords and the values of secret-named assignments (NAME=x) and options (--name x, --name=x) redacted.
+# passwords, credential header values (through the closing quote, or the rest of the line when
+# unquoted), the password of -u/--user USER:PASS, the -p value after login, sshpass or mysql/mariadb,
+# and the values of secret-named assignments (NAME=x) and options (--name x, --name=x) redacted.
 scrub_cmd() {
   tr '\t\n\r' '   ' | sed -E \
     -e 's/(gh[pousr]_|github_pat_|glpat-|xox[abprs]-|sk-|AKIA)[A-Za-z0-9_-]+/[REDACTED]/g' \
+    -e 's/(^|[^-A-Za-z0-9_])('"$secret_hdr_re"' *: *)[^"'"'"']+/\1\2[REDACTED]/g' \
+    -e 's/((^|[ ;&|(])(-u *|--user[ =] *)["'"'"']?[^ :;&|)"'"'"']*:)[^ ;&|)"'"'"']+/\1[REDACTED]/g' \
+    -e 's/((^|[ ;&|(/])(login|sshpass|mysql[a-z]*|mariadb[a-z]*)( [^;&|]*)? -p( +|=)?)("[^"]*"|'"'"'[^'"'"']*'"'"'|[^ ;&|)]+)/\1[REDACTED]/g' \
     -e 's/([Bb]earer|[Bb]asic) +[A-Za-z0-9._~+\/=-]+/\1 [REDACTED]/g' \
     -e 's#(://[^/:@ ]+:)[^@ ]+@#\1[REDACTED]@#g' \
     -e 's/((^|[ ;&|(])-?-?[A-Za-z0-9_]*'"$secret_re"'[-A-Za-z0-9_]*=)("[^"]*"|'"'"'[^'"'"']*'"'"'|[^ ;&|)]+)/\1[REDACTED]/g' \
@@ -268,7 +279,8 @@ scrub_cmd() {
 }
 log_decision() {
   [[ -n "$log_file" ]] || return 0
-  {
+  (
+    umask 077
     local dir=${log_file%/*} sz sha line
     [[ -n "$dir" ]] || dir=/
     mkdir -p "$dir"
@@ -281,7 +293,7 @@ log_decision() {
     sha=${sha%% *}
     line=$(printf '%s' "$cmd" | scrub_cmd)
     printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "${2:--}" "${3:-outside}" "$sha" "$line" >>"$log_file"
-  } 2>/dev/null || true
+  ) 2>/dev/null || true
 }
 # rule_ids ID...: the distinct ids, comma-separated, in first-seen order.
 rule_ids() {
@@ -430,12 +442,14 @@ user_home() {
 # the literal text. globbed WORD: WORD holds a glob character. deep_glob WORD: one sits before a
 # later `/` (a final part's glob is judged by the directory it lists, check_delete). At most
 # glob_max matches (and brace words) are judged in the whole command (each costs a few forks): more
-# is too many. A timed-out hook must not decide (hooks.json gives it 30 seconds and blocks on a timeout), so the
+# is too many. A timed-out hook must not decide (hooks.json gives it 600 seconds and blocks on a timeout), so the
 # expansion is bounded before it runs (#387 review): the literal word is judged first and a word
 # already refused is never expanded; a word with more than glob_parts_max globbed path parts is
 # refused unexpanded (`/System/*/*/*/*/*/*/*/x` walks the disk for minutes); and once the hook has
-# run hook_budget seconds ($SECONDS), what is left to expand or judge is refused.
-glob_max=100 glob_left=100 glob_parts_max=2 hook_budget=3
+# run hook_budget seconds ($SECONDS; half the deadline, at least 3), what is left to expand or judge
+# is refused.
+glob_max=100 glob_left=100 glob_parts_max=2 hook_budget=$((deadline / 2))
+((hook_budget >= 3)) || hook_budget=3
 globbed() { [[ "$1" == *[*?[]* ]]; }
 deep_glob() { local x=${1#*[*?[]}; [[ "$1" != "$x" && "$x" == */* ]]; }
 over_time() { ((SECONDS >= hook_budget)); }
@@ -4596,7 +4610,7 @@ analyze_simple() {
 }
 
 # Test hook: stall the checks this many seconds (since the hook started) to exercise the deadline.
-if [[ "${WAAAGH_LANE_SAFETY_TEST_STALL:-}" =~ ^[0-9]$ ]]; then
+if [[ "${WAAAGH_LANE_SAFETY_TEST_STALL:-}" =~ ^[0-9]{1,2}$ ]]; then
   while ((SECONDS < WAAAGH_LANE_SAFETY_TEST_STALL)); do :; done
 fi
 # The tokenizer marks quoted characters with the bytes \021-\031 (and a zsh range with \032), a
@@ -4639,17 +4653,18 @@ jq -cn --arg d "$decision" --arg r "$um" \
 }
 
 # --- deadline (#387 review, #388) ---------------------------------------------------------------
-# Claude Code gives the hook 30 seconds (hooks.json, #570) and blocks a call whose hook times out,
+# Claude Code gives the hook 600 seconds (hooks.json, #702) and blocks a call whose hook times out,
 # but an older Claude Code without onFailure lets it through. So the checks run in a worker process
-# (lane_main, its output to a file) while a watchdog, which spawns nothing, waits deadline seconds (default 6) and then signals this process,
+# (lane_main, its output to a file) while a watchdog, which spawns nothing, waits deadline seconds (default 120) and then signals this process,
 # its recorded parent ($$, never a pattern). On that signal this process kills the worker (its own
 # recorded PID) and prints the fail-closed decision: deny when the call is a subagent's or the
 # session a known lane (lane_main marks it in the temp dir), ask otherwise. Exactly one decision is
 # printed, and only by this process: the normal path ignores the signal before it prints the
 # worker's decision. Without a temp dir or a FIFO there is no watchdog, and the checks run inline.
-# WAAAGH_LANE_SAFETY_DEADLINE (1-6) shortens the deadline for tests.
-deadline=${WAAAGH_LANE_SAFETY_DEADLINE:-24}
-[[ "$deadline" =~ ^[1-6]$ ]] || deadline=6
+# WAAAGH_LANE_SAFETY_DEADLINE (1-530) changes it; anything else is 120. It is long because a check
+# that needs 0.1 s of processor time can wait 25 s for it on a busy Mac (#702).
+deadline=${WAAAGH_LANE_SAFETY_DEADLINE:-120}
+[[ "$deadline" =~ ^[1-9][0-9]{0,2}$ ]] && ((deadline <= 530)) || deadline=120
 wd=""
 # An unwritable TMPDIR falls back to /tmp, so the deadline still holds.
 if ! { wd=$(mktemp -d "${TMPDIR:-/tmp}/lane-safety.XXXXXX" 2>/dev/null) || wd=$(mktemp -d /tmp/lane-safety.XXXXXX 2>/dev/null); } ||

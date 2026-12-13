@@ -1,7 +1,7 @@
 #!/usr/bin/env bats
 # cargo-seed.sh (#451): the baseline key, the .done gate, the path-crate strip, never seeding an
-# existing tree, the quarantine rename, the sweep, and a real cargo run proving a seeded tree whose
-# sources have old mtimes still compiles an edit. Run: bats cargo-seed.bats
+# existing tree, the quarantine rename, recover (the gate wiring), the sweep, and a real cargo run
+# proving a seeded tree whose sources have old mtimes still compiles an edit. Run: bats cargo-seed.bats
 
 setup() {
   load test_helper
@@ -240,11 +240,15 @@ key_of() { cs key --dir "${1:-$T/base}"; }
   [[ "$output" == *"quarantined	$T/lane/target.quarantine-1700000000	E0460 after clean -p"* ]]
   [ ! -e "$T/lane/target" ]
   grep -q "^2023-11-14T22:13:20Z	quarantine	$T/lane	$T/lane/target.quarantine-1700000000	E0460 after clean -p$" "$T/state/cargo-seed/events.tsv"
+  # Kept out of git: the tree stays clean, so git add -A cannot take it and a seed is not refused.
+  [ -z "$(git -C "$T/lane" status --porcelain)" ]
+  [ "$(grep -cxF 'target.quarantine-*/' "$T/lane/.git/info/exclude")" -eq 1 ]
   mkdir -p "$T/lane/target"
   ORCHESTRATE_CARGO_SEED=1 ORCHESTRATE_NOW=1700000100 run cs quarantine --dir "$T/lane" --repo r
   [ "$status" -eq 0 ]
   [[ "$output" == *"seeded	$T/lane	exact"* ]]
   [ -f "$T/lane/target/debug/deps/liba_b-0123456789abcdef.rlib" ]
+  [ "$(grep -cxF 'target.quarantine-*/' "$T/lane/.git/info/exclude")" -eq 1 ]
   run cs quarantine --dir "$T/plain-missing"
   [ "$status" -eq 2 ]
 }
@@ -311,6 +315,145 @@ key_of() { cs key --dir "${1:-$T/base}"; }
   [ -d "$T/lane/target.quarantine-$((now - 99999))" ]
 }
 
+@test "sweep: never prunes incremental while a process works in the workspace, or when it cannot tell" {
+  mkdir -p "$T/lane/target/debug/incremental" "$T/lane/target.quarantine-1"
+  head -c 2097152 /dev/zero >"$T/lane/target/debug/incremental/big"
+  printf '9\t%s\n' "$T/lane/target.quarantine-1" >"$T/spectra-cwds"
+  run cs sweep --dir "$T/lane" --incremental-cap-mb 1 --older-than-hours 999999999 --apply
+  [[ "$output" == *"	pruned	$T/lane/target/debug/incremental	"* ]]
+  mkdir -p "$T/lane/target/debug/incremental"
+  head -c 2097152 /dev/zero >"$T/lane/target/debug/incremental/big"
+  printf '9\t%s\n' "$T/lane" >"$T/spectra-cwds"
+  run cs sweep --dir "$T/lane" --incremental-cap-mb 1 --apply
+  [[ "$output" == *"	keep	$T/lane/target/debug/incremental	2 MB over the 1 MB cap, but a process is working inside the workspace"* ]]
+  [ -f "$T/lane/target/debug/incremental/big" ]
+  : >"$T/spectra-cwds"
+  SPECTRA_STUB_FAIL_OWNER=1 run cs sweep --dir "$T/lane" --incremental-cap-mb 1 --apply
+  [[ "$output" == *"	keep	$T/lane/target/debug/incremental	"*"cannot check processes"* ]]
+  [ -f "$T/lane/target/debug/incremental/big" ]
+}
+
+@test "baseline: a target name with a dot is stripped; a reused key's .done is touched so the prune keeps it" {
+  printf '#!/bin/sh\n[ "$1" = metadata ] || exit 1\necho %s\n' \
+    "'{\"packages\":[{\"name\":\"a\",\"source\":null,\"targets\":[{\"name\":\"a\"},{\"name\":\"a.v2\"}]}]}'" >"$T/bin/fake-cargo"
+  cat >"$T/bin/dot-build" <<'STUB'
+#!/bin/sh
+d=$CARGO_TARGET_DIR/debug h=0123456789abcdef
+mkdir -p "$d/deps" "$d/.fingerprint/a.v2-$h" "$d/.fingerprint/axv2-$h"
+: >"$d/deps/a.v2-$h"; : >"$d/deps/axv2-$h"
+STUB
+  chmod +x "$T/bin/dot-build"
+  run cs baseline --dir "$T/base" --repo r -- dot-build
+  [ "$status" -eq 0 ]
+  b=$(echo "$output" | awk -F'\t' '$2 == "built" { print $3 }')
+  [ ! -e "$b/debug/deps/a.v2-0123456789abcdef" ]
+  [ ! -e "$b/debug/.fingerprint/a.v2-0123456789abcdef" ]
+  # The dot is literal, not any character.
+  [ -e "$b/debug/deps/axv2-0123456789abcdef" ]
+  touch -t 202001010000 "$b/.done"
+  run cs baseline --dir "$T/base" --repo r -- dot-build
+  [[ "$output" == *"reused	$b	"* ]]
+  touch -t 202101010000 "$T/old"
+  [ "$b/.done" -nt "$T/old" ]
+}
+
+# A gate command for recover: attempt N prints $T/out.N and exits with $T/rc.N (default 0).
+recover_setup() {
+  cat >"$T/bin/gate" <<'STUB'
+#!/bin/sh
+n=$(( $(cat "$BATS_TEST_TMPDIR/attempts" 2>/dev/null || echo 0) + 1 ))
+echo "$n" >"$BATS_TEST_TMPDIR/attempts"
+echo "cwd $PWD"
+cat "$BATS_TEST_TMPDIR/out.$n" >&2 2>/dev/null
+exit "$(cat "$BATS_TEST_TMPDIR/rc.$n" 2>/dev/null || echo 0)"
+STUB
+  chmod +x "$T/bin/gate"
+  rm -f "$T/bin/cargo"
+  printf '#!/bin/sh\necho "$PWD $*" >>"%s/cargo-calls"\n' "$T" >"$T/bin/cargo"
+  chmod +x "$T/bin/cargo"
+  mkdir -p "$T/lane/target/debug/incremental/x" "$T/lane/target/doc"
+}
+
+@test "recover: a passing gate runs once; an ordinary error is never retried" {
+  recover_setup
+  run cs recover --dir "$T/lane" -- gate
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"cwd $T/lane"* ]]
+  [ "$(cat "$T/attempts")" -eq 1 ]
+  rm "$T/attempts"
+  echo 'error[E0308]: mismatched types' >"$T/out.1"; echo 101 >"$T/rc.1"
+  run cs recover --dir "$T/lane" -- gate
+  [ "$status" -eq 101 ]
+  [[ "$output" == *"error[E0308]"* ]]
+  [[ "$output" == *"cargo-seed	no-retry	$T/lane	exit 101, none: "* ]]
+  [ "$(cat "$T/attempts")" -eq 1 ]
+  [ -d "$T/lane/target/debug/incremental" ]
+  rm "$T/attempts"
+  echo "error[E0463]: can't find crate for \`std\`" >"$T/out.1"
+  run cs recover --dir "$T/lane" -- gate
+  [ "$status" -eq 101 ]
+  [[ "$output" == *"no-retry	$T/lane	exit 101, e0463: "* ]]
+  [ "$(cat "$T/attempts")" -eq 1 ]
+}
+
+@test "recover: corruption gets the narrow fix and one retry" {
+  recover_setup
+  echo 'error[E0460]: found possibly newer version of crate `serde` which `foo` depends on' >"$T/out.1"; echo 101 >"$T/rc.1"
+  run cs recover --dir "$T/lane" -- gate
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"corruption	$T/lane	exit 101, e0460: "* ]]
+  [[ "$output" == *"fixed	$T/lane	e0460: cargo clean -p serde"* ]]
+  [[ "$output" == *"recovered	$T/lane	after the narrow fix for e0460"* ]]
+  [ "$(cat "$T/cargo-calls")" = "$T/lane clean -p serde" ]
+  [ "$(cat "$T/attempts")" -eq 2 ]
+  [ -d "$T/lane/target" ]
+  rm "$T/attempts"
+  printf '%s\n' 'error: internal compiler error: encountered incremental compilation error' \
+    'thread panicked at compiler/rustc_incremental/src/persist/load.rs' >"$T/out.1"
+  run cs recover --dir "$T/lane" -- gate
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"fixed	$T/lane	ice-incremental: deleted 1 incremental dir(s)"* ]]
+  [ ! -e "$T/lane/target/debug/incremental" ]
+  [ -d "$T/lane/target/doc" ]
+  rm "$T/attempts"
+  echo 'error: invalid template: "doc/static.files"' >"$T/out.1"
+  run cs recover --dir "$T/lane" -- gate
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"fixed	$T/lane	rustdoc: deleted 1 doc dir(s)"* ]]
+  [ ! -e "$T/lane/target/doc" ]
+}
+
+@test "recover: when the narrow fix does not hold, quarantine, reseed and run once more" {
+  baseline >/dev/null
+  recover_setup
+  e='error[E0786]: found invalid metadata files for crate `x`'
+  echo "$e" >"$T/out.1"; echo 101 >"$T/rc.1"; echo "$e" >"$T/out.2"; echo 101 >"$T/rc.2"
+  ORCHESTRATE_CARGO_SEED=1 ORCHESTRATE_NOW=1700000000 run cs recover --dir "$T/lane" --repo r -- gate
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"fixed	$T/lane	e0786: cargo clean -p x"* ]]
+  [[ "$output" == *"quarantined	$T/lane/target.quarantine-1700000000	e0786, the narrow fix did not hold"* ]]
+  [[ "$output" == *"seeded	$T/lane	exact"* ]]
+  [[ "$output" == *"recovered	$T/lane	after quarantine for e0786"* ]]
+  [ "$(cat "$T/attempts")" -eq 3 ]
+  [ -f "$T/lane/target/debug/deps/liba_b-0123456789abcdef.rlib" ]
+  grep -q "quarantine	$T/lane	" "$T/state/cargo-seed/events.tsv"
+  # It still fails after the quarantine: the last exit code, no fourth run.
+  rm "$T/attempts"
+  for n in 1 2 3; do echo "$e" >"$T/out.$n"; echo 101 >"$T/rc.$n"; done
+  ORCHESTRATE_NOW=1700000100 run cs recover --dir "$T/lane" --repo r -- gate
+  [ "$status" -eq 101 ]
+  [[ "$output" == *"failed	$T/lane	exit 101 after quarantine for e0786"* ]]
+  [ "$(cat "$T/attempts")" -eq 3 ]
+  # A narrow fix that turns the failure into an ordinary error is not retried again.
+  rm "$T/attempts"; mkdir -p "$T/lane/target"
+  echo 'error[E0308]: mismatched types' >"$T/out.2"
+  ORCHESTRATE_NOW=1700000200 run cs recover --dir "$T/lane" --repo r -- gate
+  [ "$status" -eq 101 ]
+  [[ "$output" == *"failed	$T/lane	exit 101 after the narrow fix for e0786, none: never retried again"* ]]
+  [ "$(cat "$T/attempts")" -eq 2 ]
+  [ -d "$T/lane/target" ]
+}
+
 @test "usage: one command, its own flags" {
   run cs
   [ "$status" -eq 2 ]
@@ -321,6 +464,8 @@ key_of() { cs key --dir "${1:-$T/base}"; }
   run cs baseline --keep 0
   [ "$status" -eq 2 ]
   run cs quarantine
+  [ "$status" -eq 2 ]
+  run cs recover --dir .
   [ "$status" -eq 2 ]
 }
 

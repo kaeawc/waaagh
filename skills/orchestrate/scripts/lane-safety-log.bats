@@ -67,9 +67,30 @@ field() { awk -F'\t' -v n="$1" -v l="${2:-0}" '{ last = $n; if (NR == l) { print
   decide $'GH_TOKEN=ghp_abc123 curl -H "Authorization: Bearer xyz" https://u:pw@h/x --password hunter2\nls\tx' "$MAIN"
   run field 6
   [[ "$output" != *ghp_abc123* && "$output" != *xyz* && "$output" != *pw@* && "$output" != *hunter2* ]]
-  [[ "$output" == *"GH_TOKEN=[REDACTED]"*"Bearer [REDACTED]"*"--password [REDACTED] ls x" ]]
+  [[ "$output" == *"GH_TOKEN=[REDACTED]"*"Authorization: [REDACTED]"*"--password [REDACTED] ls x" ]]
   decide "rm -rf token_cache d2" "$MAIN"
   [ "$(field 6)" = "rm -rf token_cache d2" ]
+}
+
+@test "credentials without a token shape are scrubbed too (#694 review)" {
+  decide 'curl -u alice:hunter2 -H "Authorization: token abc123def" -H "X-Api-Key: zzz999" https://x' "$MAIN"
+  run field 6
+  [[ "$output" != *hunter2* && "$output" != *abc123def* && "$output" != *zzz999* ]]
+  [[ "$output" == *"-u alice:[REDACTED] -H \"Authorization: [REDACTED]\" -H \"X-Api-Key: [REDACTED]\""* ]]
+  decide "docker login -p hunter2 ghcr.io && sshpass -p pw2 ssh h && mysql -ps3cret db" "$MAIN"
+  run field 6
+  [[ "$output" != *hunter2* && "$output" != *pw2* && "$output" != *s3cret* ]]
+  decide "mkdir -p /tmp/x && git push -u origin main" "$MAIN"
+  [ "$(field 6)" = "mkdir -p /tmp/x && git push -u origin main" ]
+}
+
+@test "the log is private, and a relative log setting still logs (#694 review)" {
+  decide "ls" "$MAIN"
+  [ "$(stat -c %a "$LOG" 2>/dev/null || stat -f %Lp "$LOG")" = 600 ]
+  [ "$(stat -c %a "${LOG%/*}" 2>/dev/null || stat -f %Lp "${LOG%/*}")" = 700 ]
+  rm -rf "$T/state/lane-safety"
+  WAAAGH_LANE_SAFETY_LOG=rel/d.tsv decide "ls" "$MAIN"
+  [ "$(wc -l <"$LOG")" -eq 1 ]
 }
 
 @test "the log rotates past its size cap and can be moved or turned off" {
