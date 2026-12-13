@@ -101,7 +101,7 @@ stub() {
 A new line.' "$T/doc.md"
   lint --no-judge
   [ "$status" -eq 1 ]
-  [[ "$output" == *'corpus.tsv:2: spec:2 holds no span of the row`s command `rm -rf ~` (it is on line 3 now; --fix-lines moves it)'* ]]
+  [[ "$output" == *'corpus.tsv:2: spec:2 holds no span of the row`s command `rm -rf ~` (it is on line 3 now; --fix-lines moves it if the lines around it moved the same way)'* ]]
   [[ "$output" == *'spec:3: no corpus row for the example `rm -rf ~`'* ]]
   lint --fix-lines --no-judge
   echo "$output"
@@ -271,4 +271,62 @@ A new line.' "$T/real.md"
   [[ "$output" == *$'5\trm -rf ../x'* ]]
   [[ "$output" != *awk* ]]
   [[ "$output" != *'kill 1'* ]]
+}
+
+@test "a fence with no closing line is a finding naming its line, not a silent end of the examples" {
+  printf 'Intro `rm -rf ~` is denied.\n```sh\nawk -F x y | sort\nAfter `rm -rf ../x` is denied.\n' >"$T/fence.md"
+  printf 'rm -rf ~\tmain\tdeny\trm\tspec:1\n' >"$T/fence.tsv"
+  run "$LINT" --doc "$T/fence.md" --corpus "$T/fence.tsv" --fragments "$T/frags" --known "$T/known.tsv" --no-judge
+  [ "$status" -eq 1 ]
+  [[ "$output" == *'spec:2: a fence (```) with no closing line: every example after it is skipped'* ]]
+  [[ "$output" == *"1 findings"* ]]
+  printf '~~~~\n' >"$T/fence.md"
+  run "$LINT" --doc "$T/fence.md" --corpus "$T/fence.tsv" --fragments "$T/frags" --known "$T/known.tsv" --no-judge
+  [ "$status" -eq 1 ]
+  [[ "$output" == *'spec:1: a fence (~~~~) with no closing line'* ]]
+}
+
+@test "--fix-lines on the real contract: deleting any example line leaves a finding, a copy elsewhere is no anchor" {
+  D=$ROOT/skills/orchestrate/lane-safety.md
+  C=$ROOT/testdata/lane-safety
+  silent=""
+  # --fix-lines moves the rows, then lints: exit 1 is a finding.
+  for l in $(awk -F'\t' '$5 ~ /^spec:[0-9]+$/ { sub(/^spec:/, "", $5); print $5 }' "$C/corpus.tsv" | sort -un); do
+    sed "${l}d" "$D" >"$T/real.md"
+    cp "$C/corpus.tsv" "$T/real.tsv"
+    cp "$C/spec-fragments.txt" "$T/real-frags"
+    rc=0
+    "$LINT" --doc "$T/real.md" --corpus "$T/real.tsv" --fragments "$T/real-frags" --known "$C/spec-known.tsv" --fix-lines --no-judge >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 1 ] || silent="$silent $l(rc $rc)"
+  done
+  echo "deletions with no finding:$silent"
+  [ -z "$silent" ]
+  # The xargs rm -r line: its rows stay, not on the xargs rm line above it, nor on the
+  # /usr/bin/xargs rm -rf copy further down.
+  r=$(awk -F'\t' '$1 == "xargs rm -r" && $2 == "lane" { print $5 }' "$C/corpus.tsv")
+  sed "${r#spec:}d" "$D" >"$T/real.md"
+  cp "$C/corpus.tsv" "$T/real.tsv"
+  cp "$C/spec-fragments.txt" "$T/real-frags"
+  run "$LINT" --doc "$T/real.md" --corpus "$T/real.tsv" --fragments "$T/real-frags" --known "$C/spec-known.tsv" --fix-lines --no-judge
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"spec:${r#spec:} left in place"* ]]
+  [ "$(grep -c $'\txargs-rm-r\t'"$r"'$' "$T/real.tsv")" -eq 3 ]
+}
+
+@test "--fix-lines follows a block moved down to its own new line, not to a copy of its span nearer by" {
+  D=$ROOT/skills/orchestrate/lane-safety.md
+  C=$ROOT/testdata/lane-safety
+  r=$(awk -F'\t' '$1 == "xargs rm -r" && $2 == "lane" { sub(/spec:/, "", $5); print $5 }' "$C/corpus.tsv")
+  # Move the three lines around the xargs rm -r example 36 lines down.
+  sed -n "1,$((r - 2))p" "$D" >"$T/real.md"
+  sed -n "$((r + 2)),$((r + 37))p" "$D" >>"$T/real.md"
+  sed -n "$((r - 1)),$((r + 1))p" "$D" >>"$T/real.md"
+  sed -n "$((r + 38)),\$p" "$D" >>"$T/real.md"
+  cp "$C/corpus.tsv" "$T/real.tsv"
+  cp "$C/spec-fragments.txt" "$T/real-frags"
+  run "$LINT" --doc "$T/real.md" --corpus "$T/real.tsv" --fragments "$T/real-frags" --known "$C/spec-known.tsv" --fix-lines --no-judge
+  echo "$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"0 rows left in place"* ]]
+  grep -q $'^/usr/bin/xargs rm -rf\tmain\tdeny\txargs-rm-r\tspec:'$((r + 36))'$' "$T/real.tsv"
 }
