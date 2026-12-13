@@ -146,6 +146,20 @@ pass() { run "$SCRIPTS/shepherd.sh" pass --repo o/r --dry-run "$@"; }
   [ "${lines[0]}" = "$(line re-review 101 a101bbb "from:a101aaa batch:1")" ]
 }
 
+@test "a red: fix-first (pr-merge.sh --route-red) is not a review: the fix re-reviews from the ship" {
+  pr 101 SKIP a101ccc hold
+  ledger 2026-11-29T00:00:00Z 101 ship a101aaa
+  printf '2026-11-29T00:02:00Z\t101\tfix-first\ta101bbb\tred: sim: triage classified verdict=test-failure\n' >>"$STATE/reviews.tsv"
+  ledger 2026-11-29T00:05:00Z 101 fixing a101bbb
+  pass
+  [ "${lines[0]}" = "$(line re-review 101 a101ccc "from:a101aaa batch:1")" ]
+  # A reviewer's fix-first still counts as the reviewed head.
+  printf '2026-11-29T00:06:00Z\t101\tfix-first\ta101bbb\treviewer: two findings\n' >>"$STATE/reviews.tsv"
+  ledger 2026-11-29T00:07:00Z 101 fixing a101bbb
+  pass
+  [ "${lines[0]}" = "$(line re-review 101 a101ccc "from:a101bbb batch:1")" ]
+}
+
 @test "a cloud repair in flight waits with its session; once repaired, re-review" {
   open_pr 101 me work/9-auto false a101bbb; row 101 SKIP a101bbb hold
   ledger 2026-11-29T00:00:00Z 101 fix-first a101aaa
