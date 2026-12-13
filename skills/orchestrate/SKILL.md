@@ -121,10 +121,11 @@ findings file each.
 | Local lane (subagent) | device, macOS/Xcode, measurement, fix passes needing a warm cache, merges | its report; you commit and push | a fresh lane (never a long resume) |
 | Hive worker (`hive-cloud-agent`, `manage-hive-worker`, `organize-hive-worker` skills) | Linux-able, code-only issues; it builds, opens the PR and may merge it on green | its PR, `hive_follow` digests, questions | `hive_message_session` |
 | Cloud routine | `cloud-ready` issues and repairs of their PRs (`roles/cloud-dispatch.md`) | PRs and issue comments only | a repair routine; it cannot be messaged |
+| External agent (a hosted coding agent steered through chat; `external-agents.md`) | `cloud-ready` overflow with no unlanded upstream dependency | its PR, under the owner's login | its conversation, from one hub conversation; lanes kept by `external-lane.sh` |
 
 Keep all three busy when the owner asks for throughput: an idle host with idle Hive slots is
 under-use. But issues are assigned to only one engine. Record which engine owns each issue in the
-state dir (`lanes.tsv`; cloud: `cloud-sessions.tsv`; Hive: `hive-watch.tsv`). Check every
+state dir (`lanes.tsv`, external agents included as `ext:<session>` rows; cloud: `cloud-sessions.tsv`; Hive: `hive-watch.tsv`). Check every
 engine's claims before dispatching, so that two engines never take the same issue or file.
 
 **Hive, as it actually behaves.**
@@ -381,7 +382,8 @@ Everything a campaign must remember lives in one directory per repository:
 | `routes.tsv`, `route-actions.log` | you; `issue-route.sh` | the repo's route-label schema (optional); every route change and label created |
 | `briefs/`, `lane-rules.md` | you | filled role briefs; repository rules for every lane |
 | `learnings/` | `learning.sh` | one file per learning (rule, why, how to apply, date, source), `INDEX.md` (in `campaign.json` as `.learnings`), `history.log` of superseded rules (`learnings.md`) |
-| `lanes.tsv` | you | lanes: worktree, branch, issues, files, agent, status (last column; `done`, `merged`, `closed`, `abandoned` end a lane) |
+| `lanes.tsv` | you | lanes: worktree, branch, issues, files, agent, status (last column; `done`, `merged`, `closed`, `abandoned` end a lane); an external agent lane is keyed `ext:<session ID>` (`external-agents.md`) |
+| `external-dispatch.log` | `external-lane.sh` | one `epoch agent issues` line per external agent dispatch, for its hourly cap |
 | `cloud-sessions.tsv`, `hive-watch.tsv` | `cloud-dispatch.sh`; you | cloud dispatches (one row shape, from the script only); Hive workers we own, with `hive_follow`'s `after` and last activity |
 | `decisions.md`, `decisions.log` | you; `decision.sh` | owner-decision queue, one `- [ ] #N question — options — recommend: X — what it blocks` line each, `- [x]` once recorded on the issue; every recorded decision |
 | `verify/<batch>/` | verification | evidence and report per batch |

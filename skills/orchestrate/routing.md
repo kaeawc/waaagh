@@ -73,6 +73,9 @@ rate limit.
 - **While traveling** no router runs: when the `cloud-ready` queue runs low, `travel-cycle.sh`
   hands worker-triage a capped batch of unrouted issues to route by these rules
   (`traveling-mode.md`, "Routing while traveling").
+- **External agent lanes** (a hosted coding agent steered through chat) take only `cloud-ready`
+  issues, through `external-lane.sh reserve`, and never one that depends on an unlanded upstream
+  change: that stays local or is held (`external-agents.md`).
 - **Across engines** (local lanes, Hive workers, cloud routines at once):
   `"$SCRIPTS/engine-route.sh" plan --free local=N,hive=M,cloud=K` prints one
   `assign #N <local|hive|cloud> <reason>` or `hold #N <reason>` line per open issue. It gives
