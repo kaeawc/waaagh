@@ -150,9 +150,9 @@ deletion's glob word is also judged as the literal path the shell passes when it
 or is quoted, through its symlinks as any literal path is (#542: with `<lane>/[h]x/l -> $HOME`,
 `rm -rf "<lane>/[h]x/l/.ssh"` is denied). The
 literal word is judged first, and a word already refused is never expanded: a hook that runs past
-its 30-second timeout (#570) may not block on an older Claude Code, so a glob that could walk the disk is refused before it runs
+its 600-second timeout (#702) may not block on an older Claude Code, so a glob that could walk the disk is refused before it runs
 (#387). Behind those bounds, a deadline holds for the whole hook (#388): the checks run in a worker
-process, and if they have not decided after 6 seconds the hook stops the worker and fails closed,
+process, and if they have not decided after 120 seconds (`WAAAGH_LANE_SAFETY_DEADLINE`, 1 to 530) the hook stops the worker and fails closed,
 with "the check took too long; split the command or name the paths" (deny in a known lane or for a
 subagent's call, ask otherwise). And `hooks/hooks.json` sets `"onFailure": "block"` on the hook
 (Claude Code v2.1.295 or later), so a hook that fails or times out blocks the call instead of
