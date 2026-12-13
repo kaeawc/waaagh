@@ -137,7 +137,7 @@ busy() { printf '9\t%s\n' "$1" >>"$T/spectra-cwds"; }
   [ "$status" -eq 0 ]
   [ "$output" = "$R/lane-1" ]
   [ "$(git -C "$R/lane-1" rev-parse --abbrev-ref HEAD)" = feat/x ]
-  git -C "$M" worktree list --porcelain | grep -qx "worktree $R/lane-1"
+  [[ "$(git -C "$M" worktree list --porcelain)" == *"worktree $R/lane-1"* ]]
   run wr path
   [ "$output" = "$before" ]
   run wr path lane-1
