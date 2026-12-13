@@ -4781,8 +4781,10 @@ timed_out() {
     d=deny w=${r[0]:-}
     if ((${#r[@]} == 2)) && mkfifo "$wd/k" 2>/dev/null; then
       (
-        if lane_lookup "${r[0]}" "${r[1]}" "${ORCHESTRATE_STATE_DIR:-$h/.claude/orchestrate}" "$h"; then echo yes; else echo no; fi >"$wd/k"
-      ) </dev/null 2>/dev/null &
+        if lane_lookup "${r[0]}" "${r[1]}" "${ORCHESTRATE_STATE_DIR:-$h/.claude/orchestrate}" "$h"; then echo yes; else echo no; fi
+      ) >"$wd/k" </dev/null 2>/dev/null &
+      # The redirect is on the whole subshell: a child the KILL below misses (awk, find, bash 3.2's
+      # command substitution) holds the fifo, never the hook's stdout.
       lk=$!
       # Disowned, so its kill below prints no "Killed" job line on the hook's stderr.
       disown "$lk" 2>/dev/null || true
