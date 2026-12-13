@@ -46,33 +46,30 @@ log=$dir/requests.tsv
 max_bytes=1048576
 
 # Read-only shapes: a whole program, or "program subcommand".
-ro_shapes=" ls pwd cat head tail wc grep which stat du df diff cmp date whoami uname basename dirname realpath readlink
-  git_status git_log git_diff git_show git_rev-parse git_ls-files git_blame git_describe git_merge-base git_cat-file git_shortlog
-  gh_pr_view gh_pr_list gh_pr_diff gh_pr_checks gh_pr_status gh_issue_view gh_issue_list gh_issue_status gh_run_view gh_run_list
-  gh_repo_view gh_release_view gh_release_list gh_search_issues gh_search_prs gh_search_repos gh_search_code gh_search_commits
-  npm_ls npm_view docker_ps docker_images docker_logs docker_inspect brew_list brew_info "
-ro_shapes=${ro_shapes//$'\n'/ }
+ro_shapes=" ls pwd cat head tail wc grep which stat du df diff cmp date whoami uname basename dirname realpath readlink "
+ro_shapes+=" git_status git_log git_diff git_show git_rev-parse git_ls-files git_blame git_describe git_merge-base git_cat-file git_shortlog "
+ro_shapes+=" gh_pr_view gh_pr_list gh_pr_diff gh_pr_checks gh_pr_status gh_issue_view gh_issue_list gh_issue_status gh_run_view gh_run_list "
+ro_shapes+=" gh_repo_view gh_release_view gh_release_list gh_search_issues gh_search_prs gh_search_repos gh_search_code gh_search_commits "
+ro_shapes+=" npm_ls npm_view docker_ps docker_images docker_logs docker_inspect brew_list brew_info "
 
 # Read-only shapes whose rule also permits writing a file; suggest says so on the rule's line.
 output_shapes=" git_diff git_log git_show git_blame git_shortlog "
 
 # Never suggested, whatever ro_shapes says: each would allow running anything.
-never=" bash sh zsh dash fish ksh csh tcsh python python3 node deno ruby perl php lua osascript awk
-  env xargs sudo doas exec eval command nohup time nice timeout watch make just rake task npx bunx gradle gradlew mvn
-  gh_api "
-never=${never//$'\n'/ }
+never=" bash sh zsh dash fish ksh csh tcsh python python3 node deno ruby perl php lua osascript awk "
+never+=" env xargs sudo doas exec eval command nohup time nice timeout watch make just rake task npx bunx gradle gradlew mvn "
+never+=" gh_api "
 
 # Programs logged by name: every other program logs as `?`. A fixed list, never the host's PATH.
-known=" ls pwd cat head tail wc grep rg which file stat du df diff cmp tree date whoami uname basename dirname realpath readlink
-  git gh cargo npm pnpm yarn bun jj docker kubectl brew go rustup pip pip3 uv gem bundle gcloud aws terraform swift
-  bash sh zsh dash fish ksh csh tcsh python python3 node deno ruby perl php lua osascript awk
-  env xargs sudo doas exec eval command nohup time nice timeout watch make just rake task npx bunx gradle gradlew mvn
-  echo printf cd pushd popd mkdir rmdir rm mv cp ln touch chmod chown find fd sed sort uniq cut tr tee test true false
-  export unset set source read sleep wait kill pkill pgrep ps top lsof curl wget jq yq ssh scp rsync tar gzip gunzip zip unzip xz
-  open pbcopy pbpaste shellcheck shfmt bats sqlite3 psql rustc gcc clang cc xcrun xcodebuild java javac kotlinc adb
-  base64 shasum sha256sum md5 md5sum od xxd hexdump less man mktemp type hash trap exit return for case select
-  fly flyctl waaagh "
-known=${known//$'\n'/ }
+known=" ls pwd cat head tail wc grep rg which file stat du df diff cmp tree date whoami uname basename dirname realpath readlink "
+known+=" git gh cargo npm pnpm yarn bun jj docker kubectl brew go rustup pip pip3 uv gem bundle gcloud aws terraform swift "
+known+=" bash sh zsh dash fish ksh csh tcsh python python3 node deno ruby perl php lua osascript awk "
+known+=" env xargs sudo doas exec eval command nohup time nice timeout watch make just rake task npx bunx gradle gradlew mvn "
+known+=" echo printf cd pushd popd mkdir rmdir rm mv cp ln touch chmod chown find fd sed sort uniq cut tr tee test true false "
+known+=" export unset set source read sleep wait kill pkill pgrep ps top lsof curl wget jq yq ssh scp rsync tar gzip gunzip zip unzip xz "
+known+=" open pbcopy pbpaste shellcheck shfmt bats sqlite3 psql rustc gcc clang cc xcrun xcodebuild java javac kotlinc adb "
+known+=" base64 shasum sha256sum md5 md5sum od xxd hexdump less man mktemp type hash trap exit return for case select "
+known+=" fly flyctl waaagh "
 
 # Shell keywords skipped before a part's program; a part of keywords only has no shape.
 keywords=" if then else elif fi do done while until esac ! { } "
@@ -80,52 +77,51 @@ keywords=" if then else elif fi do done while until esac ! { } "
 # subs_of PROG: set SUBS to PROG's subcommands; 1 if it takes none we log.
 subs_of() {
   case "$1" in
-    git) SUBS=" add am annotate apply archive bisect blame branch bundle cat-file check-ignore checkout cherry cherry-pick clean
-      clone commit config count-objects describe diff difftool fetch for-each-ref format-patch fsck gc grep hash-object help
-      init lfs log ls-files ls-remote ls-tree maintenance merge merge-base mv name-rev notes pull push range-diff rebase reflog
-      remote repack replace reset restore rev-list rev-parse revert rm shortlog show show-ref sparse-checkout stash status
-      submodule switch symbolic-ref tag update-ref var verify-commit version whatchanged worktree " ;;
-    gh) SUBS=" alias api attestation auth browse cache codespace completion config extension gist gpg-key issue label org pr
-      project release repo ruleset run search secret ssh-key status variable workflow " ;;
-    cargo) SUBS=" add audit b bench build c check clean clippy d deny doc fetch fix fmt generate-lockfile help init insta install
-      lint llvm-cov locate-project login logout machete metadata new nextest owner package pkgid publish r remove report run
-      rustc rustdoc search t test tree udeps uninstall update vendor verify-project version watch yank " ;;
-    npm) SUBS=" access add adduser audit bugs cache ci completion config dedupe deprecate diff dist-tag docs doctor edit exec
-      explain explore find-dupes fund help hook i init install install-ci-test install-test link login logout ls org outdated
-      owner pack ping pkg prefix profile prune publish query rebuild repo restart rm root run run-script sbom search shrinkwrap
-      star stars start stop t team test token un uninstall unpublish unstar up update version view whoami x " ;;
-    pnpm | yarn | bun) SUBS=" add audit build create dlx exec i info init install link list ls outdated pack publish remove run
-      start test update upgrade why x " ;;
-    jj) SUBS=" abandon absorb backout bookmark commit config describe diff diffedit duplicate edit evolog file fix git help
-      interdiff log new next obslog op operation parallelize prev rebase resolve restore revert root show sign
-      simplify-parents sparse split squash st status tag undo unsign util version workspace " ;;
-    docker) SUBS=" attach build builder buildx commit compose config container context cp create diff events exec export history
-      image images import info init inspect kill load login logout logs manifest network node pause plugin port ps pull push
-      rename restart rm rmi run save scout search secret service stack start stats stop swarm system tag top trust unpause
-      update version volume wait " ;;
-    kubectl) SUBS=" annotate api-resources api-versions apply attach auth autoscale certificate cluster-info completion config
-      cordon cp create debug delete describe diff drain edit events exec explain expose get kustomize label logs patch plugin
-      port-forward proxy replace rollout run scale set taint top uncordon version wait " ;;
-    brew) SUBS=" audit autoremove bundle cleanup commands config deps desc doctor fetch home info install leaves link list ls
-      livecheck outdated pin reinstall search services shellenv tap uninstall unlink unpin untap update upgrade uses " ;;
+    git) SUBS=" add am annotate apply archive bisect blame branch bundle cat-file check-ignore checkout cherry cherry-pick clean "
+    SUBS+=" clone commit config count-objects describe diff difftool fetch for-each-ref format-patch fsck gc grep hash-object help "
+    SUBS+=" init lfs log ls-files ls-remote ls-tree maintenance merge merge-base mv name-rev notes pull push range-diff rebase reflog "
+    SUBS+=" remote repack replace reset restore rev-list rev-parse revert rm shortlog show show-ref sparse-checkout stash status "
+    SUBS+=" submodule switch symbolic-ref tag update-ref var verify-commit version whatchanged worktree " ;;
+    gh) SUBS=" alias api attestation auth browse cache codespace completion config extension gist gpg-key issue label org pr "
+    SUBS+=" project release repo ruleset run search secret ssh-key status variable workflow " ;;
+    cargo) SUBS=" add audit b bench build c check clean clippy d deny doc fetch fix fmt generate-lockfile help init insta install "
+    SUBS+=" lint llvm-cov locate-project login logout machete metadata new nextest owner package pkgid publish r remove report run "
+    SUBS+=" rustc rustdoc search t test tree udeps uninstall update vendor verify-project version watch yank " ;;
+    npm) SUBS=" access add adduser audit bugs cache ci completion config dedupe deprecate diff dist-tag docs doctor edit exec "
+    SUBS+=" explain explore find-dupes fund help hook i init install install-ci-test install-test link login logout ls org outdated "
+    SUBS+=" owner pack ping pkg prefix profile prune publish query rebuild repo restart rm root run run-script sbom search shrinkwrap "
+    SUBS+=" star stars start stop t team test token un uninstall unpublish unstar up update version view whoami x " ;;
+    pnpm | yarn | bun) SUBS=" add audit build create dlx exec i info init install link list ls outdated pack publish remove run "
+    SUBS+=" start test update upgrade why x " ;;
+    jj) SUBS=" abandon absorb backout bookmark commit config describe diff diffedit duplicate edit evolog file fix git help "
+    SUBS+=" interdiff log new next obslog op operation parallelize prev rebase resolve restore revert root show sign "
+    SUBS+=" simplify-parents sparse split squash st status tag undo unsign util version workspace " ;;
+    docker) SUBS=" attach build builder buildx commit compose config container context cp create diff events exec export history "
+    SUBS+=" image images import info init inspect kill load login logout logs manifest network node pause plugin port ps pull push "
+    SUBS+=" rename restart rm rmi run save scout search secret service stack start stats stop swarm system tag top trust unpause "
+    SUBS+=" update version volume wait " ;;
+    kubectl) SUBS=" annotate api-resources api-versions apply attach auth autoscale certificate cluster-info completion config "
+    SUBS+=" cordon cp create debug delete describe diff drain edit events exec explain expose get kustomize label logs patch plugin "
+    SUBS+=" port-forward proxy replace rollout run scale set taint top uncordon version wait " ;;
+    brew) SUBS=" audit autoremove bundle cleanup commands config deps desc doctor fetch home info install leaves link list ls "
+    SUBS+=" livecheck outdated pin reinstall search services shellenv tap uninstall unlink unpin untap update upgrade uses " ;;
     go) SUBS=" build clean doc env fix fmt generate get install list mod run test tool version vet work " ;;
     rustup) SUBS=" component default doc install override run self show target toolchain uninstall update which " ;;
     pip | pip3) SUBS=" check config download freeze hash index inspect install list show uninstall wheel " ;;
     uv) SUBS=" add build cache export init lock pip publish python remove run sync tool tree venv version " ;;
-    gem) SUBS=" build cleanup contents dependency env fetch help info install list outdated owner pristine push query search
-      sources specification uninstall unpack update which yank " ;;
-    bundle) SUBS=" add binstubs check clean config console doctor exec info init install list lock open outdated platform plugin
-      pristine remove show update " ;;
-    gcloud) SUBS=" alpha app auth beta builds components compute config container functions iam info init logging projects run
-      secrets services sql storage version " ;;
-    aws) SUBS=" cloudformation cloudwatch configure dynamodb ec2 ecr ecs eks iam kms lambda logs rds route53 s3 s3api
-      secretsmanager sns sqs ssm sts " ;;
-    terraform) SUBS=" apply console destroy fmt force-unlock get graph import init login logout output plan providers refresh
-      show state taint test untaint validate version workspace " ;;
+    gem) SUBS=" build cleanup contents dependency env fetch help info install list outdated owner pristine push query search "
+    SUBS+=" sources specification uninstall unpack update which yank " ;;
+    bundle) SUBS=" add binstubs check clean config console doctor exec info init install list lock open outdated platform plugin "
+    SUBS+=" pristine remove show update " ;;
+    gcloud) SUBS=" alpha app auth beta builds components compute config container functions iam info init logging projects run "
+    SUBS+=" secrets services sql storage version " ;;
+    aws) SUBS=" cloudformation cloudwatch configure dynamodb ec2 ecr ecs eks iam kms lambda logs rds route53 s3 s3api "
+    SUBS+=" secretsmanager sns sqs ssm sts " ;;
+    terraform) SUBS=" apply console destroy fmt force-unlock get graph import init login logout output plan providers refresh "
+    SUBS+=" show state taint test untaint validate version workspace " ;;
     swift) SUBS=" build format package run test " ;;
     *) return 1 ;;
   esac
-  SUBS=${SUBS//$'\n'/ }
 }
 
 # gh_group GROUP: set SUBS to gh GROUP's commands; 1 for a gh command with no second level.
@@ -135,8 +131,8 @@ gh_group() {
     issue) SUBS=" close comment create delete develop edit list lock pin reopen status transfer unlock unpin view " ;;
     run) SUBS=" cancel delete download list rerun view watch " ;;
     workflow) SUBS=" disable enable list run view " ;;
-    repo) SUBS=" archive autolink clone create delete deploy-key edit fork gitignore license list rename set-default sync
-      unarchive view " ;;
+    repo) SUBS=" archive autolink clone create delete deploy-key edit fork gitignore license list rename set-default sync "
+    SUBS+=" unarchive view " ;;
     release) SUBS=" create delete delete-asset download edit list upload verify verify-asset view " ;;
     search) SUBS=" code commits issues prs repos " ;;
     auth) SUBS=" login logout refresh setup-git status switch token " ;;
@@ -145,8 +141,8 @@ gh_group() {
     cache) SUBS=" delete list " ;;
     secret) SUBS=" delete list set " ;;
     variable) SUBS=" delete get list set " ;;
-    project) SUBS=" close copy create delete edit field-create field-delete field-list item-add item-archive item-create
-      item-delete item-edit item-list link list mark-template unlink view " ;;
+    project) SUBS=" close copy create delete edit field-create field-delete field-list item-add item-archive item-create "
+    SUBS+=" item-delete item-edit item-list link list mark-template unlink view " ;;
     ruleset) SUBS=" check list view " ;;
     extension) SUBS=" browse create exec install list remove search upgrade " ;;
     config) SUBS=" clear-cache get list set " ;;
@@ -157,7 +153,6 @@ gh_group() {
     ssh-key | gpg-key) SUBS=" add delete list " ;;
     *) return 1 ;;
   esac
-  SUBS=${SUBS//$'\n'/ }
 }
 
 # skip_opts PROG: advance the caller's i past options in the caller's w, with the values of the
