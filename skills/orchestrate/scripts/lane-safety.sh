@@ -1005,8 +1005,12 @@ local_props() {
 # a quoted heredoc body or a -X option word given to a plain command (SAFE in tokenize: not a shell,
 # wrapper, builtin that takes names, or function), and only while every command word in the text is
 # a plain command of a fixed allowlist or a path, with no arithmetic on an expansion (bare_count). A setter of NAME anywhere else, in
-# code this shell runs or in a child shell's script, keeps NAME unknowable.
-var_names=() var_vals=() var_raw=() vars_text="" vars_mask=""
+# code this shell runs or in a child shell's script, keeps NAME unknowable. A setter whose name word
+# the hook cannot spell out (`declare "$n=/"`, `read "$n"`, `printf -v "$n"`, arithmetic on an
+# expansion: the "blind" line of `tokenize ct`, bcheck) may set any variable, so it keeps every one
+# unknowable (vars_blind, #637), and a deletion through ~, $HOME, $PWD or $TMPDIR asks too. The
+# names the shell itself sets or reads specially (RANDOM, _, SECONDS, HOME...) are never recorded.
+var_names=() var_vals=() var_raw=() vars_text="" vars_mask="" vars_blind=no
 # bare_count NAME: occurrences of NAME in vars_text other than $NAME and ${NAME}. In a data span of
 # vars_mask (`tokenize ct`: a comment, or a quoted string, quoted heredoc body or -X option word
 # given to a SAFE command, when nothing in the text can make data code or a name) NAME counts only
@@ -1035,7 +1039,7 @@ bare_count() {
 subst_var() {
   local w=$1 name rest k
   # Only the top-level shell holds them: bash -c and eval bodies run where they may be unset.
-  [[ "${depth:-0}" == 0 ]] || return 1
+  [[ "${depth:-0}" == 0 && $vars_blind == no ]] || return 1
   if [[ "$w" =~ ^\$\{([A-Za-z_][A-Za-z0-9_]*)\}(.*)$ || "$w" =~ ^\$([A-Za-z_][A-Za-z0-9_]*)([/.-].*)?$ ]]; then
     name=${BASH_REMATCH[1]} rest=${BASH_REMATCH[2]}
   else return 1; fi
@@ -1053,7 +1057,7 @@ subst_var() {
 # environment, so the hook's own (the default) is what the command's shell starts with.
 cmd_lit() {
   local name k
-  [[ "${depth:-0}" == 0 && "$vars_text" != *IFS* && "$IFS" == $' \t\n' ]] || return 1
+  [[ "${depth:-0}" == 0 && $vars_blind == no && "$vars_text" != *IFS* && "$IFS" == $' \t\n' ]] || return 1
   if [[ "$1" =~ ^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$ || "$1" =~ ^\$([A-Za-z_][A-Za-z0-9_]*)$ ]]; then name=${BASH_REMATCH[1]}; else return 1; fi
   for ((k = ${#var_names[@]} - 1; k >= 0; k--)); do
     [[ "${var_names[k]}" == "$name" ]] || continue
@@ -1063,6 +1067,9 @@ cmd_lit() {
   return 1
 }
 
+tilde="~"
+var_why="path built from a variable; expand and echo the literal path first"
+blind_why="a setter in the command names a variable the hook cannot read (declare \"\$n=...\", read \"\$n\", printf -v \"\$n\", arithmetic on an expansion), so no variable's value is known"
 # check_delete WORD BASE WHAT [REC]: a deletion target; REC (default yes) is recursive (rm -r, find
 # -delete), no a single entry (rm without -r, unlink, #384). A brace expansion is judged word by
 # word, a zsh glob refused (pre_words). The literal word is judged first; when it passes, a glob
@@ -1082,10 +1089,18 @@ check_delete() {
     return 0
   fi
   if subst_word "$w" "$base"; then ww=$sw
+    # A setter the hook cannot read may have moved HOME, PWD or TMPDIR (#637): still judged as spelled
+    # out above, so a protected path still denies, and asked.
+    unmark "$w"
+    if [[ $vars_blind == yes && $rec == yes && -n "$lane" && ( "$w" == "$tilde" || "$w" == "$tilde"/* || "$um" =~ ^\$\{?(HOME|PWD|TMPDIR)([}/]|$) ) ]]; then
+      lane_deny ls-vars-blind "$what $w: HOME, PWD or TMPDIR may have moved: $blind_why; spell the path out"
+    fi
   elif s=$(subst_var "$w"); then ww=$s
   else
     # A single entry built from a variable is judged like a write (check_write), which cannot see it.
-    [[ $rec == no || -z "$lane" ]] || lane_deny ls-rm-var "$what $w: path built from a variable; expand and echo the literal path first"
+    local why=$var_why
+    [[ $vars_blind == no ]] || why="$var_why ($blind_why)"
+    [[ $rec == no || -z "$lane" ]] || lane_deny ls-rm-var "$what $w: $why"
     return 0
   fi
   mk="${#denies}.${#asks}"
@@ -1802,7 +1817,10 @@ tokenize() {
     # Builtins that take a variable name, perhaps from an expansion (`export "$(<f)=/"`, review P1).
     split("export typeset declare local readonly unset integer float private let getopts zparseopts print", w, " ")
     for (k in w) NW[w[k]] = 1
-    G = 0; nd = 0; psn = 0; top = 0
+    # Builtins whose words name the variables they set (bcheck, #637).
+    split("export typeset declare local readonly unset integer float private let getopts zparseopts read mapfile readarray getln vared sysread select coproc", w, " ")
+    for (k in w) SET[w[k]] = 1
+    G = 0; B = 0; nd = 0; psn = 0; top = 0
   }
   # mk(c): c quoted or escaped, marked when the shell would expand it unquoted (MK above).
   function mk(c,   k) { k = index("{},()#^~*", c); return k ? substr(MK, k, 1) : c }
@@ -1879,6 +1897,52 @@ tokenize() {
     return !((t == "test" || t == "[" || t == "[[") && ex == 3)
   }
   function or1(x, b) { return (int(x / b) % 2) ? x : x + b }
+  # bcheck(a, n): sets B when the command (tokens a[1..n]) may set a variable whose name the hook
+  # cannot spell out (#637): a setter (SET) or a command named by an expansion given a word whose
+  # name part (before its first =) holds an expansion (`declare "$n=/"`, `read "$n"`); a nameref
+  # (declare/typeset/local -n) or a let with any expansion; a printf/print -v or print -A name
+  # that holds one; a printf or print -f format with a conversion other than %s, %b and %q (a
+  # number is read as arithmetic) or one the hook cannot read, given an expansion; an arithmetic
+  # test (-eq...) on an expansion. The target of a redirection is not a name.
+  function bcheck(a, n,   k, j, t, c, x, nmx, nr, f, fk, ref) {
+    for (k = 1; k <= n; k++) {
+      t = a[k]
+      if (isasg(t)) continue
+      if (substr(t, 1, 1) == OP) { k++; continue }
+      if ((t in TK) || (t in PM)) continue
+      break
+    }
+    if (k > n) return
+    c = a[k]; x = 0; nmx = 0; nr = 0; fk = 0; ref = 0
+    for (j = k + 1; j <= n; j++) {
+      t = a[j]
+      if (substr(t, 1, 1) == OP) { j++; continue }
+      if (substr(xf, j, 1) != "1") {
+        if (t ~ /^-[A-Za-z]*n/) nr = 1
+        if ((c == "printf" || c == "print") && t ~ /^-[A-Za-z]*[vA]/) { ref = j }
+        if (c == "print" && t ~ /^-[A-Za-z]*f$/) fk = j + 1
+        if (c == "printf" && !fk && t !~ /^-/ && j != ref + 1) fk = j
+        continue
+      }
+      x = 1
+      f = t; if (index(f, "=")) f = substr(f, 1, index(f, "=") - 1)
+      if (f ~ /[$`]/) nmx = 1
+      if ((c == "printf" || c == "print") && (j == ref + 1 && ref || t ~ /^-[A-Za-z]*[vA]/)) B = 1
+      if (c == "printf" && !fk && t !~ /^-/ && j != ref + 1) fk = j
+    }
+    if (!x) return
+    if ((c in SET) || substr(xf, k, 1) == "1") {
+      if (nmx || c == "let" || (nr && (c == "declare" || c == "typeset" || c == "local"))) B = 1
+    }
+    if ((c == "printf" || c == "print") && fk && fk <= n) {
+      if (substr(xf, fk, 1) == "1") { if (fk < n) B = 1 }
+      else {
+        f = unmk(a[fk]); gsub(/%%/, "", f); gsub(/%[-+ #0]*[0-9]*(\.[0-9]*)?[sbq]/, "", f)
+        if (index(f, "%")) for (j = fk + 1; j <= n; j++) if (substr(xf, j, 1) == "1") B = 1
+      }
+    }
+    if ((c == "test" || c == "[" || c == "[[") && !cmdok(a, n)) B = 1
+  }
   # cmdsafe(a, n): the command word (a[CWI]) is in SAFE, spelled out; printf with a literal format
   # of %s, %b and %q conversions only.
   function cmdsafe(a, n,   k, t, f) {
@@ -1898,7 +1962,7 @@ tokenize() {
   function emit(term,   a, n, k, sf, t) {
     flush()
     if (CT) {
-      n = split(toks, a, US); gcheck(a, n)
+      n = split(toks, a, US); gcheck(a, n); bcheck(a, n)
       if (n && !cmdok(a, n)) G = 1
       if (top) {
         sf = cmdsafe(a, n)
@@ -2112,8 +2176,16 @@ tokenize() {
     if (buf ~ /\$\[[^]]*[$`]/ || buf ~ /\$\{[^}]*\[[^]]*[$`]/ || buf ~ /\$[A-Za-z_][A-Za-z0-9_]*\[[^]]*[$`]/ || buf ~ /\$\{[A-Za-z_][A-Za-z0-9_]*:([$`]|[^-=+?}$`][^}]*[$`])/) G = 1
     # An arithmetic body ((( )) or $(( ))) holding an expansion may assign a name it reads from data.
     for (r = buf; (p = index(r, "((")); r = substr(r, p + 2)) { e = index(substr(r, p + 2), "))"); if (!e || substr(r, p + 2, e - 1) ~ /[$`]/) G = 1 }
+    # B (#637): arithmetic may set a name it reads from data: the forms above, a subscript holding an
+    # expansion (`[[ -v X[$N] ]]`, `unset X[$N]`), a zsh flag holding one or naming indirectly
+    # (`${(l:$N:)x}`, `${(P)n::=/}`), `${!n:=...}`, and an arithmetic body ((( )), $(( )), $[ ]) that
+    # names any variable, whose value bash and zsh evaluate as an expression in turn (`$((N))`).
+    if (buf ~ /\$\[[^]]*[$`]/ || buf ~ /\$\{[^}]*\[[^]]*[$`]/ || buf ~ /\$[A-Za-z_][A-Za-z0-9_]*\[[^]]*[$`]/ || buf ~ /\$\{[A-Za-z_][A-Za-z0-9_]*:([$`]|[^-=+?}$`][^}]*[$`])/) B = 1
+    if (buf ~ /[A-Za-z_][A-Za-z0-9_]*\[[^]]*[$`]/ || buf ~ /\$\{\([^)]*([$`]|P)/ || buf ~ /\$\{![^}]*=/ || buf ~ /\$\[[^]]*[A-Za-z_]/) B = 1
+    for (r = buf; (p = index(r, "((")); r = substr(r, p + 2)) { e = index(substr(r, p + 2), "))"); if (!e || substr(r, p + 2, e - 1) ~ /[$`A-Za-z_]/) B = 1 }
     print G
     for (k = 1; k <= nd; k++) print dlo[k] " " dhi[k]
+    if (B) print "blind"
   }'
 }
 
@@ -2180,7 +2252,8 @@ analyze() {
   [[ "$text" != *$'\035'* ]] || text=${text//$'\035'/$'\n'}
   if ((depth == 0)); then
     vars_text=$text var_names=() var_vals=() var_raw=() env_gwt=() env_gdir=() env_gbad="" env_gcom=""
-    vars_mask=$(tokenize ct <<<"$text") straight=yes
+    vars_mask=$(tokenize ct <<<"$text") straight=yes vars_blind=no
+    [[ "$vars_mask" != *$'\n'blind ]] || vars_blind=yes
   fi
   while IFS= read -r line; do
     term=${line%%$'\036'*} rest=${line#*$'\036'}
@@ -2367,6 +2440,9 @@ quiet_kill() {
 # subshell, brace group and function, runs unconditionally too: recorded when nothing in the text
 # can make data code (the G line of vars_mask is 0) and its value names no directory the cwd decides:
 # an absolute path, ~ or $HOME (HOME never assigned), or a recorded $NAME.
+# re_special: names bash or zsh sets, reads specially or keeps apart from an assignment's value
+# (`RANDOM=/x; rm -rf $RANDOM` removes a number), never recorded (#637).
+re_special='(RANDOM|SRANDOM|SECONDS|EPOCHSECONDS|EPOCHREALTIME|LINENO|BASHPID|PPID|UID|EUID|GROUPS|HISTCMD|SHLVL|BASH_[A-Z0-9_]*|FUNCNAME|DIRSTACK|PIPESTATUS|_|HOME|PWD|OLDPWD|IFS|TMPDIR|ERRNO|TTYIDLE|argv|status|pipestatus|path|cdpath|fpath|manpath|psvar|mailpath)'
 record_vars() {
   local term=$1 d=$2 nr=$3 w v mode=straight; shift 3
   [[ $d == 0 && $cursub == 0 && $nr == 0 && "$term" =~ ^(\;|nl|\&\&|end)$ ]] || return 0
@@ -2380,7 +2456,7 @@ record_vars() {
   for w in "$@"; do
     [[ "$w" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]
     local name=${BASH_REMATCH[1]} val=${BASH_REMATCH[2]}
-    [[ -n "$val" ]] || continue
+    [[ -n "$val" && ! "$name" =~ ^$re_special$ ]] || continue
     if [[ $mode == loose ]]; then
       # shellcheck disable=SC2088 # the word's own text: an unquoted ~ (a quoted one is marked)
       case "$val" in
