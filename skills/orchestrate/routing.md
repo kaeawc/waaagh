@@ -73,5 +73,15 @@ rate limit.
 - **While traveling** no router runs: when the `cloud-ready` queue runs low, `travel-cycle.sh`
   hands worker-triage a capped batch of unrouted issues to route by these rules
   (`traveling-mode.md`, "Routing while traveling").
+- **Across engines** (local lanes, Hive workers, cloud routines at once):
+  `"$SCRIPTS/engine-route.sh" plan --free local=N,hive=M,cloud=K` prints one
+  `assign #N <local|hive|cloud> <reason>` or `hold #N <reason>` line per open issue. It gives
+  `needs-local:*` only to local and `cloud-ready` only to Hive or the cloud, keeps to the current
+  milestone when the owner set an order (`<state dir>/milestone-order`), and holds an issue an open
+  PR, any engine's `lanes.tsv` row (`--agent hive:<session>` / `cloud:<trigger>`) or a live cloud
+  dispatch already has. It also holds an issue whose likely files (`<state dir>/issue-files.tsv`)
+  overlap another claim, or would make a third writer to one registry file (merge-sensitive
+  patterns: at most 2). Cloud lines carry a staggered `run_once_at`. It writes nothing: claim each
+  assignment with `lane-claim.sh add --agent …`, then dispatch it.
 - An unrouted issue is dispatched nowhere until it is routed. An issue whose route turns out wrong
   is re-routed with `issue-route.sh set`, never worked from both sides.

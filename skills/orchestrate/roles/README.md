@@ -51,6 +51,7 @@ Each file is a complete brief for one single-pass agent. To launch a role:
 | PR doctor | `pr-doctor.md` | `general-purpose`, `model: "opus"` | commits on its own PR branches; follow-up issues and thread resolves via `review-followup.sh` |
 | Conflict lane | `conflict-lane.md` | `general-purpose`, `model: "opus"` | resolved markers, uncommitted; stops first on a `supersede-check.sh` SUPERSEDED-CANDIDATE |
 | Supersede evidence | `supersede-evidence.md` | `general-purpose`, `model: "opus"` | tests (and at most the one missing guard) on a fresh branch from the base; a close-as-superseded recommendation, never a close |
+| PR shepherd | `pr-shepherd.md` (`scripts/shepherd.sh`) | none: the main session runs it (it starts reviewers and routes repairs) | draft and ready marks, merges through `merge-pass.sh`, review verdicts, follow-up issues |
 | Triage tick | `triage-tick.md` | `general-purpose`, `model: "haiku"` | one rerun per known-flake run; comments on the red-main tracking issue |
 | Reviewer | `review.md` | `general-purpose`, `model: "opus"` (one per lane) | findings file |
 | Cloud dispatch | `cloud-dispatch.md` (per-issue brief: `cloud-session-brief.md`; fixtures contract: `../device-cloud-handoff.md`; standard briefs kept in the target repo: `../briefs/implement.md`, `../briefs/repair.md`) | none: the main session runs it (subagents lack `RemoteTrigger`) | run-once routines, `cloud-sessions.tsv` |

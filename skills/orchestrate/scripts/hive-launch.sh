@@ -44,6 +44,10 @@ case "$cmd" in
 esac
 repo="" id="" checkout="" brief=- allow_multi=0 read_f="" avoid_f="" body_f="" max=8
 while (($#)); do
+  # A value flag given last with nothing after it is a usage error (exit 2), not a silent set -e exit.
+  case "$1" in --repo | --id | --checkout | --brief | --read | --avoid | --issue-body | --max)
+    (($# >= 2)) || die "$1 needs a value" ;;
+  esac
   case "$1" in
     --repo) repo=${2:-}; shift 2 ;;
     --id) id=${2:-}; shift 2 ;;
@@ -150,17 +154,18 @@ case "$cmd" in
 
   context-pack)
     for f in "$read_f" "$avoid_f" "$body_f"; do [[ -z "$f" ]] || readable "$f"; done
-    reads=() avoids=() seen=" "
-    add_read() { [[ "$seen" == *" $1 "* ]] || { reads+=("$1"); seen+="$1 "; }; }
+    # seen is newline-delimited, so a path with a space in it is de-duplicated like any other.
+    nl=$'\n' reads=() avoids=() seen=$'\n'
+    add_read() { [[ "$seen" == *"$nl$1$nl"* ]] || { reads+=("$1"); seen+="$1$nl"; }; }
     if [[ -n "$read_f" ]]; then while IFS= read -r p; do add_read "$p"; done < <(paths "$read_f"); fi
     if [[ -n "$body_f" ]]; then while IFS= read -r p; do add_read "$p"; done < <(body_paths "$body_f"); fi
     if [[ -n "$avoid_f" ]]; then
       while IFS= read -r p; do
-        if [[ "$seen" == *" $p "* ]]; then
+        if [[ "$seen" == *"$nl$p$nl"* ]]; then
           echo "hive-launch.sh: $p is in both lists; kept in the read list" >&2
           continue
         fi
-        avoids+=("$p"); seen+="$p "
+        avoids+=("$p"); seen+="$p$nl"
       done < <(paths "$avoid_f")
     fi
     if ((${#reads[@]} == 0)); then

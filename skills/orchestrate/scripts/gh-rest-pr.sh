@@ -45,9 +45,12 @@
 #            commits from GET pulls/<n>/commits (neither is read when the PR has no thread). A
 #            thread is tied to its comments by a comment id it carries (root_comment_id,
 #            comment_id or first_comment_id, camelCase alike, or its first comment's
-#            databaseId/database_id/id); its node id is the REST id of the thread's first comment,
-#            the id POST pulls/<n>/ccr/comments/<id>/resolve takes. A thread with no comment id,
-#            or one naming no comment of the PR, is unreadable (exit 3).
+#            databaseId/database_id/id), else by any id or #discussion_r<id> link in it that is a
+#            comment of the PR; its node id is the REST id of the thread's first comment,
+#            the id POST pulls/<n>/ccr/comments/<id>/resolve takes. A resolved
+#            thread tied to no comment is left out: nothing is left to answer in it. Any other such
+#            thread, or one tied to two threads, is unreadable (exit 3), and the error names the
+#            fields the route sent (names only).
 #   files   the changed files, [{path}], from GET pulls/<n>/files.
 #   review   the last review, {state, commit} (both null when there is none), from GET
 #            pulls/<n>/reviews.
@@ -226,14 +229,18 @@ thread_nodes() {
          | ([.root_comment_id, .rootCommentId, .comment_id, .commentId, .first_comment_id, .firstCommentId,
              ((.comments // null) | cmts | (.[0] // {}) | (.databaseId // .database_id // .id))]
             | map(num | select(. != null)) | first) as $cid
-         | (if $cid == null then error("thread without a comment id") else ($all | map(select(.id == $cid)) | first) end) as $m
-         | (if $m == null then error("thread names no comment of the PR") else ($m.in_reply_to_id // $m.id) end) as $root
+         | (if $cid != null then [$cid] else
+             [.. | strings, numbers | if type == "string" then (num, (capture("discussion_r(?<i>[0-9]+)$").i | tonumber)) else . end] end) as $ids
+         | ([$all[] | select(.id as $i | any($ids[]; . == $i)) | .in_reply_to_id // .id] | unique) as $roots
+         | if ($roots | length) == 1 then . elif ._r then empty else error("thread not tied to one comment thread of the PR") end
+         | $roots[0] as $root
          | ([$all[] | select((.in_reply_to_id // .id) == $root)] | sort_by(.created_at // "", .id)) as $c
          | {id: ($root | tostring), isResolved: ._r, isOutdated: ._o,
             starter: {nodes: [{author: {login: ($c[0] | login)}, url: ($c[0].html_url // "-"), body: ($c[0].body // "")}]},
             latest: {totalCount: ($c | length), nodes: [{author: {login: ($c[-1] | login)}, body: ($c[-1].body // ""), createdAt: ($c[-1].created_at // null)}]},
             comments: {nodes: [$c[-100:][] | {body: (.body // "")}]}}]}}' 2>/dev/null ||
-    unreadable "PR $pr: review threads could not be tied to their comments"
+    unreadable "PR $pr: review threads could not be tied to their comments (thread fields: $(
+      jq -r '[.[] | del(._r, ._o) | paths | map(if type == "number" then "[]" else . end) | join(".")] | unique | .[:40] | join(" ")' <<<"$out" 2>/dev/null))"
 }
 
 files() {

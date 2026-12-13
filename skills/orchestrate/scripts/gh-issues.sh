@@ -17,7 +17,7 @@
 #               or ">2026-01-01T00:00:00Z". REST: GET /search/issues (at most 1000 results).
 # --fields: comma-separated `gh --json` names (default number,title). Mapped over REST: number,
 # title, body, labels ({name,color,description}), updatedAt, createdAt, state, url, author,
-# assignees ({login}), comments ({author,body,createdAt}; one extra read per issue), mergedAt,
+# assignees ({login}), milestone ({title} or null), comments ({author,body,createdAt}; one extra read per issue), mergedAt,
 # headRefName, isDraft, closingIssuesReferences ({number}). Anything else is null over REST.
 # closingIssuesReferences over REST: prs-open parses the PR body for GitHub's closing keywords
 # (close[sd], fix(e[sd]), resolve[sd], optional colon, then #N); issues linked by hand in the
@@ -134,7 +134,8 @@ pages() {
 closes='[scan("(?i)\\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\\s*:?\\s+#(\\d+)") | {number: (.[0] | tonumber)}] | unique_by(.number)'
 common='{number, title, body: (.body // ""), state: (.state // "open" | ascii_upcase), url: .html_url,
   author: {login: .user.login}, assignees: [(.assignees // [])[] | {login}],
-  labels: [(.labels // [])[] | {name, color, description}], createdAt: .created_at, updatedAt: .updated_at}'
+  labels: [(.labels // [])[] | {name, color, description}], createdAt: .created_at, updatedAt: .updated_at,
+  milestone: (if .milestone then {title: .milestone.title} else null end)}'
 case "$cmd" in
   issues)
     keep_prs=false

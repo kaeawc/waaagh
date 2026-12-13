@@ -1,0 +1,59 @@
+name: Lane safety oracle
+
+# A long run of dev/lane-safety-oracle.sh (#490) by hand: generated commands judged by lane-safety.sh
+# in a lane, the allowed ones run in a sandbox, and the metamorphic properties checked. The bounded
+# run (500 cases, a fixed seed) is lane-safety-oracle.bats in test.yml on every pull request; this
+# one takes any seed and count, and keeps the findings (corpus rows, #639) as an artifact.
+on:
+  workflow_dispatch:
+    inputs:
+      cases:
+        description: 'Commands to generate'
+        default: '5000'
+      seed:
+        description: 'Generator seed (a number); the same seed gives the same cases'
+        default: '1'
+      strict:
+        description: 'Fail on strict findings too (false asks and denies), not only unsafe ones'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  oracle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Run the oracle
+        env:
+          CASES: ${{ inputs.cases }}
+          SEED: ${{ inputs.seed }}
+          STRICT: ${{ inputs.strict }}
+        run: |
+          args=(--cases "$CASES" --seed "$SEED")
+          [[ "$STRICT" != true ]] || args+=(--strict)
+          rc=0
+          dev/lane-safety-oracle.sh "${args[@]}" >findings.tsv 2>summary.txt || rc=$?
+          cat summary.txt
+          {
+            echo "### Lane safety oracle"
+            echo
+            cat summary.txt
+            echo
+            echo '```'
+            cat findings.tsv
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+      - name: Keep the findings
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lane-safety-oracle-findings
+          path: |
+            findings.tsv
+            summary.txt
+          if-no-files-found: ignore

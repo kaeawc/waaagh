@@ -172,3 +172,17 @@ EOF
   [ "$status" -eq 0 ]
   [[ "$output" == *"Usage: hive-launch.sh <command>"* ]]
 }
+
+@test "a value flag given last with no value exits 2 and names the flag" {
+  run L one-issue --brief
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"--brief needs a value"* ]]
+  run L context-pack --read
+  [ "$status" -eq 2 ]
+}
+
+@test "context-pack de-duplicates a path containing a space" {
+  run L context-pack --read - <<<$'a b.md\nc.md\na b.md\nd.md'
+  [ "$status" -eq 0 ]
+  [ "$(grep -c '`a b.md`' <<<"$output")" -eq 1 ]
+}

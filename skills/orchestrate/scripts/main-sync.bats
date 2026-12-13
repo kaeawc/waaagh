@@ -5,6 +5,7 @@
 setup() {
   BATS_TEST_TMPDIR=$(cd "$BATS_TEST_TMPDIR" && pwd -P)
   load test_helper
+  load pause_helper
   SCRIPTS="$(cd "$(dirname "$BATS_TEST_FILENAME")" && pwd)"
   O="$BATS_TEST_TMPDIR/origin.git" M="$BATS_TEST_TMPDIR/main" U="$BATS_TEST_TMPDIR/up"
   git init -q --bare "$O"
@@ -42,6 +43,10 @@ holdlock() {
   [ -e "$BATS_TEST_TMPDIR/held" ]
 }
 ms() { run "$SCRIPTS/main-sync.sh" --repo-dir "$M" "$@"; }
+teardown() {
+  local d
+  for d in "$BATS_TEST_TMPDIR"/pause/*; do [[ ! -d "$d" ]] || pause_release_all "$d"; done
+}
 
 @test "a clean checkout behind origin is fast-forwarded" {
   land g one
@@ -145,24 +150,79 @@ ms() { run "$SCRIPTS/main-sync.sh" --repo-dir "$M" "$@"; }
   [ "$status" -eq 2 ]
 }
 
-@test "three waiters: exactly one holds the lock at a time (20 rounds, each holder sleeps inside)" {
+# The #475 counterexample (SESSEE, models/mkdir-lock/MkdirLock.cfg, 36 states), replayed against
+# the real script with orch_pause (#489). The trace's context switches, projected onto the flock
+# lock's model (FlockLock.tla: Try, Leave, Die), with one pause point per switch:
+#   MkdirLock trace                                   main-sync.sh point
+#   1-9   A judges the lock and reclaims it           A: main-sync.locked (Try(A) into cs)
+#   10-12 B arrives and judges the lock (A's pid)     B: main-sync.busy (a failed Try)
+#   13-26 A fetches, releases and exits               A: released, runs to its exit (Leave(A))
+#   29    C takes a fresh lock                        C: main-sync.locked (Try(C) into cs)
+#   27-36 B judges A's dead pid, takes the lock too   B: released once; must fail its Try again
+# Before #475 the last step put B and C inside at once (fetches S S E E); with the flock, B's retry
+# is a failed Try while C holds the lock, every time. No sleeps: each step waits for its point.
+# replay_setup: a git shim that only logs S and E around each fetch (no sleep, no fault).
+replay_setup() {
   mkdir -p "$BATS_TEST_TMPDIR/gbin"
   cat >"$BATS_TEST_TMPDIR/gbin/git" <<'SH'
 #!/bin/sh
-case " $* " in *" fetch "*) echo "S" >>"$BATS_TEST_TMPDIR/seq"; sleep 0.2; echo "E" >>"$BATS_TEST_TMPDIR/seq" ;; esac
+case " $* " in *" fetch "*) echo "S" >>"$BATS_TEST_TMPDIR/seq"; "$REAL_GIT" "$@"; rc=$?; echo "E" >>"$BATS_TEST_TMPDIR/seq"; exit $rc ;; esac
 exec "$REAL_GIT" "$@"
 SH
   chmod +x "$BATS_TEST_TMPDIR/gbin/git"
-  # A short fetch timeout, kept from before #476, when the watchdog sleep outlived the script.
   export REAL_GIT=$(command -v git) PATH="$BATS_TEST_TMPDIR/gbin:$PATH" ORCHESTRATE_FETCH_TIMEOUT=10
-  for round in $(seq 20); do
-    : >"$BATS_TEST_TMPDIR/seq"
-    for n in 1 2 3; do "$SCRIPTS/main-sync.sh" --repo-dir "$M" --wait 60 >"$BATS_TEST_TMPDIR/out$n" 2>&1 & done
-    wait
-    q=$(tr -d '\n' <"$BATS_TEST_TMPDIR/seq")
-    [ "$q" = SESESE ] || { echo "round $round: seq $q"; tail -n 3 "$BATS_TEST_TMPDIR"/out*; false; }
-    [ -f "$M/.git/main-sync.flock" ]
-  done
+  : >"$BATS_TEST_TMPDIR/seq"
+}
+seq_is() { [ "$(tr -d '\n' <"$BATS_TEST_TMPDIR/seq")" = "$1" ] || { echo "seq: $(tr -d '\n' <"$BATS_TEST_TMPDIR/seq"), want $1"; false; }; }
+# racer NAME: start main-sync in the background, paused at both points under pause dir NAME; its
+# pid in $racer_pid, its pause dir in $racer_dir.
+racer() {
+  racer_dir=$(pause_dir "$1")
+  ORCHESTRATE_PAUSE="main-sync.busy,main-sync.locked:$racer_dir" \
+    "$SCRIPTS/main-sync.sh" --repo-dir "$M" --wait 60 >"$BATS_TEST_TMPDIR/out.$1" 2>&1 3>&- &
+  racer_pid=$!
+}
+
+@test "#475's SESSEE trace replays deterministically: B's retry after A leaves fails while C holds the lock" {
+  replay_setup
+  land g one
+  racer A; a=$racer_dir pa=$racer_pid
+  pause_await "$a" main-sync.locked                 # 1-9: A holds the lock
+  racer B; b=$racer_dir pb=$racer_pid
+  pause_await "$b" main-sync.busy                   # 10-12: B found it held
+  pause_release "$a" main-sync.locked; wait "$pa"   # 13-26: A fetches, fast-forwards, exits
+  seq_is SE
+  racer C; c=$racer_dir pc=$racer_pid
+  pause_await "$c" main-sync.locked                 # 29: C takes the lock A left
+  pause_release "$b" main-sync.busy                 # 27-32: B tries again ...
+  pause_await "$b" main-sync.busy 2                 # ... and finds it held: MutualExclusion
+  [ ! -e "$b/main-sync.locked.reached" ]
+  pause_release "$c" main-sync.locked; wait "$pc"
+  seq_is SESE
+  pause_release "$b" main-sync.busy 2               # C has left: B takes the lock now
+  pause_release "$b" main-sync.locked; wait "$pb"
+  seq_is SESESE                                     # before #475: SESSEE
+  pause_assert_no_timeout "$a"; pause_assert_no_timeout "$b"; pause_assert_no_timeout "$c"
+  [[ "$(cat "$BATS_TEST_TMPDIR/out.A")" == "main-sync: fast-forwarded main "* ]]
+  [ "$(cat "$BATS_TEST_TMPDIR/out.C")" = "main-sync: main already up to date with origin/main" ]
+  [ "$(cat "$BATS_TEST_TMPDIR/out.B")" = "main-sync: main already up to date with origin/main" ]
+}
+
+@test "the trace's dead holder (Die at main-sync.locked): the next waiter's retry takes the lock at once" {
+  replay_setup
+  land g one
+  racer A; a=$racer_dir pa=$racer_pid
+  pause_await "$a" main-sync.locked
+  racer B; b=$racer_dir pb=$racer_pid
+  pause_await "$b" main-sync.busy
+  kill -9 "$pa"; wait "$pa" || true                 # Die(A) inside the critical section
+  pause_release "$b" main-sync.busy                 # DeadHolderFree: B's next Try succeeds
+  pause_await "$b" main-sync.locked
+  [ "$(wc -l <"$b/main-sync.busy.reached")" -eq 1 ]
+  pause_release "$b" main-sync.locked; wait "$pb"
+  seq_is SE                                         # A never fetched; B did, once
+  pause_assert_no_timeout "$b"
+  [[ "$(cat "$BATS_TEST_TMPDIR/out.B")" == "main-sync: fast-forwarded main "* ]]
 }
 
 @test "a SIGKILLed holder's lock is free at once" {
