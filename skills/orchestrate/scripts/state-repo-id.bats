@@ -215,3 +215,16 @@ STUB
   [ "$output" = "$ROOT/kaeawc__simee2" ]
   [ "$(readlink "$ROOT/auto-mobile-oss__simee")" = kaeawc__simee2 ]
 }
+
+@test "a dangling link the owner made to elsewhere is left alone (#729 review)" {
+  printf '%s\n' "o/r 7" "o/other 6" >"$BATS_TEST_TMPDIR/ids"
+  mkdir -p "$ROOT/o__other"
+  ln -s "$BATS_TEST_TMPDIR/unmounted/o__r" "$ROOT/o__r"
+  run --separate-stderr sdir o/r
+  [ "$status" = 0 ]
+  [ "$output" = "$ROOT/o__r" ]
+  [ -L "$ROOT/o__r" ]
+  [ "$(readlink "$ROOT/o__r")" = "$BATS_TEST_TMPDIR/unmounted/o__r" ]
+  [[ "$stderr" == *"which is missing: left as is"* ]]
+  [ "$(gh_calls)" = 0 ]
+}

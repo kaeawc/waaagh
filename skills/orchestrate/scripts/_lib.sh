@@ -200,6 +200,13 @@ _orch_state_dir_create() {
   local _orch_root=$2 _orch_name=$3 _orch_slug=$4 _orch_id="" _orch_d _orch_b _orch_sid _orch_hit="" _orch_hits=0 _orch_any=no _orch_made=yes _orch_l=""
   if [[ -L "$_orch_root/$_orch_name" && ! -e "$_orch_root/$_orch_name" ]]; then
     _orch_l=$(readlink "$_orch_root/$_orch_name" 2>/dev/null) || _orch_l=""
+    # Only an alias this code made (a bare sibling name) is ours to remove. A link elsewhere, such
+    # as one to an unmounted volume, stays: fresh state there would split the campaign later.
+    if [[ -z "$_orch_l" || "$_orch_l" == */* ]]; then
+      echo "orch_state_dir: $_orch_root/$_orch_name links to ${_orch_l:-?}, which is missing: left as is" >&2
+      printf -v "$1" '%s' "$_orch_root/$_orch_name"
+      return 0
+    fi
     if [[ -L "$_orch_root/$_orch_name" && ! -e "$_orch_root/$_orch_name" ]] && rm -f "$_orch_root/$_orch_name" 2>/dev/null; then
       echo "orch_state_dir: $_orch_root/$_orch_name linked to $_orch_l, which is gone: removed the link" >&2
     fi
