@@ -147,6 +147,11 @@ engine's claims before dispatching, so that two engines never take the same issu
   policy or admission bypass) goes to a worker at once. To hold a Hive or cloud PR for a fix-first
   repair, mark it draft (`gh pr ready N --undo`) and record `review-ledger.sh fix`. After the new
   head gets a `ship`, mark it ready again (`gh pr ready N`).
+- **One pass for every engine's PRs:** the PR shepherd (`roles/pr-shepherd.md`, `scripts/shepherd.sh
+  pass`, #454) prints one action per open PR (review, hold, repair, re-review, ready, merge,
+  follow-up) from the ledger and `pr-ready.sh`, does the draft hold and the merges itself, and
+  lists the PRs that merged before their review returned. Never hand-write a merge, watch or
+  review loop, or keep verdicts outside `review-ledger.sh`.
 - Before you push a local fix to a Hive branch, check that its PR is still open and its worker has
   ended (the PR is a single-writer branch). Run Hive workers that touch the same file one at a time.
 - A worker's question belongs to the owner: relay it word for word and never answer it yourself.
