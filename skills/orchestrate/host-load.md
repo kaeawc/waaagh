@@ -422,7 +422,8 @@ build overlapped. The lane count is the wrong unit; booted devices and boots per
   its device locks. `boot-slot.sh` resolves the files once (`device-lock.sh where`), so its
   polling makes no gh call. Older plugin copies read only their repo's `device.lock`: while the
   host claim is live, that file in the claimant's repo (and in any repo where a current copy has
-  run since) holds a copy of the host lock, which every older copy there reads as the live holder,
+  since run a claim, release or record, or a status or check that replaced an out-of-date copy)
+  holds a copy of the host lock, which every older copy there reads as the live holder,
   so it claims no device and no host. An older copy in another repo does not see the claim (it
   never saw another repo's), and one run under the claimant's own name can record into or release
   the copy rather than the claim.

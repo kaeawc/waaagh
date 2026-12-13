@@ -4,7 +4,7 @@
 # (exit 3). The flock guard (#503): a SIGKILLed holder's flock frees at once, concurrent claimers,
 # foreign releases, empty lock files, leftover guard dirs (live, reused, dead, pid-less), and no
 # child keeps the flock. Per-device locks (#563): disjoint claims, host versus device, status,
-# dead-PID reclaim, record and release per lock.
+# dead-PID reclaim, record and release per lock. The split host claim (#626, #727).
 # Run: bats scripts/device-lock-gaps.bats
 
 setup() {
@@ -718,4 +718,104 @@ pre626() {
   [ "$output" = released ]
   [ ! -e "$ORCHESTRATE_STATE_DIR/host-claim.lock" ]
   [ ! -e "$ORCHESTRATE_STATE_DIR/o__a/device.lock" ]
+}
+
+@test "status naming a repo's lock file in a dir not created yet sees the host claim, and creates nothing (#727)" {
+  dl claim --name measure --no-pid --host --repo o/a
+  [ "$status" -eq 0 ]
+  dl status --host --path "$ORCHESTRATE_STATE_DIR/o__c/device.lock"
+  [[ "$output" == "held name=measure pid=0 age="*" live=yes" ]]
+  dl status --path "$ORCHESTRATE_STATE_DIR/o__c/device.lock"
+  [[ "$output" == "held name=measure pid=0 age="*" live=yes" ]]
+  [ ! -e "$ORCHESTRATE_STATE_DIR/o__c" ]
+  dl where --path "$ORCHESTRATE_STATE_DIR/o__c/device.lock"
+  [ "$output" = "path $ORCHESTRATE_STATE_DIR/o__c/device.lock"$'\n'"host $ORCHESTRATE_STATE_DIR/host-claim.lock" ]
+  [ ! -e "$ORCHESTRATE_STATE_DIR/o__c" ]
+}
+
+# race_stubs: put rm and older in $BATS_TEST_TMPDIR/bin. rm runs RACE_ON (older or swap) once,
+# just before the release unlinks $RACE_B, then the real rm. older TRIES: an older copy of the
+# script in $RACE_B's repo taking its guard by mkdir (TRIES times, 50 ms apart) and putting its
+# new lock (pid $RACE_PID, token newtok) where the copy was; it writes $RACE_DIR/done after.
+# swap: an older copy that broke the guard and took it (rm -rf, mkdir, its pid) mid-drop.
+race_stubs() {
+  local bin="$BATS_TEST_TMPDIR/bin"
+  mkdir -p "$bin"
+  printf '%s\n' '#!/usr/bin/env bash' \
+    'if [[ "${2:-}" == "$RACE_B" ]] && mkdir "$RACE_DIR/seen" 2>/dev/null; then' \
+    '  if [[ "$RACE_ON" == swap ]]; then' \
+    '    "$RACE_RM" -f "$RACE_B.guard/start"' \
+    '    printf "%s\n" "$RACE_PID" >"$RACE_B.guard/pid"' \
+    '  else' \
+    '    "${0%/*}/older" 1 || { "${0%/*}/older" 100 >/dev/null 2>&1 9>&- & }' \
+    '  fi' \
+    'fi' \
+    'exec "$RACE_RM" "$@"' >"$bin/rm"
+  printf '%s\n' '#!/usr/bin/env bash' \
+    'for ((i = 0; i < $1; i++)); do' \
+    '  if mkdir "$RACE_B.guard" 2>/dev/null; then' \
+    '    printf "%s 2026-09-28T00:00:00Z old\ntoken=newtok start=\n" "$RACE_PID" >"$RACE_B"' \
+    '    rmdir "$RACE_B.guard"' \
+    '    echo done >"$RACE_DIR/done"' \
+    '    exit 0' \
+    '  fi' \
+    '  sleep 0.05' \
+    'done' \
+    'exit 1' >"$bin/older"
+  chmod +x "$bin/rm" "$bin/older"
+  RACE_RM=$(command -v rm)
+  RACE_DIR="$BATS_TEST_TMPDIR/race"
+  mkdir -p "$RACE_DIR"
+  export RACE_RM RACE_DIR RACE_PID=$$
+}
+
+@test "a release leaves an older copy's lock put in place of its copy mid-release, and a copy under a busy guard (#727)" {
+  dl claim --name measure --no-pid --host --repo o/a
+  [ "$status" -eq 0 ]
+  tok=$(sed -n 's/^token //p' <<<"$output")
+  dl claim --name lane-b --no-pid --device emulator-5554 --repo o/b
+  [ "$status" -eq 3 ]
+  dl claim --name lane-c --no-pid --device emulator-5554 --repo o/c
+  [ "$status" -eq 3 ]
+  B="$ORCHESTRATE_STATE_DIR/o__b/device.lock" C="$ORCHESTRATE_STATE_DIR/o__c/device.lock"
+  [ "$(tail -n 1 "$B")" = copy=host-claim ]
+  [ "$(tail -n 1 "$C")" = copy=host-claim ]
+  # In o__b, an older copy replaces the copy just as the release removes it: it waits for o__b's
+  # guard while the release holds it, so its new lock lands after. o__c's guard is held by a live
+  # older copy.
+  race_stubs
+  export RACE_B="$B" RACE_ON=older
+  mkdir "$C.guard"
+  printf '%s\n' "$$" >"$C.guard/pid"
+  PATH="$BATS_TEST_TMPDIR/bin:$PATH" dl release --token "$tok"
+  [ "$output" = released ]
+  wait_file "$RACE_DIR/done"
+  [ "$(sed -n 2p "$B")" = "token=newtok start=" ]
+  [ -e "$C" ]
+  [ "$(cat "$C.guard/pid")" = "$$" ]
+  [ ! -e "$B.guard" ]
+  # Once the guard is free, that repo's next status removes the leftover copy.
+  rm "$C.guard/pid"
+  rmdir "$C.guard"
+  dl status --repo o/c
+  [ "$output" = free ]
+  [ ! -e "$C" ]
+}
+
+@test "a release gives back another repo's guard only while it is still its own (#727)" {
+  dl claim --name measure --no-pid --host --repo o/a
+  [ "$status" -eq 0 ]
+  tok=$(sed -n 's/^token //p' <<<"$output")
+  dl claim --name lane-b --no-pid --device emulator-5554 --repo o/b
+  [ "$status" -eq 3 ]
+  B="$ORCHESTRATE_STATE_DIR/o__b/device.lock"
+  [ "$(tail -n 1 "$B")" = copy=host-claim ]
+  # Mid-drop, an older copy breaks o__b's guard and takes it: the release leaves it to that copy.
+  race_stubs
+  export RACE_B="$B" RACE_ON=swap
+  PATH="$BATS_TEST_TMPDIR/bin:$PATH" dl release --token "$tok"
+  [ "$output" = released ]
+  [ -d "$RACE_DIR/seen" ]
+  [ "$(cat "$B.guard/pid")" = "$$" ]
+  [ ! -e "$B.guard/start" ]
 }
