@@ -32,7 +32,7 @@ jobs:
           GROTZ_KEY: ${{ secrets.GROTZ_KEY }}
         run: |
           if [ -z "$GROTZ_APP" ] || [ -z "$GROTZ_KEY" ]; then
-            echo "No grotz secrets: building on the runner."
+            echo "No grotz address or key, so building on the runner."
             exit 0
           fi
           umask 077
