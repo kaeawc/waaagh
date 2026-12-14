@@ -6,7 +6,7 @@
 setup() {
   load test_helper
   SCRIPTS="$(cd "$(dirname "$BATS_TEST_FILENAME")" && pwd)"
-  T=$BATS_TEST_TMPDIR
+  T=$(cd "$BATS_TEST_TMPDIR" && pwd -P)  # resolved: macOS /var is /private/var, and cargo-seed prints real paths
   stub_spectra
   : >"$T/spectra-cwds"   # nobody works anywhere
   export PATH="$T/bin:$PATH" ORCHESTRATE_BUILD_ROOT="$T/build" ORCHESTRATE_STATE_DIR="$T/state"

@@ -182,6 +182,13 @@ ENV
   done
   run bash -c 'source "$1/_lib.sh"; _orch_url_slug_into s "$2"; echo "[$s]"' _ "$SCRIPTS" https://example.test/o/r
   [ "$output" = "[]" ]
+  # A GitHub Enterprise host named by GH_HOST reads offline too; its dots match only dots.
+  for url in git@ghe.example.test:o/r.git https://ghe.example.test/o/r; do
+    GH_HOST=ghe.example.test run bash -c 'source "$1/_lib.sh"; _orch_url_slug_into s "$2"; echo "$s"' _ "$SCRIPTS" "$url"
+    [ "$output" = o/r ] || { echo "$url -> $output"; false; }
+  done
+  GH_HOST=ghe.example.test run bash -c 'source "$1/_lib.sh"; _orch_url_slug_into s "$2"; echo "[$s]"' _ "$SCRIPTS" https://gheXexample.test/o/r
+  [ "$output" = "[]" ]
 }
 
 @test "a push that runs a pre-push hook gets the longer hook limit unless a limit is set" {
