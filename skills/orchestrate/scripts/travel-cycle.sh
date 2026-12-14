@@ -10,7 +10,8 @@
 #                            [--route-hours H] [--route-again-hours H] [--dry-run]
 #   --store   a checkout of the state store; its <owner>__<repo>/ folder is the state dir
 #   --holder  this run's lease holder id, e.g. cloud-run:<session id>
-#   --app     the App's login, whose orchestrate/review statuses count (default waaagh-bot[bot])
+#   --app     the App's login, whose orchestrate/review statuses count (default ORCHESTRATE_APP_LOGIN,
+#             else tinkworks-bot[bot] on a tinkworks repository, else waaagh-bot[bot])
 #   caps      merges per pass (8), cloud-review labels per pass (6), cloud-repair labels per pass
 #             (4), worker labels live at once before dispatch stops (10)
 #   --ready-label  issues a cloud worker may take (default cloud-ready)
@@ -77,7 +78,7 @@ orch_gh_priority normal
 
 [[ "${1:-}" == run ]] || { [[ "${1:-}" == -h || "${1:-}" == --help ]] && { orch_usage; exit 0; }; orch_usage >&2; exit 2; }
 shift
-repo="" store="" holder="" app="waaagh-bot[bot]" merge_cap=8 review_cap=6 repair_cap=4 busy=10 ready_label=cloud-ready stale_h=3 dry=no
+repo="" store="" holder="" app="" merge_cap=8 review_cap=6 repair_cap=4 busy=10 ready_label=cloud-ready stale_h=3 dry=no
 route_low="" route_cap=10 route_h=6 route_again_h=72
 while (($#)); do
   case "$1" in
@@ -105,6 +106,7 @@ for v in "$merge_cap" "$review_cap" "$repair_cap" "$busy" "$stale_h" "${route_lo
 done
 route_low=${route_low:-$((busy * 2))}
 [[ "$repo" == */* && -n "$store" && -n "$holder" ]] || { echo "travel-cycle.sh: --repo, --store and --holder are required" >&2; exit 2; }
+[[ -n "$app" ]] || orch_app_login_into app "$repo"
 [[ -d "$store/.git" ]] || { echo "travel-cycle.sh: --store must be a checkout of the state store" >&2; exit 2; }
 export ORCHESTRATE_STATE_DIR=$store ORCHESTRATE_GH_API=${ORCHESTRATE_GH_API:-rest}
 ns=${repo//\//__} sdir="$store/$ns"

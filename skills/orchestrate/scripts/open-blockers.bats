@@ -101,6 +101,21 @@ comment() { # login body
   [ "${lines[2]}" = "53 BLOCKED by #54" ]
 }
 
+@test "comments: the App login is ORCHESTRATE_APP_LOGIN when set; then waaagh-bot's lines stop counting" {
+  for n in 64 65; do issue "$n" open 'No blocker in the body.'; done
+  for n in 64 65; do jq '.comments = 1' "$FX/issue-$n.json" >"$FX/i" && mv "$FX/i" "$FX/issue-$n.json"; done
+  issue 73 open; issue 74 open
+  comment 'tinkworks-bot[bot]' 'Blocked by #73' | jq -s . >"$FX/comments-64.json"
+  comment 'waaagh-bot[bot]' 'Blocked by #74' | jq -s . >"$FX/comments-65.json"
+  run ob 64 65
+  [ "${lines[0]}" = "64 clear" ]
+  [ "${lines[1]}" = "65 BLOCKED by #74" ]
+  ORCHESTRATE_APP_LOGIN='tinkworks-bot[bot]' run ob 64 65
+  [ "$status" -eq 3 ]
+  [ "${lines[0]}" = "64 BLOCKED by #73" ]
+  [ "${lines[1]}" = "65 clear" ]
+}
+
 @test "comments: a Blocked-by line by the owner or waaagh-bot counts; the same line by anyone else does not (#672)" {
   # 60: blocked only in an owner's comment; 61: only in the App's; 62: only in a stranger's;
   # 63: comments exist but none states a blocker. The issue's comment count says whether to read.

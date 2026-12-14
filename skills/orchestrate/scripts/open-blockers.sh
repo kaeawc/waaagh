@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Mechanical blocker check before any lane or cloud dispatch: is an issue blocked by an open issue?
 # Reads GitHub's native "blocked by" dependencies and "Blocked by #N" lines in the issue body and in
-# comments by the repository owner or waaagh-bot, and looks up each referenced issue's state.
+# comments by the repository owner or its GitHub App, and looks up each referenced issue's state.
 # Read-only; every read goes through gh-read.sh.
 #
 # Usage: open-blockers.sh [--repo OWNER/REPO] <issue>...
@@ -11,7 +11,8 @@
 #   body lines containing "blocked by" (any case, "Blocked by: #12, #13" too): each #N, or
 #   https://github.com/OWNER/REPO/issues/N of this repository, after the phrase on that line;
 #   each one's state is looked up (a reference that does not exist is not a blocker)
-#   the same lines in comments by the owner (OWNER of --repo) or waaagh-bot[bot] (#672); a comment
+#   the same lines in comments by the owner (OWNER of --repo) or the App (#672: ORCHESTRATE_APP_LOGIN,
+#   default tinkworks-bot[bot] on a tinkworks repository, else waaagh-bot[bot]); a comment
 #   by anyone else is ignored. GET repos/{o}/{r}/issues/{n}/comments, read only when the issue has
 #   comments (its first 100)
 # Output, one line per issue, in argument order:
@@ -45,7 +46,7 @@ done
 repo=$(orch_repo "$repo")
 
 ghr() { "$here/gh-read.sh" --json -- "$@"; }   # bounded, typed, read-only
-blocker_app="waaagh-bot[bot]"   # besides the owner, the one comment author whose blocker lines count
+blocker_app=""; orch_app_login_into blocker_app "$repo"   # besides the owner, the one comment author whose blocker lines count
 work=$(mktemp -d "${TMPDIR:-/tmp}/open-blockers.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 : >"$work/states"   # cache: "<n> <state>" per issue read in this run

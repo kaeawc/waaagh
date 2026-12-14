@@ -3,7 +3,8 @@
 # Env: ORCHESTRATE_STATE_DIR (default ~/.claude/orchestrate), ORCHESTRATE_AUTHOR (default: the
 # authenticated gh user, cached an hour: ORCHESTRATE_AUTHOR_TTL), ORCHESTRATE_NOW (epoch seconds; tests only), ORCHESTRATE_GH_BUDGET=1
 # (pace every gh call through gh-budget.sh; see orch_gh_priority below), ORCHESTRATE_GH_API
-# (auto|rest|graphql; see orch_gh_api below), SPECTRA (the spectra binary; see orch_spectra_require below).
+# (auto|rest|graphql; see orch_gh_api below), SPECTRA (the spectra binary; see orch_spectra_require below),
+# ORCHESTRATE_APP_LOGIN (the GitHub App's bot login; see orch_app_login below).
 
 orch_now() { local _orch_t; orch_now_into _orch_t; echo "$_orch_t"; }
 # orch_now_into VAR: VAR=$(orch_now) with no subshell. The *_into helpers here set a variable instead
@@ -146,6 +147,18 @@ orch_author() {
     mv "$cache.tmp.$$" "$cache" 2>/dev/null || rm -f "$cache.tmp.$$"
   fi
   echo "$login"
+}
+
+# orch_app_login_into VAR OWNER/REPO: VAR = the login of the GitHub App that acts for OWNER/REPO
+# (its orchestrate/review statuses and its "Blocked by" comments count). ORCHESTRATE_APP_LOGIN when
+# set; else tinkworks-bot[bot] for a repository the tinkworks organization owns (any case: the org's
+# one App, installed on all its repositories), else waaagh-bot[bot] (the owner's App on personal
+# repositories). The one place the scripts spell those logins.
+orch_app_login_into() {
+  local _orch_o=${2%%/*}
+  if [[ -n "${ORCHESTRATE_APP_LOGIN:-}" ]]; then printf -v "$1" '%s' "$ORCHESTRATE_APP_LOGIN"
+  elif [[ "$_orch_o" == [Tt][Ii][Nn][Kk][Ww][Oo][Rr][Kk][Ss] ]]; then printf -v "$1" '%s' 'tinkworks-bot[bot]'
+  else printf -v "$1" '%s' 'waaagh-bot[bot]'; fi
 }
 
 # orch_state_root -> the root of all durable campaign state: ORCHESTRATE_STATE_DIR, default ~/.claude/orchestrate.
