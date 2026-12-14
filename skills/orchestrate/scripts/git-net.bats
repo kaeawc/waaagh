@@ -176,7 +176,7 @@ ENV
 }
 
 @test "origin URL forms with a port, credentials or a trailing slash give the repo" {
-  for url in ssh://git@github.com:22/o/r.git https://x-access-token:T@github.com/o/r.git https://github.com/o/r/ git@github.com:o/r; do
+  for url in ssh://git@github.com:22/o/r.git https://x-access-token:T@github.com/o/r.git https://github.com/o/r/ git@github.com:o/r org-4@github.com:o/r.git; do
     run bash -c 'source "$1/_lib.sh"; _orch_url_slug_into s "$2"; echo "$s"' _ "$SCRIPTS" "$url"
     [ "$output" = o/r ] || { echo "$url -> $output"; false; }
   done
