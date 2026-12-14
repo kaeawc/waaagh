@@ -4,6 +4,8 @@ exports_files(["Cargo.toml"])
 
 waaagh_library(
     name = "waaagh-server",
+    # api.rs has it with include_str!.
+    compile_data = ["src/index.html"],
     deps = [
         "//crates/waaagh-core",
         "//crates/waaagh-telemetry",
