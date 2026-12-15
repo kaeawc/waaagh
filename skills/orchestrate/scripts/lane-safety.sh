@@ -1151,6 +1151,8 @@ split_name() {
 # range, an unclosed brace or a bracket the hook cannot read counts as all three: false matches
 # only refuse.
 gmv=""
+# re_match WORD RX: [[ =~ ]] as a command, so its status (2 for a bad regex) is a command's.
+re_match() { [[ "$1" =~ $2 ]]; }
 glob_moved() {
   local w re c k b n m rc setter=no IFS=$' \t\n;|&()<>' brk='^[!^]?]?[^]]*]'
   gmv=""
@@ -1191,7 +1193,7 @@ glob_moved() {
     if ((b != 0)); then gmv="HOME PWD TMPDIR"; break; fi
     for n in HOME PWD TMPDIR; do
       rc=0 rx="^($re)\$"
-      [[ "$n" =~ $rx ]] 2>/dev/null || rc=$?
+      re_match "$n" "$rx" 2>/dev/null || rc=$?
       ((rc == 1)) || [[ " $gmv " == *" $n "* ]] || gmv+="${gmv:+ }$n"
     done
   done
