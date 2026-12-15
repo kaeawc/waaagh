@@ -466,6 +466,13 @@ sw=""
 subst_word() {
   local w base=$2 n
   unmark "$1"; w=$um
+  # A HOME, PWD or TMPDIR the command may set itself is not the hook's (vars_moved, #645).
+  case "$1" in "~" | \~/*) [[ "$vars_moved" != *" HOME "* ]] || return 1 ;; esac
+  case "$w" in
+    '$HOME' | '${HOME}' | '$HOME/'* | '${HOME}/'*) [[ "$vars_moved" != *" HOME "* ]] || return 1 ;;
+    '$PWD' | '${PWD}' | '$PWD/'* | '${PWD}/'*) [[ "$vars_moved" != *" PWD "* ]] || return 1 ;;
+    '$TMPDIR' | '${TMPDIR}' | '$TMPDIR/'* | '${TMPDIR}/'*) [[ "$vars_moved" != *" TMPDIR "* ]] || return 1 ;;
+  esac
   # Only an unquoted leading ~ expands: a quoted one ($1 holds its mark) is a plain character (#389).
   case "$1" in
     "~") w=$home ;;
@@ -1093,7 +1100,9 @@ local_props() {
 # expansion: the "blind" line of `tokenize ct`, bcheck) may set any variable, so it keeps every one
 # unknowable (vars_blind, #637), and a deletion through ~, $HOME, $PWD or $TMPDIR asks too. The
 # names the shell itself sets or reads specially (RANDOM, _, SECONDS, HOME...) are never recorded.
-var_names=() var_vals=() var_raw=() vars_text="" vars_mask="" vars_blind=no
+# vars_moved: " HOME PWD " and so on, the names of those three the command may set itself
+# (analyze): subst_word does not spell them out, and a bare cd loses the cwd (#645).
+var_names=() var_vals=() var_raw=() vars_text="" vars_mask="" vars_blind=no vars_moved=" "
 # bare_count NAME: occurrences of NAME in vars_text other than $NAME and ${NAME}. In a data span of
 # vars_mask (`tokenize ct`: a comment, or a quoted string, quoted heredoc body or -X option word
 # given to a SAFE command, when nothing in the text can make data code or a name) NAME counts only
@@ -1151,6 +1160,17 @@ cmd_lit() {
 }
 
 tilde="~"
+# moved_word WORD: WORD starts with ~, $HOME, $PWD or $TMPDIR (braced or not) and the command sets
+# that name itself (vars_moved); sets mvn to the name (#645).
+mvn=""
+moved_word() {
+  mvn=""
+  [[ "$vars_moved" != " " ]] || return 1
+  case "$1" in "~" | \~/*) [[ "$vars_moved" != *" HOME "* ]] || mvn=HOME ;; esac
+  unmark "$1"
+  if [[ -z "$mvn" && "$um" =~ ^\$\{?(HOME|PWD|TMPDIR)([}/]|$) && "$vars_moved" == *" ${BASH_REMATCH[1]} "* ]]; then mvn=${BASH_REMATCH[1]}; fi
+  [[ -n "$mvn" ]]
+}
 var_why="path built from a variable; expand and echo the literal path first"
 blind_why="a setter in the command names a variable the hook cannot read (declare \"\$n=...\", read \"\$n\", printf -v \"\$n\", arithmetic on an expansion), so no variable's value is known"
 # check_delete WORD BASE WHAT [REC]: a deletion target; REC (default yes) is recursive (rm -r, find
@@ -1170,6 +1190,12 @@ check_delete() {
       [[ -z "$m" ]] || check_delete "$m" "$base" "$what" "$rec"
     done
     return 0
+  fi
+  # HOME, PWD or TMPDIR set by the command itself (vars_moved, #645): refused, and still judged as
+  # the hook spells it, so a protected path still denies.
+  if moved_word "$w"; then
+    glob_refuse ls-vars-moved "$what $w" "the command sets $mvn itself, so the hook cannot tell where it leads; spell the path out"
+    local vars_moved=" "
   fi
   if subst_word "$w" "$base"; then ww=$sw
     # A setter the hook cannot read may have moved HOME, PWD or TMPDIR (#637): still judged as spelled
@@ -1859,7 +1885,8 @@ git_env_note() {
 # "paren\036)\036\036" line marks a ( or ) (subshell, function, array, case pattern); an
 # "op\036<operator>\036\036" line, an operator that ends no command (after a `)`); a
 # "bad\036<why>\036\036" line, an ANSI-C string the hook cannot decode as the shells do; a
-# "baddq\036<why>\036\036" line, a $"..." string. Comments are skipped; a quoted newline stays in
+# "baddq\036<why>\036\036" line, a $"..." string; a "badhd\036<why>\036\036" line, a heredoc the
+# hook cannot be sure it reads as every shell does (hdword, grab; #644). Comments are skipped; a quoted newline stays in
 # its word as \035, so one command is always one line.
 # An ANSI-C string ($'...') is decoded as bash and zsh decode it (\n \t \\ \' \" \xHH \NNN \uHHHH
 # \UHHHHHHHH as UTF-8, \e \E \a \b \f \r \v \?), its characters quoted. $"..." is read as zsh reads
@@ -2112,8 +2139,32 @@ tokenize() {
   # read a $( ... ) or ` ... ` body starting at position i (just after the opener); returns end index.
   # A backslash escapes the next character outside single quotes, and $'"'"'...'"'"' keeps its
   # escaped quotes (#594).
-  function grab(s, i, closer,   depth, c, body, q) {
-    depth = 1; body = ""; q = ""
+  # A heredoc in $(...) (#644): bash 4+ and zsh skip its body when they look for the closing ), as
+  # grab does; bash 3.2 (macOS /bin/bash and /bin/sh) does not, as gscan with AW=0 does not. When
+  # the two readings end the substitution at different places, or the hook is unsure of the body
+  # (hdbad), the command is refused (a badhd line), rather than judged by one reading.
+  function grab(s, i, closer,   st, e, e0, why) {
+    st = i
+    e = gscan(s, i, closer, closer == ")" && substr(s, i, 1) != "(" && index(substr(s, i), "<<"))
+    why = GBAD
+    if (GHD && why == "") {
+      e0 = gscan(s, st, closer, 0)
+      if (e0 <= length(s) && e0 != e) why = "a heredoc inside $(...) whose body bash 3.2 reads as code: it ends the substitution at another )"
+    }
+    # A heredoc whose body is still to come: a newline inside $(...) may start it, or not.
+    if (why == "" && nhd && index(substr(s, st, e - st), "\n")) why = "a $(...) holding a newline before the body of a heredoc on its line"
+    if (why != "") hdbad(why)
+    # A heredoc in a substitution: no data spans in it (CT).
+    if (index(GBODY, "<<")) G = 1
+    subs[++nsubs] = GBODY; cmdsubs = cmdsubs (cmdsubs == "" ? "" : ",") nsubs
+    return e
+  }
+  # gscan(s, i, closer, aw): the end index of the $( ... ) or ` ... ` body from i; GBODY its text.
+  # With aw, the body of a heredoc (from the next unquoted newline to its delimiter line) is skipped as
+  # bash 4+ and zsh skip it: GHD is set when one was seen, GBAD when one is unterminated, misread or
+  # still open at the ). Its text stays in GBODY, which scan reads again.
+  function gscan(s, i, closer, aw,   depth, c, body, q, o, np, k, p, j, line, ok, ar) {
+    depth = 1; body = ""; q = ""; GHD = 0; GBAD = ""; np = 0; ar = 0
     for (; i <= length(s); i++) {
       c = substr(s, i, 1)
       if (c == "\\" && q != "\047") { body = body c substr(s, i + 1, 1); i++; continue }
@@ -2121,14 +2172,74 @@ tokenize() {
       if (q != "") { if (c == q) q = ""; body = body c; continue }
       if (closer == ")" && c == "$" && substr(s, i + 1, 1) == "\047") { q = "a"; body = body "$\047"; i++; continue }
       if (closer == ")" && (c == "\047" || c == "\"")) { q = c; body = body c; continue }
+      # (( and $((: arithmetic, where << is a shift, until the depth before it comes back.
+      if (aw && c == "(" && substr(s, i + 1, 1) == "(") { if (!ar) ar = depth; depth += 2; body = body "(("; i++; continue }
+      if (aw && !ar && c == "<" && substr(s, i + 1, 1) == "<") {
+        if (substr(s, i + 2, 1) == "<") { body = body "<<<"; i += 2; continue }
+        o = (substr(s, i + 2, 1) == "-") ? 3 : 2
+        k = hdword(s, i + o - 1)
+        body = body substr(s, i, k - i + 1); i = k; GHD = 1
+        if (HDB != "" && GBAD == "") GBAD = HDB
+        gd[++np] = HDD; gs[np] = (o == 3); gq[np] = HDQ
+        continue
+      }
+      if (aw && c == "\n" && np) {
+        body = body c; p = i + 1
+        for (k = 1; k <= np; k++) {
+          ok = 0
+          while (p <= length(s)) {
+            j = index(substr(s, p), "\n")
+            if (j == 0) { line = substr(s, p); body = body line; p = length(s) + 1 } else { line = substr(s, p, j - 1); body = body line "\n"; p += j }
+            if (!gq[k] && line ~ /\\$/ && GBAD == "") GBAD = "a heredoc body line ending in a backslash, which joins the next line"
+            if (gs[k]) sub(/^\t+/, "", line)
+            if (line == gd[k]) { ok = 1; break }
+          }
+          if (!ok && GBAD == "") GBAD = "a heredoc inside $(...) with no line ending it"
+        }
+        np = 0; i = p - 1; continue
+      }
       if (closer == ")" && c == "(") depth++
-      if (c == closer) { depth--; if (depth == 0) break }
+      if (c == closer) { depth--; if (depth == 0) break; if (ar && depth <= ar) ar = 0 }
       body = body c
     }
-    # A heredoc in a substitution: grab does not follow its body (#644), so no data spans (CT).
-    if (index(body, "<<")) G = 1
-    subs[++nsubs] = body; cmdsubs = cmdsubs (cmdsubs == "" ? "" : ",") nsubs
+    if (np && GBAD == "") GBAD = "a heredoc inside $(...) whose body would start past its )"
+    GBODY = body
     return i
+  }
+  # hdbad(why): the hook cannot read a heredoc as the shells do (#644): refused, no data spans (CT).
+  function hdbad(why) { G = 1; put("badhd\036" why "\036\036") }
+  # hdword(s, i): the heredoc delimiter word after the operator ending at i, as bash and zsh read it
+  # (#644): quotes removed, a backslash outside quotes escapes the next character (a blank too:
+  # `<<E\ F` is `E F`), one inside double quotes only before \ $ ` and ". Sets HDD (the delimiter),
+  # HDQ (1 when any of it is quoted or escaped: the body is literal) and HDB (why the hook cannot be
+  # sure: a $ or backquote that may expand, an escaped newline, an open quote, an empty word; else
+  # ""); returns the index of its last character.
+  function hdword(s, i,   c, d, q) {
+    HDD = ""; HDQ = 0; HDB = ""; q = ""
+    while (substr(s, i + 1, 1) == " " || substr(s, i + 1, 1) == "\t") i++
+    for (i++; i <= length(s); i++) {
+      c = substr(s, i, 1); d = substr(s, i + 1, 1)
+      if (q == "\047") { if (c == "\047") q = ""; else HDD = HDD c; continue }
+      if (q == "\"") {
+        if (c == "\"") { q = ""; continue }
+        if (c == "\\" && (d == "\\" || d == "\"" || d == "$" || d == "`")) { HDD = HDD d; i++; continue }
+        if (c == "\\" && d == "\n") HDB = "an escaped newline in a heredoc delimiter"
+        if (c == "$" || c == "`") HDB = "a $ or backquote in a heredoc delimiter"
+        HDD = HDD c; continue
+      }
+      if (c == " " || c == "\t" || c == "\n" || c == ";" || c == "&" || c == "|" || c == "(" || c == ")" || c == "<" || c == ">") break
+      if (c == "\047" || c == "\"") { q = c; HDQ = 1; continue }
+      if (c == "\\") {
+        HDQ = 1; if (d == "\n" || d == "") HDB = "an escaped newline in a heredoc delimiter"
+        HDD = HDD d; i++; continue
+      }
+      if (c == "`" || (c == "$" && (d == "(" || d == "{" || d == "\047" || d == "\""))) HDB = "a $ or backquote in a heredoc delimiter"
+      HDD = HDD c
+    }
+    if (q != "") HDB = "an unterminated quote in a heredoc delimiter"
+    else if (HDD == "") HDB = "a heredoc with no delimiter"
+    else if (index(HDD, "\n")) HDB = "a newline in a heredoc delimiter"
+    return i - 1
   }
   function scan(s,   i, c, n, n2, sq, dq, hd, line, k, j, delim, strip, hq, hb, r, p, e) {
     sq = 0; dq = 0; word = ""; have = 0; toks = ""; ntok = 0; nhd = 0; wantdelim = 0; cmdsubs = ""; xf = ""; wx = 0; qf = ""; wq = 0; nout = 0
@@ -2170,6 +2281,8 @@ tokenize() {
             p = i + 1
             j = index(substr(s, i + 1), "\n"); if (j == 0) { line = substr(s, i + 1); i = length(s) } else { line = substr(s, i + 1, j - 1); i += j }
             e = length(line)
+            # Unquoted, a backslash ending a line joins the next one, which is then no delimiter.
+            if (!hdq[k] && line ~ /\\$/) hdbad("a heredoc body line ending in a backslash, which joins the next line")
             if (strip) sub(/^\t+/, "", line)
             if (line == delim) break
             if (CT && top && hdq[k] && hsafe[k] && e) { dlo[++nd] = p; dhi[nd] = p + e - 1 }
@@ -2213,17 +2326,9 @@ tokenize() {
         else if (c == "<" && (n == ">" || n == "&")) { o = o n; i++ }
         optok(fd o)
         if (o == "<<" || o == "<<-") {
-          # the next word is a heredoc delimiter
-          while (substr(s, i + 1, 1) == " " || substr(s, i + 1, 1) == "\t") i++
-          delim = ""; hq = 0; j = i + 1
-          for (i++; i <= length(s); i++) {
-            c = substr(s, i, 1)
-            if (c == " " || c == "\t" || c == "\n" || c == ";" || c == "&" || c == "|" || c == ")" || c == "<" || c == ">") { i--; break }
-            if (c != "\047" && c != "\"" && c != "\\") delim = delim c; else hq = 1
-          }
-          # A delimiter quoted or escaped other than as a whole word (`<<E\ F`) may end elsewhere
-          # than the hook reads it (#644): no data spans (CT).
-          if (hq && substr(s, j, i - j + 1) !~ /^(\047[^\047\\"]*\047|"[^\047\\"]*"|\\[^\047\\"]*)$/) G = 1
+          # the next word is a heredoc delimiter, read as the shells read it (`<<E\ F` is `E F`, #644)
+          i = hdword(s, i); delim = HDD; hq = HDQ
+          if (HDB != "") hdbad(HDB)
           hdd[++nhd] = delim; hds[nhd] = (o == "<<-"); hdq[nhd] = hq; hdi[nhd] = ++nhid; hpend[nhd] = 1; hsafe[nhd] = 0
           hbody[nhid] = ""; hlit[nhid] = 1
           word = "\001P" nhid "\001"; have = 1; flush()
@@ -2338,6 +2443,12 @@ analyze() {
     vars_text=$text var_names=() var_vals=() var_raw=() env_gwt=() env_gdir=() env_gbad="" env_gcom=""
     vars_mask=$(tokenize ct <<<"$text") straight=yes vars_blind=no
     [[ "$vars_mask" != *$'\n'blind ]] || vars_blind=yes
+    # HOME, PWD or TMPDIR named anywhere but as $NAME/${NAME} (`PWD=/; rm -rf $PWD/etc`, `for PWD
+    # in /`, `read HOME`): the shell's value is not the one the hook spells out (#645).
+    vars_moved=" "
+    for t in HOME PWD TMPDIR; do
+      [[ "$text" != *"$t"* || "$(bare_count "$t")" == 0 ]] || vars_moved+="$t "
+    done
   fi
   while IFS= read -r line; do
     term=${line%%$'\036'*} rest=${line#*$'\036'}
@@ -2346,6 +2457,8 @@ analyze() {
     # An ANSI-C string the hook cannot decode as the shells do (tokenize, #594).
     if [[ "$term" == bad ]]; then glob_refuse ls-ansi-c "\$'...'" "$rest; spell the characters out"; continue; fi
     if [[ "$term" == baddq ]]; then glob_refuse ls-dollar-quote "\$\"...\"" "$rest; use a plain double-quoted string"; continue; fi
+    # A heredoc the hook cannot be sure it reads as every shell does (tokenize, #644).
+    if [[ "$term" == badhd ]]; then glob_refuse ls-heredoc "<<" "$rest, so the hook cannot tell where its body ends; use a plain quoted delimiter (<<'EOF') and keep the heredoc out of \$(...), or write the text to a file first"; continue; fi
     if [[ "$term" == subid ]]; then
       cursub=$rest pipe_at=-1
       [[ "${sub_pipe[cursub]:-no}" == no ]] || pipe_at=${#sv_cur[@]}
@@ -2525,8 +2638,12 @@ quiet_kill() {
 # can make data code (the G line of vars_mask is 0) and its value names no directory the cwd decides:
 # an absolute path, ~ or $HOME (HOME never assigned), or a recorded $NAME.
 # re_special: names bash or zsh sets, reads specially or keeps apart from an assignment's value
-# (`RANDOM=/x; rm -rf $RANDOM` removes a number), never recorded (#637).
-re_special='(RANDOM|SRANDOM|SECONDS|EPOCHSECONDS|EPOCHREALTIME|LINENO|BASHPID|PPID|UID|EUID|GROUPS|HISTCMD|SHLVL|BASH_[A-Z0-9_]*|FUNCNAME|DIRSTACK|PIPESTATUS|_|HOME|PWD|OLDPWD|IFS|TMPDIR|ERRNO|TTYIDLE|argv|status|pipestatus|path|cdpath|fpath|manpath|psvar|mailpath)'
+# (`RANDOM=/x; rm -rf $RANDOM` removes a number), never recorded (#637), and names a command sets
+# without naming them (#645): zsh's MATCH, MBEGIN, MEND, match, mbegin, mend after [[ =~ ]] or
+# pcre_match (`MATCH=<lane>/x; [[ / =~ / ]]; rm -rf $MATCH` removes /), REPLY and reply (read,
+# select, zsh's glob qualifiers), OPTARG and OPTIND (getopts), MAPFILE (mapfile), COPROC, the
+# window size, completion, readline and zsh's own ZSH_* and function-trace names.
+re_special='(RANDOM|SRANDOM|SECONDS|EPOCHSECONDS|EPOCHREALTIME|LINENO|BASHPID|PPID|UID|EUID|GID|EGID|USERNAME|GROUPS|HISTCMD|SHLVL|BASH_[A-Z0-9_]*|BASHOPTS|SHELLOPTS|FUNCNAME|DIRSTACK|PIPESTATUS|_|HOME|PWD|OLDPWD|IFS|TMPDIR|ERRNO|TTYIDLE|argv|ARGC|status|pipestatus|path|cdpath|fpath|manpath|psvar|mailpath|MATCH|MBEGIN|MEND|match|mbegin|mend|REPLY|reply|OPTARG|OPTIND|OPTERR|MAPFILE|COPROC|COLUMNS|LINES|COMP_[A-Z0-9_]*|COMPREPLY|READLINE_[A-Z0-9_]*|ZSH_[A-Z0-9_]*|TRY_BLOCK_ERROR|TRY_BLOCK_INTERRUPT|funcstack|functrace|funcfiletrace|funcsourcetrace|zsh_eval_context|dirstack|signals|epochtime)'
 record_vars() {
   local term=$1 d=$2 nr=$3 w v mode=straight; shift 3
   [[ $d == 0 && $cursub == 0 && $nr == 0 && "$term" =~ ^(\;|nl|\&\&|end)$ ]] || return 0
@@ -3744,6 +3861,8 @@ analyze_simple() {
       [[ $c == cd ]] || plain=no
       calm=yes cd_moved="$c${a[*]:+ ${a[*]}}" cd_count=$((cd_count + 1))
       if [[ $sawp == yes && $sawl == yes ]]; then lost="$c ${a[*]:0:j}"
+      # A bare cd goes to $HOME, which the command may set (#645).
+      elif ((j == n)) && [[ $c == cd && "$vars_moved" == *" HOME "* ]]; then lost=cd why="the command sets HOME"
       elif ((j == n)); then [[ $c == cd ]] || lost=pushd
       # zsh's `cd OLD NEW` replaces OLD by NEW in $PWD (#385); bash refuses two operands.
       elif ((n - j > 1)); then lost="$c ${a[*]:j}" why="zsh replaces the first operand by the second in the directory's name"

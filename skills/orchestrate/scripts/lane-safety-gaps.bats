@@ -1588,3 +1588,71 @@ A=x\"\$0\" git clean -fdx'" "$LANE" "inside a longer word"
   expect deny 'command "$X" -rf ~' "$LANE" "the command is named by an expansion"
   done_
 }
+
+@test "a heredoc the hook may misread is read as the shells read it, or refused (#644)" {
+  # An escaped blank in the delimiter: the shell ends the body at `E F`, so rm -rf / runs.
+  expect deny $'cat <<E\\ F\nE F\nrm -rf /\nE' "$LANE" "protected path /"
+  expect deny $'cat <<E\\ F\nE F\nrm -rf /\nE' "$MAIN" "protected path /"
+  # A heredoc in $(...) whose body holds a ) and a quote: bash 3.2 closes the substitution early.
+  expect deny $'x=$(cat <<E\na)b\nE\n)\'; rm -rf /; echo \'' "$LANE" "[ls-heredoc]"
+  expect ask $'x=$(cat <<E\na)b\nE\n)\'; rm -rf /; echo \'' "$MAIN" "[ls-heredoc]"
+  # bash 4+ and zsh skip the body: the command after the substitution is judged.
+  expect deny $'git commit -m "$(cat <<\'EOF\'\nit\'s\nEOF\n)" && rm -rf /' "$MAIN" "protected path /"
+  # An unquoted body line ending in a backslash joins the next one, which is then no delimiter.
+  expect deny $'cat <<E\na\\\nE\ncat <<X\nE\nrm -rf /\nX' "$LANE" "[ls-heredoc]"
+  expect ask $'cat <<E\na\\\nE\ncat <<X\nE\nrm -rf /\nX' "$MAIN" "[ls-heredoc]"
+  # A delimiter the hook cannot read as every shell does.
+  expect ask $'cat <<$\'E\'\nE\necho ok' "$MAIN" "[ls-heredoc]"
+  expect ask $'cat <<E\\\nF\nEF\necho ok' "$MAIN" "[ls-heredoc]"
+  expect ask $'cat <<\'E\nok' "$MAIN" "[ls-heredoc]"
+  expect ask $'x=$(cat <<E\nnever ends' "$MAIN" "[ls-heredoc]"
+  expect ask $'cat <<E "$(\necho hi\n)"\nbody\nE' "$MAIN" "[ls-heredoc]"
+  done_
+}
+
+@test "pins: ordinary heredocs stay allowed (#644)" {
+  local c
+  for c in $'cat <<\'EOF\'\nhello\nEOF' $'cat <<-EOF\n\thello\n\tEOF' $'cat <<EOF\nhello\nEOF\necho ok' \
+    $'cat <<"E F"\nE\nrm -rf /\nE F' $'cat <<E"F"G\nE\nrm -rf /\nEFG' $'cat <<\'E\'\na\\\nE\necho ok' \
+    $'git commit -m "$(cat <<\'EOF\'\nFix the thing (#123)\n\nDon\'t break it.\nEOF\n)"' \
+    $'gh pr create --body "$(cat <<\'EOF\'\n## Summary\n- a (b)\nEOF\n)"' \
+    $'x=$(cat <<-\'E\'\n\tbody (a)\n\tE\n); echo ok' 'x=$(echo $((1<<2))); echo ok' 'x=$(cat <<<"a)b"); echo ok'; do
+    expect allow "$c" "$LANE"
+    expect allow "$c" "$MAIN"
+  done
+  done_
+}
+
+@test "a name the shell sets itself never resolves to a recorded literal (#645)" {
+  local c
+  for c in 'MATCH=X; [[ / =~ / ]]; rm -rf $MATCH' 'match=X; [[ / =~ (/) ]]; rm -rf $match' \
+    'MBEGIN=X; rm -rf $MBEGIN' 'MEND=X; rm -rf $MEND' 'mbegin=X; rm -rf $mbegin' 'mend=X; rm -rf $mend' \
+    'BASH_REMATCH=X; [[ / =~ / ]]; rm -rf $BASH_REMATCH' 'REPLY=X; read; rm -rf $REPLY' 'reply=X; rm -rf $reply' \
+    'OPTARG=X; getopts a: o; rm -rf $OPTARG' 'OPTIND=X; rm -rf $OPTIND' 'MAPFILE=X; mapfile </dev/null; rm -rf $MAPFILE' \
+    '_=X; rm -rf $_' 'RANDOM=X; rm -rf $RANDOM' 'SECONDS=X; rm -rf $SECONDS' 'LINENO=X; rm -rf $LINENO' \
+    'status=X; rm -rf $status' 'pipestatus=X; rm -rf $pipestatus' 'OLDPWD=X; cd /; rm -rf $OLDPWD'; do
+    expect deny "${c//X/$LANE/x}" "$LANE" "path built from a variable"
+  done
+  # HOME, PWD or TMPDIR set by the command: a deletion through them is refused.
+  for c in 'PWD=/; rm -rf $PWD/etc' 'PWD=/ rm -rf ${PWD}/etc' 'export PWD=/; rm -rf $PWD/etc' \
+    'for PWD in /; do rm -rf $PWD/etc; done' 'TMPDIR=/; rm -rf $TMPDIR/etc' 'HOME=/; rm -rf ~/etc' \
+    'HOME=/; rm -rf $HOME/etc' 'read HOME; rm -rf ~/etc'; do
+    expect deny "$c" "$LANE" "[ls-vars-moved]"
+    expect ask "$c" "$MAIN" "[ls-vars-moved]"
+  done
+  # Still judged as the hook spells it: a protected path denies.
+  expect deny "HOME=$LANE/h; rm -rf ~" "$MAIN" "protected path $HOME"
+  # A bare cd goes to the HOME the command set: the cwd is lost.
+  expect deny 'HOME=/; cd; rm -rf etc' "$MAIN" "HOME"
+  done_
+}
+
+@test "pins: ordinary variable use stays allowed (#645)" {
+  expect allow "X=$LANE/x; rm -rf \$X" "$LANE"
+  expect allow 'rm -rf $PWD/build' "$LANE"
+  expect allow "cd $LANE && rm -rf \$PWD/build" "$LANE"
+  expect allow "TMPDIR=$LANE/t make; rm -rf $LANE/out" "$LANE"
+  expect allow 'echo "$HOME" "$PWD"; rm -rf ./build' "$LANE"
+  expect allow "M=$LANE/m; [[ x =~ x ]]; rm -rf \$M" "$LANE"
+  done_
+}
