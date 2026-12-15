@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Ask the waaagh-bot App broker (the app-broker.yml workflow in the target repository, #268) to act
+# Ask the App broker (the app-broker.yml workflow in the target repository, #268; the App is
+# tinkworks-bot on tinkworks, waaagh-bot elsewhere) to act
 # as the App: post the `orchestrate/review` commit status on a PR's head, or merge the PR at that
 # head once the App's own status there is success, re-run a failed workflow run, or start a
 # workflow_dispatch workflow on a work/* branch or main (#659). For cloud

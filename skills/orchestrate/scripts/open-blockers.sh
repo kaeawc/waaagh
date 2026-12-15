@@ -87,7 +87,7 @@ for n in "${issues[@]}"; do
     fi
     texts=$(jq -c --argjson t "$texts" --arg owner "${repo%%/*}" --arg app "$blocker_app" \
       '$t + [.[]? | select((.user.login // "" | ascii_downcase) as $a
-        | $a == ($owner | ascii_downcase) or $a == $app) | .body // ""]' <<<"$comments")
+        | $a == ($owner | ascii_downcase) or $a == ($app | ascii_downcase)) | .body // ""]' <<<"$comments")
   fi
   # Body and comment references not already answered by the dependency list.
   refs=$(jq -r --arg repo "$repo" --argjson self "$n" '

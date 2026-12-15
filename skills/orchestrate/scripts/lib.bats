@@ -253,3 +253,9 @@ dbranch() { (set -o pipefail; source "$SCRIPTS/_lib.sh" && orch_default_branch "
   [ "$(login tinkworks-fork/waaagh)" = 'waaagh-bot[bot]' ]
   [ "$(ORCHESTRATE_APP_LOGIN='other[bot]'; export ORCHESTRATE_APP_LOGIN; source "$SCRIPTS/_lib.sh"; orch_app_login_into v tinkworks/waaagh; echo "$v")" = 'other[bot]' ]
 }
+
+@test "orch_app_login_into: an empty or missing repository, or one without a slash, is waaagh-bot[bot] and no error under set -u" {
+  run bash -euo pipefail -c 'unset ORCHESTRATE_APP_LOGIN; source "$1/_lib.sh"; orch_app_login_into a ""; orch_app_login_into b noslash; orch_app_login_into c; echo "$a $b $c"' _ "$SCRIPTS"
+  [ "$status" -eq 0 ]
+  [ "$output" = 'waaagh-bot[bot] waaagh-bot[bot] waaagh-bot[bot]' ]
+}
