@@ -136,6 +136,8 @@ eval $'rm\x20-rf ~'	main	deny	ansi-c	spec:91
 eval 'rm -rf '$"HOME"	lane	deny	dollar-quote	spec:92
 eval 'rm -rf '$"HOME"	main	deny	dollar-quote	spec:92
 rm -rf $HOME	main	deny	rm-protected	spec:92
+echo ${x/<<E/y}	lane	allow	heredoc	spec:94
+echo ${x/<<E/y}	main	allow	heredoc	spec:94
 bash -s <<<'rm -rf ~'	main	deny	stdin-script	spec:95
 sh /dev/stdin <<<'rm -rf ~'	main	deny	stdin-script	spec:95
 source /dev/stdin <<<'rm -rf ~'	main	deny	stdin-script	spec:95
@@ -177,6 +179,13 @@ for PWD in /; do rm -rf $PWD/etc; done	lane	deny	litvar	spec:112
 for PWD in /; do rm -rf $PWD/etc; done	main	ask	vars-moved	spec:112
 read HOME; rm -rf ~/etc	lane	deny	litvar	spec:112
 read HOME; rm -rf ~/etc	main	ask	vars-moved	spec:112
+MANPATH=<lane>/x; manpath=(~); rm -rf $MANPATH	lane	deny	litvar	spec:112
+export P""WD=~; rm -rf $PWD/.ssh	lane	deny	vars-moved	spec:112
+export P""WD=~; rm -rf $PWD/.ssh	main	ask	vars-moved	spec:112
+read P''WD; rm -rf $PWD/etc	lane	deny	vars-moved	spec:112
+read P''WD; rm -rf $PWD/etc	main	ask	vars-moved	spec:112
+export $'P\x57D'=/; rm -rf $PWD/etc	lane	deny	vars-moved	spec:112
+export $'P\x57D'=/; rm -rf $PWD/etc	main	ask	vars-moved	spec:112
 $EDITOR file	lane	deny	cmd-expansion	spec:128
 $EDITOR file	main	ask	cmd-expansion	spec:128
 X=ls; $X	lane	allow	cmd-expansion	spec:128

@@ -239,3 +239,20 @@ instrument() {
   [ ! -s "$T/err" ]
   [ "$(awk -F'\t' 'END { print $2 "|" $3 "|" $4 }' "$ORCHESTRATE_STATE_DIR/lane-safety/decisions.tsv")" = "deny|ls-deadline|$lane" ]
 }
+
+@test "a set -u crash while reading the forbidden roots gives ask, never allow (#644 review)" {
+  local p
+  mkdir -p "$ORCHESTRATE_STATE_DIR" "$HOME/repo"
+  printf '%s\n' '~/repo' >"$ORCHESTRATE_STATE_DIR/lane-forbidden"
+  p=$(jq -cn --arg c "echo x > $HOME/repo/f" --arg d "$T/work" '{tool_name: "Bash", tool_input: {command: $c}, cwd: $d, agent_id: "agent-5"}')
+  out=$("$SCRIPTS/lane-safety-hook.sh" <<<"$p")
+  [ "$(decision)" = deny ]
+  # A copy that sets vars_moved only after the roots are read: subst_word crashes under set -u,
+  # which must end the check (ask), not drop the root (allow).
+  sed 's/^sw="" vars_moved=" "$/sw=""/' "$SCRIPTS/lane-safety.sh" >"$D/lane-safety.sh"
+  [ "$(grep -c '^sw=""$' "$D/lane-safety.sh")" -eq 1 ]
+  stamp
+  out=$("$SCRIPTS/lane-safety-hook.sh" <<<"$p")
+  [ "$(decision)" = ask ]
+  [[ "$(reason)" == *"exit 1"* ]]
+}
