@@ -8,6 +8,7 @@
 #        cargo-seed.sh classify [--file LOG]
 #        cargo-seed.sh quarantine --dir WORKSPACE [--repo NAME] [--reason TEXT]
 #        cargo-seed.sh sweep [--dir WORKTREE]... [--older-than-hours N] [--incremental-cap-mb N] [--apply]
+#        cargo-seed.sh recover --dir WORKSPACE [--repo NAME] -- CMD...
 # Why not a shared CARGO_TARGET_DIR: cargo serializes on the dir lock, workspace crates of different
 # trees share a unit hash, and path-embedded outputs leak between trees. Why deps only: cargo judges
 # a workspace (path) crate fresh by mtime, so a cloned target newer than the lane's sources marks an
@@ -28,7 +29,7 @@
 #              entries of every path crate (`cargo metadata` packages with no source: each workspace
 #              member, and a path dependency outside the workspace) are removed from those,
 #              .done is written and the dir is renamed into place. A key that has a .done is reused,
-#              not rebuilt. After it, keys past --keep (default 2, newest .done kept) and the tmp
+#              not rebuilt, and its .done touched, so the prune counts it as new. After it, keys past --keep (default 2, newest .done kept) and the tmp
 #              dirs of dead runs are removed. Run it nightly and when Cargo.lock or the toolchain
 #              changes: the key changes with them.
 #   seed       when ORCHESTRATE_CARGO_SEED=1 (else one off row), seeds each cargo workspace of
@@ -45,12 +46,22 @@
 #              add), nospace (prune incremental) and lock (report the holder) are not. Retry once
 #              after the narrow fix; never retry an ordinary compile error.
 #   quarantine only when the narrow fix also failed: renames WORKSPACE/target to
-#              target.quarantine-<epoch>, records it in <state root>/cargo-seed/events.tsv, and seeds
-#              the workspace again when seeding is on; the caller retries once.
+#              target.quarantine-<epoch>, records it in <state root>/cargo-seed/events.tsv, adds
+#              target.quarantine-*/ to the checkout's info/exclude (so the tree stays clean and
+#              `git add -A` never takes it), and seeds the workspace again when seeding is on; the
+#              caller retries once.
+#   recover    the gate wiring of classify and quarantine: runs CMD (a gate's cargo command, e.g.
+#              `gate-slot.sh -- cargo test`) in WORKSPACE. When it fails with a corruption signature,
+#              applies the narrow fix (cargo clean -p the crate, or deletes the incremental or doc
+#              dirs) and runs CMD once more; when that also fails with a corruption signature,
+#              quarantines target/ (above) and runs CMD a last time. An ordinary failure or a known
+#              signature that is not corruption is never retried. Each step is a row on stderr;
+#              CMD's output passes through on stdout, its stderr merged in. Exit: CMD's last code.
 #   sweep      lists, and with --apply removes, each workspace's quarantined targets older than N
 #              hours (default 24) that no process works inside (spectra, proc_cwds; when it cannot
 #              answer nothing is removed), and target/*/incremental dirs over the cap (default
-#              $ORCHESTRATE_CARGO_INCREMENTAL_CAP_MB or 3072). Then a budget row: the size of the
+#              $ORCHESTRATE_CARGO_INCREMENTAL_CAP_MB or 3072) when no process works inside that
+#              workspace (a running cargo would lose its incremental dir mid-build). Then a budget row: the size of the
 #              targets (du; clones share blocks, so this overstates) and the free space df reports.
 # Workspaces: ORCHESTRATE_CARGO_WORKSPACES (space-separated paths from the checkout's top), else every
 # tracked Cargo.toml with a [workspace] table, and the top's Cargo.toml.
@@ -71,9 +82,9 @@ row() { printf 'cargo-seed\t%s\t%s\t%s\n' "$1" "$2" "${3:-}"; }
 cmd=""
 case "${1:-}" in
   -h | --help) orch_usage; exit 0 ;;
-  key | baseline | seed | classify | quarantine | sweep) cmd=$1; shift ;;
-  "") die "usage: cargo-seed.sh key|baseline|seed|classify|quarantine|sweep [options]" ;;
-  *) die "unknown command: $1 (key|baseline|seed|classify|quarantine|sweep)" ;;
+  key | baseline | seed | classify | quarantine | sweep | recover) cmd=$1; shift ;;
+  "") die "usage: cargo-seed.sh key|baseline|seed|classify|quarantine|sweep|recover [options]" ;;
+  *) die "unknown command: $1 (key|baseline|seed|classify|quarantine|sweep|recover)" ;;
 esac
 
 dirs=() repo="" keep=2 file="" reason="" hours=24 cap_mb=${ORCHESTRATE_CARGO_INCREMENTAL_CAP_MB:-3072} apply=no
@@ -101,9 +112,10 @@ done
 [[ "$keep" =~ ^[1-9][0-9]*$ ]] || die "--keep needs a positive number"
 [[ "$hours" =~ ^[0-9]+$ ]] || die "--older-than-hours needs a number"
 [[ "$cap_mb" =~ ^[0-9]+$ ]] || die "--incremental-cap-mb needs a number"
-((${#build_cmd[@]} == 0)) || [[ "$cmd" == baseline ]] || die "only baseline takes a command after --"
+((${#build_cmd[@]} == 0)) || [[ "$cmd" == baseline || "$cmd" == recover ]] || die "only baseline and recover take a command after --"
 ((${#dirs[@]} <= 1)) || [[ "$cmd" == sweep ]] || die "only sweep takes more than one --dir"
 [[ "$cmd" != quarantine || ${#dirs[@]} -eq 1 ]] || die "quarantine needs --dir WORKSPACE"
+[[ "$cmd" != recover || ${#build_cmd[@]} -gt 0 ]] || die "recover needs -- CMD..."
 ((${#dirs[@]})) || dirs=(.)
 
 sha() { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi | cut -c1-12; }
@@ -186,7 +198,8 @@ clone() {
 strip_target() {
   local t=$1 p e b re="" n
   while IFS= read -r n; do
-    [[ "$n" =~ ^[A-Za-z0-9_-]+$ ]] || continue
+    [[ "$n" =~ ^[A-Za-z0-9_.-]+$ ]] || continue
+    n=${n//./[.]}
     re+="|$n|${n//-/_}"
   done <"$2"
   re="^(lib)?(${re#|})-[0-9a-f]{16}([.].*)?$"
@@ -247,6 +260,59 @@ seed_ws() {
   row seeded "$ws" "$PICKED_HOW ${src##*/}"
 }
 
+# quarantine_ws WS REASON: rename WS/target to target.quarantine-<epoch>, record it, keep it out of
+# git, reseed when seeding is on; prints the rows; returns 1 when there was nothing to rename or a
+# step failed.
+quarantine_ws() {
+  local ws=$1 why=$2 now q events excl top
+  [[ -d "$ws/target" ]] || { row skip "$ws" "no target/ to quarantine"; return 1; }
+  now=$(orch_now)
+  q=$ws/target.quarantine-$now
+  [[ ! -e "$q" ]] || q=$q-$$
+  mv "$ws/target" "$q" || { row failed "$ws" "could not rename target/"; return 1; }
+  events=$(orch_state_root)/cargo-seed/events.tsv
+  mkdir -p "${events%/*}"
+  printf '%s\tquarantine\t%s\t%s\t%s\n' "$(orch_iso "$now")" "$ws" "$q" "$why" >>"$events"
+  # A quarantined target is not matched by the usual target/ ignore rule: without this it shows
+  # as untracked (git add -A would take it, and the next seed would see a changed tree).
+  if excl=$(git -C "$ws" rev-parse --path-format=absolute --git-path info/exclude 2>/dev/null) && [[ -n "$excl" ]]; then
+    if ! grep -qxF 'target.quarantine-*/' "$excl" 2>/dev/null; then
+      mkdir -p "${excl%/*}" && printf '%s\n' 'target.quarantine-*/' >>"$excl" || true
+    fi
+  fi
+  row quarantined "$q" "$why"
+  if [[ "${ORCHESTRATE_CARGO_SEED:-}" == 1 ]]; then
+    top=$(top_of "$ws") || top=$ws
+    seed_ws "$ws" "$top" "$(repo_name "$top")" || return 1
+  fi
+}
+
+# narrow_fix WS SIG LOG: the narrowest fix for a corruption signature; prints its row on stderr;
+# returns 1 when there is none to apply (the crate cannot be named), so the caller quarantines.
+narrow_fix() {
+  local ws=$1 sig=$2 log=$3 crate d n=0
+  case "$sig" in
+    e0460 | e0786)
+      crate=$(grep -Eo 'crate `[^`]+`' "$log" | head -n 1 | sed -E 's/.*`([^`]+)`/\1/' || true)
+      [[ -n "$crate" ]] || { row "no-fix" "$ws" "$sig names no crate" >&2; return 1; }
+      if (cd "$ws" && cargo clean -p "$crate") >&2; then row fixed "$ws" "$sig: cargo clean -p $crate" >&2; return 0; fi
+      row "no-fix" "$ws" "$sig: cargo clean -p $crate failed" >&2; return 1 ;;
+    ice-incremental)
+      for d in "$ws"/target/*/incremental "$ws"/target/*/*/incremental; do
+        [[ -d "$d" ]] || continue
+        rm -rf "$d"; n=$((n + 1))
+      done
+      row fixed "$ws" "$sig: deleted $n incremental dir(s)" >&2 ;;
+    rustdoc)
+      for d in "$ws"/target/doc "$ws"/target/*/doc; do
+        [[ -d "$d" ]] || continue
+        rm -rf "$d"; n=$((n + 1))
+      done
+      row fixed "$ws" "$sig: deleted $n doc dir(s)" >&2 ;;
+    *) row "no-fix" "$ws" "$sig has no narrow fix" >&2; return 1 ;;
+  esac
+}
+
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
@@ -275,7 +341,7 @@ case "$cmd" in
       parent=$(baseline_root)/$name/$(ws_name "$rel")
       key=$(ws_key "$ws" "$top") || { row failed "$ws" "no key: rustc did not answer"; rc=1; continue; }
       dest=$parent/$key
-      if [[ -f "$dest/.done" ]]; then row reused "$dest" "$key"
+      if [[ -f "$dest/.done" ]]; then touch "$dest/.done"; row reused "$dest" "$key"
       else
         mkdir -p "$parent"
         tmp=$dest.tmp-$$
@@ -357,19 +423,44 @@ case "$cmd" in
 
   quarantine)
     ws=$(cd "${dirs[0]}" 2>/dev/null && pwd -P) || die "no such directory: ${dirs[0]}"
-    [[ -d "$ws/target" ]] || { row skip "$ws" "no target/ to quarantine"; exit 1; }
-    now=$(orch_now)
-    q=$ws/target.quarantine-$now
-    [[ ! -e "$q" ]] || q=$q-$$
-    mv "$ws/target" "$q" || { row failed "$ws" "could not rename target/"; exit 1; }
-    events=$(orch_state_root)/cargo-seed/events.tsv
-    mkdir -p "${events%/*}"
-    printf '%s\tquarantine\t%s\t%s\t%s\n' "$(orch_iso "$now")" "$ws" "$q" "${reason:-corruption after the narrow fix}" >>"$events"
-    row quarantined "$q" "${reason:-corruption after the narrow fix}"
-    if [[ "${ORCHESTRATE_CARGO_SEED:-}" == 1 ]]; then
-      top=$(top_of "$ws") || top=$ws
-      seed_ws "$ws" "$top" "$(repo_name "$top")" || exit 1
+    quarantine_ws "$ws" "${reason:-corruption after the narrow fix}" || exit 1
+    ;;
+
+  recover)
+    ws=$(cd "${dirs[0]}" 2>/dev/null && pwd -P) || die "no such directory: ${dirs[0]}"
+    # attempt: run CMD in WORKSPACE, its output (stderr merged) passing through and kept for classify.
+    attempt() {
+      local rc
+      (cd "$ws" && "${build_cmd[@]}") 2>&1 | tee "$work/log"
+      rc=${PIPESTATUS[0]}
+      return "$rc"
+    }
+    # corrupt: sets SIG and FIX from classify of the last log; returns 0 for a corruption signature.
+    SIG="" FIX=""
+    corrupt() {
+      local line c=0
+      line=$("$here/cargo-seed.sh" classify --file "$work/log") || c=$?
+      SIG=${line%%$'\t'*} FIX=${line##*$'\t'}
+      return "$c"
+    }
+    rc=0
+    attempt || rc=$?
+    ((rc != 0)) || exit 0
+    if ! corrupt; then row "no-retry" "$ws" "exit $rc, $SIG: $FIX" >&2; exit "$rc"; fi
+    row corruption "$ws" "exit $rc, $SIG: $FIX" >&2
+    first=$SIG
+    if narrow_fix "$ws" "$SIG" "$work/log"; then
+      rc=0
+      attempt || rc=$?
+      if ((rc == 0)); then row recovered "$ws" "after the narrow fix for $first" >&2; exit 0; fi
+      if ! corrupt; then row failed "$ws" "exit $rc after the narrow fix for $first, $SIG: never retried again" >&2; exit "$rc"; fi
     fi
+    quarantine_ws "$ws" "$first, the narrow fix did not hold" >&2 || exit "$rc"
+    rc=0
+    attempt || rc=$?
+    if ((rc == 0)); then row recovered "$ws" "after quarantine for $first" >&2
+    else row failed "$ws" "exit $rc after quarantine for $first" >&2; fi
+    exit "$rc"
     ;;
 
   sweep)
@@ -390,10 +481,16 @@ case "$cmd" in
           else row remove "$q" "quarantined over ${hours}h ago"; fi
         done
         [[ -d "$ws/target" ]] || continue
+        busy=""
+        # A process inside a quarantined target does not use target/; any other one in the
+        # workspace may be a cargo build.
+        if ! inside=$(proc_cwds "$ws"); then busy="cannot check processes: spectra owner --under failed"
+        elif [[ -n "$(printf '%s\n' "$inside" | grep -v '/target[.]quarantine-' || true)" ]]; then busy="a process is working inside the workspace"; fi
         for inc in "$ws"/target/*/incremental "$ws"/target/*/*/incremental; do
           [[ -d "$inc" ]] || continue
           kb=$(du -sk "$inc" 2>/dev/null | cut -f1) || kb=0
           ((kb > cap_kb)) || continue
+          if [[ -n "$busy" ]]; then row keep "$inc" "$((kb / 1024)) MB over the ${cap_mb} MB cap, but $busy"; continue; fi
           if [[ "$apply" == yes ]]; then rm -rf "$inc"; row pruned "$inc" "$((kb / 1024)) MB over the ${cap_mb} MB cap"
           else row prune "$inc" "$((kb / 1024)) MB over the ${cap_mb} MB cap"; fi
         done

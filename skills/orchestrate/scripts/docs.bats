@@ -140,6 +140,16 @@ has() { grep -qF -- "$2" "$1" || { echo "missing in ${1#"$ROOT"/}: $2"; return 1
   ! grep -vE '#[0-9]+' "$BATS_TEST_TMPDIR/adopt" || { echo "an adopted item names no issue"; return 1; }
 }
 
+@test "hive-cloud-agent runs the launch checks: one issue, context pack, Snapshot hash (#459)" {
+  H="$ROOT/skills/hive-cloud-agent/SKILL.md"
+  has "$H" "hive-launch.sh\" one-issue --brief"
+  has "$H" "hive-launch.sh\" context-pack"
+  has "$H" "hive-launch.sh\" snapshot-check --repo"
+  has "$H" "hive-launch.sh\" snapshot-record --repo"
+  has "$H" "Never tell a worker to read a"
+  has "$ROOT/README.md" "| \`hive-launch.sh\` |"
+}
+
 @test "one PR shepherd pass replaces hand-written merge, watch and review loops (#454)" {
   has "$SKILL" "\`roles/pr-shepherd.md\`"
   has "$ROLES/pr-shepherd.md" "the moment the"

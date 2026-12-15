@@ -1,0 +1,162 @@
+# Code spans of skills/orchestrate/lane-safety.md that are no example with a verdict (#640): a
+# command name or fragment (`rm -r`, `find -exec`), a placeholder form (`kill $(cat PIDFILE)`,
+# `rm -r START/*`), a fixture (`hm -> $HOME`) or a path. One span per line, spelled as the doc
+# spells it (a line break inside a span is one blank, `\|` is `|`). dev/lane-safety-spec.sh fails
+# on a span that is neither here nor in a spec row of testdata/lane-safety/corpus.tsv, so a new
+# example in the doc needs a row, or a line here saying it is none.
+git worktree remove
+avdmanager delete avd -n <name>
+xcrun simctl delete <udid>
+rm -rf
+application "Simulator"
+xcrun simctl
+sed -i
+& true
+>/dev/null 2>&1
+simctl delete
+avdmanager delete
+2>&1 | tail -1
+kill $(cat <pidfile>) 2>/dev/null
+adb -s <your serial> emu kill
+xcrun simctl shutdown <your udid>
+kill -0 PID
+rm [-rf] PATH... 2>/dev/null
+bash -c
+sh -c
+zsh -c
+find -exec
+function f { BODY; }
+function f() { BODY; }
+f() { BODY; }
+fish -c
+rm -r
+find -delete
+rm -r START/*
+hm -> $HOME
+find -P START -type l
+rm -r LINK/*
+<lane>/t -> /tmp/d
+/tmp/d/h -> $HOME
+busybox ln
+toybox ln
+cp -s
+cp -l
+'out/a (1).txt'
+simctl shutdown/erase/delete all
+perl -i
+dd of=
+install -m/-o/-g
+install -B/-D/-f/-h/-l/-M/-N/-T
+rsync -t
+install -d
+install -D -t DIR
+install -Dt DIR
+rsync --remove-source-files
+install -B .bak
+cp --suf .bak
+find -exec ... env [-i] [-u NAME] [--] [VAR=x]... CMD
+find -exec cp
+env -S
+env -C
+find -exec ... sh -c SCRIPT [NAME ARG...]
+sh -c SCRIPT
+find -exec rm
+find -exec ... sh -c SCRIPT
+git clean
+nice -n N
+timeout -s
+sudo -u
+caffeinate -t
+stdbuf -i
+ionice -c
+arch -e
+sandbox-exec -n
+stdbuf --input
+ionice --class
+exec -a
+sudo -Eu x
+time -po f
+sudo -Ez x
+d/hm -> $HOME
+shred -u
+rsync --delete
+rm -r DEST/*
+rm -r DIR/*
+gitdir: PATH
+rm -r ROOT/*
+export GIT_WORK_TREE=X; git clean
+declare -x
+printf -v
+a\ {}
+bash -c "find $0 -delete"
+sh <<E
+eval "$(CMD ...)"
+eval `CMD`
+eval "$(CMD)"
+cd "$1"
+cd {}
+watch [OPTS] CMD...
+parallel [OPTS] CMD... ::: ARGS
+xargs sh -c
+xargs rm -rf
+{= =}
+fish -c S
+sh -c S
+git -c alias.NAME=VALUE ... NAME ARG...
+sh -c 'SCRIPT ARG...'
+git VALUE ARG...
+adb -s SERIAL emu kill
+simctl shutdown UDID
+rm PATH... 2>/dev/null
+kill $(cat PIDFILE) 2>/dev/null
+kill [-SIG] PID...
+ps -p
+rm -r "$VAR"
+export VAR=…
+cd X && make; VAR=/abs
+printf '%s'
+set -A
+[[ 1 -eq $N ]]
+declare "$n=/"
+printf -v "$n"
+print -v
+declare -n
+[[ -v X[$N] ]]
+print -f
+cd DIR
+branch -d/-m/-c/-f
+worktree remove/move
+lane safety (lane-safety.md; a subagent has no one to ask, so this is denied):
+direnv exec DIR CMD
+mise|rtx [global options] exec|x … -- CMD
+eval "$(direnv|mise exec …)"
+command -v
+chmod/chown -R
+lane-claim.sh add
+cd -P
+<lane>/[h]x/l -> $HOME
+"onFailure": "block"
+ln -tDIR
+ln -sfTtDIR
+hash -d
+pushd DIR
+cd -
+cd ±N
+cd DIR || exit
+cd OLD NEW
+cd <worktree>
+cp <checkout>/android/local.properties <linked worktree>/android/
+<state root>/lane-forbidden
+git fetch
+git worktree add
+git -C <own checkout> status --short
+git -C <own checkout> diff -- <files> > <state dir>/stray-<lane>.patch
+git -C <lane worktree> apply
+git -C <own checkout> restore -- <files>
+<state root>/lane-safety-canary/
+@233 xargs rm
+git config alias.x ...
+X=lit; CMD "$X"
+CMD lit
+shfmt --to-json
+<state root>/lane-safety/decisions.tsv

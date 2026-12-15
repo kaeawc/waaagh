@@ -1,0 +1,12 @@
+load("//bazel:crate.bzl", "waaagh_library")
+
+exports_files(["Cargo.toml"])
+
+waaagh_library(
+    name = "waaagh-db",
+    compile_data = glob(["migrations/*.sql"]),
+    deps = [
+        "//crates/waaagh-core",
+        "//crates/waaagh-tls",
+    ],
+)

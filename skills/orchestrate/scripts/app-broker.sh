@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Ask the waaagh-bot App broker (the app-broker.yml workflow in the target repository, #268) to act
+# Ask the App broker (the app-broker.yml workflow in the target repository, #268; the App is
+# tinkworks-bot on tinkworks, waaagh-bot elsewhere) to act
 # as the App: post the `orchestrate/review` commit status on a PR's head, or merge the PR at that
 # head once the App's own status there is success, re-run a failed workflow run, or start a
 # workflow_dispatch workflow on a work/* branch or main (#659). For cloud
@@ -30,11 +31,11 @@
 #           `<status> <conclusion|-> run=<id> head=<sha> at <created_at> <url>`, or `absent`
 #   check   print the newest orchestrate/review on SHA: `<state> by <login> at <time>`, or `absent`
 #   workflow print the app-broker.yml a target repository commits as .github/workflows/app-broker.yml:
-#           templates/app-broker.yml with the kaeawc/waaagh actions/app-broker action pinned to the
+#           templates/app-broker.yml with the tinkworks/waaagh actions/app-broker action pinned to the
 #           commit REF resolves to, or to --sha as given. REF defaults to the newest release tag
 #           (vX.Y.Z, cut by release-tag.yml when the action changes), so the pin reads
 #           `@<sha> # vX.Y.Z` and the repository's Dependabot (github-actions) bumps it; main until
-#           the first release. WAAAGH_REPO overrides kaeawc/waaagh (a fork).
+#           the first release. WAAAGH_REPO overrides tinkworks/waaagh (a fork).
 # The request is a `repository_dispatch` event (type app-broker, the request in client_payload),
 # which needs only Contents write: a Claude Code cloud session has that, but not the Actions write a
 # workflow_dispatch needs. It runs app-broker.yml from the default branch; only the actors in the
@@ -72,7 +73,7 @@ while (($#)); do
 done
 bad() { echo "app-broker.sh: $1" >&2; exit 2; }
 if [[ "$op" == workflow ]]; then
-  src=${WAAAGH_REPO:-kaeawc/waaagh}
+  src=${WAAAGH_REPO:-tinkworks/waaagh}
   [[ "$src" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || bad "WAAAGH_REPO must be OWNER/REPO"
   [[ -z "$sha" || -z "$ref" ]] || bad "workflow takes --ref or --sha, not both"
   if [[ -z "$sha" && -z "$ref" ]]; then
@@ -90,7 +91,7 @@ if [[ "$op" == workflow ]]; then
       { echo "app-broker.sh: cannot resolve $src@$ref" >&2; exit 3; }
   fi
   [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || bad "--sha needs a full 40-character commit SHA"
-  sed -e "s|kaeawc/waaagh/actions/app-broker@__WAAAGH_SHA__ # __WAAAGH_REF__|$src/actions/app-broker@$sha # ${ref:-pinned}|" \
+  sed -e "s|tinkworks/waaagh/actions/app-broker@__WAAAGH_SHA__ # __WAAAGH_REF__|$src/actions/app-broker@$sha # ${ref:-pinned}|" \
     "$here/../templates/app-broker.yml"
   exit 0
 fi

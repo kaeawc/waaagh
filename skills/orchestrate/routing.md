@@ -52,7 +52,7 @@ rate limit.
   types this host can serve (`--route needs-local:android-emulator`).
 - **Blocked issues are dropped before ranking.** `--drop-blocked` runs `open-blockers.sh` (native
   `blocked by` links plus "Blocked by #N" lines in the body and in comments by the owner or
-  waaagh-bot, each blocker's state looked up) and ranks a routable blocker in the place of the
+  the repository's App (tinkworks-bot[bot] on tinkworks, else waaagh-bot[bot]), each blocker's state looked up) and ranks a routable blocker in the place of the
   issues it gates; a planner never ranks around it by reading other comments.
 - **Sweep before local lanes.** Device time is scarce, and many `needs-local:*` issues are already
   fixed on the default branch. Before the first local lane, and again about every 16 merges, run
@@ -73,6 +73,9 @@ rate limit.
 - **While traveling** no router runs: when the `cloud-ready` queue runs low, `travel-cycle.sh`
   hands worker-triage a capped batch of unrouted issues to route by these rules
   (`traveling-mode.md`, "Routing while traveling").
+- **External agent lanes** (a hosted coding agent steered through chat) take only `cloud-ready`
+  issues, through `external-lane.sh reserve`, and never one that depends on an unlanded upstream
+  change: that stays local or is held (`external-agents.md`).
 - **Across engines** (local lanes, Hive workers, cloud routines at once):
   `"$SCRIPTS/engine-route.sh" plan --free local=N,hive=M,cloud=K` prints one
   `assign #N <local|hive|cloud> <reason>` or `hold #N <reason>` line per open issue. It gives

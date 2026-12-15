@@ -21,7 +21,7 @@ setup() {
     >"$BATS_TEST_TMPDIR/fixture.json"
   cat >"$BATS_TEST_TMPDIR/bin/bashcov" <<STUB
 #!/usr/bin/env bash
-printf '%s\n' "\$@" >"$BATS_TEST_TMPDIR/argv"
+printf '%s\n' "\$@" >>"$BATS_TEST_TMPDIR/argv"
 mkdir -p coverage && cp "$BATS_TEST_TMPDIR/fixture.json" coverage/.resultset.json
 STUB
   chmod +x "$BATS_TEST_TMPDIR/bin/bashcov"
@@ -30,8 +30,9 @@ STUB
   cd "$BATS_TEST_TMPDIR"
 }
 
-# The suites bashcov was asked to run, by file name, one per line, in the order given.
-ran() { awk 'f && $0 !~ /^-j$|^[0-9]+$/ { sub(".*/", ""); print } $0 == "dev/test.sh" { f = 1 }' argv; }
+# The suites bashcov was asked to run, by file name, one per line, in the order given. The stub
+# appends its argv: a --shard run starts one bashcov per suite (#684).
+ran() { awk '/\.bats$/ { sub(".*/", ""); print }' argv; }
 
 @test "--shard deals the suites heaviest first to the lightest shard, by weights row or @test count" {
   # a10 b7 c5 d4 e3 into 2: a->1 (10), b->2 (7), c->2 (12), d->1 (14), e->2 (15).
@@ -40,18 +41,50 @@ ran() { awk 'f && $0 !~ /^-j$|^[0-9]+$/ { sub(".*/", ""); print } $0 == "dev/tes
   [ "$(ran | sort | tr '\n' ' ')" = "a.bats d.bats " ]
   [[ "$output" == *"--shard 1/2: 2 suite(s)"* ]]
   [ "$(sort "$R/coverage/subset.txt" | tr '\n' ' ')" = "skills/orchestrate/scripts/a.bats skills/orchestrate/scripts/d.bats " ]
+  rm argv
   run "$COV" --shard 2/2 -j 1
   [ "$status" -eq 0 ]
   [ "$(ran | sort | tr '\n' ' ')" = "b.bats c.bats e.bats " ]
 }
 
+@test "--shard runs each suite under a bashcov of its own and adds up their resultsets (#684)" {
+  mkdir -p tmp
+  export TMPDIR="$BATS_TEST_TMPDIR/tmp"
+  run "$COV" --shard 2/2
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  # Three suites (b, c, e), three bashcov runs, each given one suite.
+  [ "$(grep -c '^dev/test.sh$' argv)" -eq 3 ]
+  [ "$(awk '$0 == "dev/test.sh" { n++ } /\.bats$/ { b[n]++ } END { for (i = 1; i <= n; i++) if (b[i] != 1) bad = 1; print bad + 0 }' argv)" = 0 ]
+  # Each run wrote a.sh line 1 once: the merged resultset counts it three times.
+  [ "$(jq -c --arg k "$R/skills/orchestrate/scripts/a.sh" '.[] | .coverage[$k].lines' "$R/coverage/.resultset.json")" = "[3,null]" ]
+  [ "$(jq -r 'keys[]' "$R/coverage/.resultset.json")" = "dev/coverage.sh --shard 2/2" ]
+  # The per-suite resultsets were temporary: nothing is left in TMPDIR.
+  [ -z "$(ls -A tmp)" ]
+  # A failing suite fails the run, but the suites after it still run and count.
+  cat >"$BATS_TEST_TMPDIR/bin/bashcov" <<STUB
+#!/usr/bin/env bash
+printf '%s\n' "\$@" >>"$BATS_TEST_TMPDIR/argv"
+mkdir -p coverage && cp "$BATS_TEST_TMPDIR/fixture.json" coverage/.resultset.json
+[[ "\${*: -1}" != */c.bats ]]
+STUB
+  rm argv
+  run "$COV" --shard 2/2
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"a suite failed under coverage"* ]]
+  [ "$(grep -c '^dev/test.sh$' argv)" -eq 3 ]
+  [ "$(jq -c --arg k "$R/skills/orchestrate/scripts/a.sh" '.[] | .coverage[$k].lines' "$R/coverage/.resultset.json")" = "[3,null]" ]
+  [ -z "$(ls -A tmp)" ]
+}
+
 @test "--shard: every suite lands in exactly one shard, a new one included, the same way each time" {
   printf '@test "x" { :; }\n' >"$R/skills/orchestrate/scripts/new.bats"
   for k in 1 2 3; do
+    rm -f argv
     run "$COV" --shard "$k/3"
     [ "$status" -eq 0 ]
     ran >>all.txt
     ran >"once-$k.txt"
+    rm -f argv
     run "$COV" --shard "$k/3"
     [ "$(ran)" = "$(cat "once-$k.txt")" ] || { echo "shard $k changed between runs"; false; }
   done

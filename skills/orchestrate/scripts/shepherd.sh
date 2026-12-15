@@ -160,8 +160,9 @@ fi
 # --- per-PR facts ------------------------------------------------------------------------------
 # ledger_latest PR -> "verdict<TAB>head<TAB>iso" of the PR's newest ledger row (empty: none).
 ledger_latest() { awk -F'\t' -v p="$1" '$2 == p { l = $3 "\t" $4 "\t" $1 } END { if (l != "") print l }' "$tmp/ledger"; }
-# reviewed PR -> the head of the PR's newest review verdict recorded with a head (`-`: none).
-reviewed() { awk -F'\t' -v p="$1" '$2 == p && $3 ~ /^(ship|fix-first|rethink|incomplete)$/ && $4 != "-" { h = $4 } END { print (h == "" ? "-" : h) }' "$tmp/ledger"; }
+# reviewed PR -> the head of the PR's newest review verdict recorded with a head (`-`: none). A
+# fix-first whose note starts `red:` is pr-merge.sh --route-red's (#666): red CI, not a review.
+reviewed() { awk -F'\t' -v p="$1" '$2 == p && $3 ~ /^(ship|fix-first|rethink|incomplete)$/ && $4 != "-" && !($3 == "fix-first" && index($5, "red:") == 1) { h = $4 } END { print (h == "" ? "-" : h) }' "$tmp/ledger"; }
 # own_last PR EVENT... -> "event<TAB>head<TAB>note<TAB>iso" of the PR's newest own row of those events.
 own_last() {
   local p=$1; shift
@@ -174,7 +175,7 @@ review_running() {
   local r t
   r=$(awk -F'\t' -v p="$1" -v h="$2" '$2 == p && $3 == "reviewing" && $4 == h { t = $1 } END { print t }' "$tmp/own")
   [[ -n "$r" && ! "$r" < "$cutoff_review" ]] || return 0
-  t=$(awk -F'\t' -v p="$1" -v h="$2" -v t="$r" '$2 == p && $4 == h && $3 ~ /^(ship|fix-first|rethink|incomplete)$/ && $1 >= t { f = 1 } END { print f + 0 }' "$tmp/ledger")
+  t=$(awk -F'\t' -v p="$1" -v h="$2" -v t="$r" '$2 == p && $4 == h && $3 ~ /^(ship|fix-first|rethink|incomplete)$/ && !($3 == "fix-first" && index($5, "red:") == 1) && $1 >= t { f = 1 } END { print f + 0 }' "$tmp/ledger")
   [[ "$t" == 1 ]] || echo "$r"
 }
 self_merge=" ${ORCHESTRATE_SHEPHERD_SELF_MERGE:-hive} "

@@ -121,10 +121,11 @@ findings file each.
 | Local lane (subagent) | device, macOS/Xcode, measurement, fix passes needing a warm cache, merges | its report; you commit and push | a fresh lane (never a long resume) |
 | Hive worker (`hive-cloud-agent`, `manage-hive-worker`, `organize-hive-worker` skills) | Linux-able, code-only issues; it builds, opens the PR and may merge it on green | its PR, `hive_follow` digests, questions | `hive_message_session` |
 | Cloud routine | `cloud-ready` issues and repairs of their PRs (`roles/cloud-dispatch.md`) | PRs and issue comments only | a repair routine; it cannot be messaged |
+| External agent (a hosted coding agent steered through chat; `external-agents.md`) | `cloud-ready` overflow with no unlanded upstream dependency | its PR, under the owner's login | its conversation, from one hub conversation; lanes kept by `external-lane.sh` |
 
 Keep all three busy when the owner asks for throughput: an idle host with idle Hive slots is
 under-use. But issues are assigned to only one engine. Record which engine owns each issue in the
-state dir (`lanes.tsv`; cloud: `cloud-sessions.tsv`; Hive: `hive-watch.tsv`). Check every
+state dir (`lanes.tsv`, external agents included as `ext:<session>` rows; cloud: `cloud-sessions.tsv`; Hive: `hive-watch.tsv`). Check every
 engine's claims before dispatching, so that two engines never take the same issue or file.
 
 **Hive, as it actually behaves.**
@@ -183,7 +184,8 @@ engine's claims before dispatching, so that two engines never take the same issu
   host for a quiet-host measurement and is refused while any device claim is live; `status` lists
   every holder. `claim` prints a token; release with `--token` (or `--name` once the
   holder PID is dead). From a short-lived subshell use `--no-pid`. Dead or reused-PID holders are
-  reclaimable; `--state-dir`/`ORCHESTRATE_DEVICE_LOCK_DIR` work outside a repo. Never run
+  reclaimable; a `--host` claim is one file for the whole host (`<state root>/host-claim.lock`,
+  #626) unless `--state-dir`/`ORCHESTRATE_DEVICE_LOCK_DIR` names one shared dir. Never run
   concurrent whole-suite sweeps on one host.
 - **Device-call safety.** Every device call names its device explicitly or runs inside a held
   session: a sessionless call can auto-target the user's own device. Never read a device-listing
@@ -380,7 +382,8 @@ Everything a campaign must remember lives in one directory per repository:
 | `routes.tsv`, `route-actions.log` | you; `issue-route.sh` | the repo's route-label schema (optional); every route change and label created |
 | `briefs/`, `lane-rules.md` | you | filled role briefs; repository rules for every lane |
 | `learnings/` | `learning.sh` | one file per learning (rule, why, how to apply, date, source), `INDEX.md` (in `campaign.json` as `.learnings`), `history.log` of superseded rules (`learnings.md`) |
-| `lanes.tsv` | you | lanes: worktree, branch, issues, files, agent, status (last column; `done`, `merged`, `closed`, `abandoned` end a lane) |
+| `lanes.tsv` | you | lanes: worktree, branch, issues, files, agent, status (last column; `done`, `merged`, `closed`, `abandoned` end a lane); an external agent lane is keyed `ext:<session ID>` (`external-agents.md`) |
+| `external-dispatch.log` | `external-lane.sh` | one `epoch agent issues` line per external agent dispatch, for its hourly cap |
 | `cloud-sessions.tsv`, `hive-watch.tsv` | `cloud-dispatch.sh`; you | cloud dispatches (one row shape, from the script only); Hive workers we own, with `hive_follow`'s `after` and last activity |
 | `decisions.md`, `decisions.log` | you; `decision.sh` | owner-decision queue, one `- [ ] #N question — options — recommend: X — what it blocks` line each, `- [x]` once recorded on the issue; every recorded decision |
 | `verify/<batch>/` | verification | evidence and report per batch |
@@ -801,7 +804,10 @@ their wall caps, and lanes re-run them, which makes it worse.
 - **Finished worktrees** go through `"$SCRIPTS/wt-cleanup.sh"` (dry run; `--apply` to remove): only
   clean, idle, pushed, unlocked, unprotected worktrees nobody is working in, via `git worktree
   remove` without `--force`. A worktree that is any process's cwd is never removed; run it each
-  tick with `--pr-closed` and a worktree budget (`--max-count`, `--max-gb`).
+  tick with `--pr-closed` and a worktree budget (`--max-count`, `--max-gb`). In a Rust repository add
+  `--cargo` to sweep quarantined cargo targets and oversized `incremental/` dirs too, and run a
+  lane's cargo gates through `cargo-seed.sh recover` (host-load.md → Cargo targets seeded from a
+  main-branch baseline).
 - **Admission names the cause.** `"$SCRIPTS/host-load.sh"` admits a lane only below 1.5x the CPU
   count with 8 GB free, and lists the top processes by CPU and RSS with their worktrees. When
   Spotlight or `fseventsd` leads, shrink the worktree set and raise the owner action. Thresholds,

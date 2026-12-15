@@ -1,0 +1,936 @@
+//! End-to-end: real server on an ephemeral port, real client, real TLS. One test binary for the
+//! whole suite (each `tests/*.rs` file links its own binary, so they're kept together).
+#![expect(clippy::disallowed_methods, reason = "end-to-end tests drive the built binary and the scripts as child processes")]
+
+use serde_json::Value;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use waaagh_client::{ClientOptions, HttpClient};
+use waaagh_server::{AppState, Config, ServeOptions};
+
+struct Server {
+    addr: SocketAddr,
+    state: AppState,
+    stop: Option<oneshot::Sender<()>>,
+    task: tokio::task::JoinHandle<std::io::Result<()>>,
+}
+
+impl Server {
+    async fn start(tls: Option<Arc<waaagh_tls::rustls::ServerConfig>>) -> Server {
+        let state = AppState::new(Config::default());
+        Self::start_app(waaagh_server::router(state.clone()), state, tls).await
+    }
+
+    async fn start_app(app: axum::Router, state: AppState, tls: Option<Arc<waaagh_tls::rustls::ServerConfig>>) -> Server {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (stop, rx) = oneshot::channel::<()>();
+        let opts = ServeOptions { tls, shutdown_timeout: Duration::from_secs(2), ..Default::default() };
+        let task = tokio::spawn(waaagh_server::serve(listener, app, opts, async {
+            let _ = rx.await;
+        }));
+        Server { addr, state, stop: Some(stop), task }
+    }
+
+    fn url(&self, scheme: &str, path: &str) -> String {
+        format!("{scheme}://{}{path}", self.addr)
+    }
+
+    async fn shutdown(mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        let r = tokio::time::timeout(Duration::from_secs(5), self.task).await;
+        assert!(matches!(r, Ok(Ok(Ok(())))), "server shut down cleanly: {r:?}");
+    }
+}
+
+fn client(opts: ClientOptions) -> HttpClient {
+    HttpClient::new(opts).expect("client")
+}
+
+fn tls_pair() -> (Arc<waaagh_tls::rustls::ServerConfig>, waaagh_tls::ClientOptions) {
+    let ss = waaagh_tls::self_signed(&["localhost".into(), "127.0.0.1".into()]).expect("cert");
+    let server = waaagh_tls::server_config(ss.identity.clone(), &[waaagh_tls::ALPN_H2, waaagh_tls::ALPN_HTTP11]).expect("server cfg");
+    let client = waaagh_tls::ClientOptions { trust: waaagh_tls::Trust::Custom(ss.identity.certs), ..Default::default() };
+    (server, client)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stranger_reaches_the_page_and_the_health_check_only() {
+    let srv = Server::start(None).await;
+    let h1 = client(ClientOptions::default());
+
+    let page = h1.get(&srv.url("http", "/")).await.expect("the page");
+    assert_eq!(page.status, 200);
+    assert!(page.text().contains("<h1>waaagh</h1>"));
+    let header = |name: &str| page.headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned();
+    assert_eq!((header("content-type").as_str(), header("x-frame-options").as_str()), ("text/html; charset=utf-8", "DENY"));
+    assert!(header("content-security-policy").starts_with("default-src 'none';"), "{}", header("content-security-policy"));
+
+    let health = h1.get(&srv.url("http", "/healthz")).await.expect("healthz");
+    assert_eq!((health.status.as_u16(), health.version), (200, http::Version::HTTP_11));
+    assert_eq!(health.json::<Value>().expect("json"), serde_json::json!({"status": "ok"}), "it tells nothing about the inside");
+    assert_eq!(health.headers.get("cache-control").map(http::HeaderValue::as_bytes), Some(&b"no-store"[..]));
+    assert!(health.headers.contains_key("x-request-id"));
+    assert_eq!(health.headers.get("x-content-type-options").map(http::HeaderValue::as_bytes), Some(&b"nosniff"[..]));
+    let h2c = client(ClientOptions { h2c: true, ..Default::default() });
+    assert_eq!(h2c.get(&srv.url("http", "/healthz")).await.expect("h2c").version, http::Version::HTTP_2);
+
+    // The template's sample API, its token endpoint and its WebSocket are gone, and what shows
+    // internals is on the other listener.
+    for path in ["/nope", "/api/users", "/api/info", "/api/methods", "/api/token", "/api/admin/traffic", "/ws", "/metrics", "/readyz"] {
+        for method in [http::Method::GET, http::Method::POST] {
+            let r = h1.send(method.clone(), &srv.url("http", path), &[], None).await.expect("an answer");
+            assert_eq!(r.status, 404, "{method} {path}");
+            assert_eq!(r.json::<Value>().expect("json")["error"]["code"], "not_found", "{method} {path}");
+        }
+    }
+    srv.shutdown().await;
+}
+
+/// Metrics and readiness, on the listener only the operator reaches.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_internal_router_serves_metrics_and_readiness() {
+    let srv = Server::start(None).await;
+    let internal = Server::start_app(waaagh_server::internal_router(srv.state.clone()), srv.state.clone(), None).await;
+    let h1 = client(ClientOptions::default());
+    for _ in 0..2 {
+        h1.get(&srv.url("http", "/healthz")).await.expect("healthz");
+    }
+
+    let metrics = h1.get(&internal.url("http", "/metrics")).await.expect("metrics");
+    assert_eq!(metrics.status, 200);
+    assert!(metrics.headers.get("content-type").is_some_and(|v| v.as_bytes().starts_with(b"application/openmetrics-text")));
+    let text = metrics.text();
+    assert!(text.contains(r#"waaagh_http_requests_total{method="GET",route="/healthz",status="200"} 2"#), "{text}");
+    assert!(text.contains("waaagh_http_request_duration_seconds_bucket"), "{text}");
+    assert!(text.contains("waaagh_build_info"), "{text}");
+
+    // Readiness drains before shutdown; liveness doesn't move.
+    assert_eq!(h1.get(&internal.url("http", "/readyz")).await.expect("ready").status, 200);
+    srv.state.set_shutting_down();
+    assert_eq!(h1.get(&internal.url("http", "/readyz")).await.expect("ready").status, 503);
+    assert_eq!(h1.get(&srv.url("http", "/healthz")).await.expect("healthz").status, 200);
+    internal.shutdown().await;
+    srv.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tls_negotiates_h2_by_alpn_and_falls_back_to_h1() {
+    let (server_tls, client_tls) = tls_pair();
+    let srv = Server::start(Some(server_tls)).await;
+    let url = format!("https://localhost:{}/healthz", srv.addr.port());
+
+    let auto = client(ClientOptions { tls: client_tls.clone(), ..Default::default() });
+    assert_eq!(auto.get(&url).await.expect("h2").version, http::Version::HTTP_2);
+
+    let h1 = client(ClientOptions { tls: client_tls, http1_only: true, ..Default::default() });
+    assert_eq!(h1.get(&url).await.expect("h1").version, http::Version::HTTP_11);
+
+    // Untrusted cert is refused; --insecure accepts it.
+    let strict = client(ClientOptions::default());
+    assert!(strict.get(&url).await.is_err());
+    let insecure = client(ClientOptions {
+        tls: waaagh_tls::ClientOptions { trust: waaagh_tls::Trust::Insecure, ..Default::default() },
+        ..Default::default()
+    });
+    assert_eq!(insecure.get(&url).await.expect("insecure").status, 200);
+
+    srv.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn loadgen_against_a_live_server() {
+    let srv = Server::start(None).await;
+    for (name, opts) in [("h1", ClientOptions::default()), ("h2c", ClientOptions { h2c: true, ..Default::default() })] {
+        let target = waaagh_client::loadgen::HttpTarget { client: client(opts), url: srv.url("http", "/healthz") };
+        let run = waaagh_client::loadgen::start(
+            Arc::new(target),
+            waaagh_client::loadgen::Config { concurrency: 8, duration: Duration::from_secs(10), max_requests: Some(400) },
+        );
+        let snap = tokio::time::timeout(Duration::from_secs(10), run.wait()).await.expect("finishes");
+        assert_eq!(snap.total, 400, "{name}");
+        assert_eq!(snap.statuses.get(&200), Some(&400), "{name}: {snap:?}");
+        assert_eq!(snap.errors, 0, "{name}");
+    }
+    srv.shutdown().await;
+}
+
+/// Runs the `waaagh` binary off the async runtime so the in-process server keeps serving.
+async fn waaagh_cli(args: Vec<String>) -> std::process::Output {
+    tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_waaagh")).args(&args).env_remove("DATABASE_URL").output().expect("run waaagh")
+    })
+    .await
+    .expect("join")
+}
+
+fn stdout_ok(out: &std::process::Output, what: &str) -> String {
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(out.status.success(), "{what}: {:?}\nstdout: {stdout}\nstderr: {}", out.status, String::from_utf8_lossy(&out.stderr));
+    stdout
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn get_prints_the_answer_and_fails_without_a_server() {
+    let srv = Server::start(None).await;
+    let url = srv.url("http", "/healthz");
+    let get = || waaagh_cli(vec!["get".to_owned(), url.clone()]);
+    assert!(stdout_ok(&get().await, "get").contains(r#"{"status":"ok"}"#));
+    srv.shutdown().await;
+    assert!(!get().await.status.success(), "no server: get fails");
+}
+
+/// `waaagh serve` with only the given settings: the process and its log up to the line that says where
+/// it listens, or the whole log if it never does.
+fn serve_with(settings: &[(&str, &str)]) -> (waaagh_testkit::GroupChild, String) {
+    use std::io::{BufRead as _, BufReader};
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_waaagh"));
+    cmd.args(["serve", "--addr", "127.0.0.1:0"]);
+    for name in ["DATABASE_URL", "DATABASE_URL_DIRECT", "WAAAGH_MIGRATE_ON_BOOT", "WAAAGH_INTERNAL_ADDR", "WAAAGH_JOBS"] {
+        cmd.env_remove(name);
+    }
+    cmd.envs(settings.iter().copied());
+    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
+    let mut child = waaagh_testkit::spawn_group(&mut cmd).expect("spawn waaagh serve");
+    let stderr = child.child().stderr.take().expect("stderr");
+    let mut log = String::new();
+    for line in BufReader::new(stderr).lines() {
+        let line = line.expect("a log line");
+        log.push_str(&line);
+        log.push('\n');
+        if line.contains("listening on ") {
+            break;
+        }
+    }
+    (child, log)
+}
+
+/// The address that follows `marker` in `log`.
+fn logged_url(log: &str, marker: &str) -> Option<String> {
+    Some(log.split_once(marker)?.1.split_whitespace().next()?.to_owned())
+}
+
+/// The first deploy comes before the database: with `fly.toml`'s settings and no `DATABASE_URL`,
+/// `waaagh serve` warns and answers the health check. Metrics are on the internal address alone, and
+/// nowhere when none is set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serve_without_a_database_is_healthy_though_told_to_migrate() {
+    let c = client(ClientOptions::default());
+    let (child, log) = serve_with(&[("WAAAGH_MIGRATE_ON_BOOT", "true"), ("WAAAGH_INTERNAL_ADDR", "127.0.0.1:0")]);
+    assert!(log.contains("DATABASE_URL is not set"), "{log}");
+    let public = logged_url(&log, "listening on ").unwrap_or_else(|| panic!("waaagh serve never listened:\n{log}"));
+    let internal = logged_url(&log, "metrics and readiness at ").unwrap_or_else(|| panic!("no internal listener:\n{log}"));
+    assert_eq!(c.get(&format!("{public}/healthz")).await.expect("healthz").status, 200);
+    assert_eq!(c.get(&format!("{public}/api/users")).await.expect("no sample API").status, 404);
+    for path in ["/metrics", "/readyz"] {
+        assert_eq!(c.get(&format!("{public}{path}")).await.expect("public").status, 404, "{path}");
+        assert_eq!(c.get(&format!("{internal}{path}")).await.expect("internal").status, 200, "{path}");
+    }
+    drop(child);
+
+    let (_child, log) = serve_with(&[]);
+    assert!(log.contains("listening on ") && !log.contains("metrics and readiness at"), "{log}");
+}
+
+/// A database URL that doesn't work stops the process, so the deploy fails and the old version
+/// stays: the health check never asks the database, so nothing later would notice.
+#[cfg(feature = "postgres")]
+#[test]
+fn serve_refuses_to_start_when_its_database_is_unreachable() {
+    let url = "postgres://u:p@127.0.0.1:1/db?sslmode=disable";
+    for settings in [vec![("DATABASE_URL", url)], vec![("DATABASE_URL", url), ("WAAAGH_MIGRATE_ON_BOOT", "true")]] {
+        let (child, log) = serve_with(&settings);
+        assert!(!log.contains("listening on "), "{settings:?}: {log}");
+        let out = child.wait_with_output().expect("waaagh serve exits");
+        assert!(!out.status.success(), "{settings:?}: {log}");
+        assert!(!log.contains("u:p@"), "the log never shows the URL's password: {log}");
+    }
+}
+
+/// `waaagh migrate --fake` needs no database: the CI smoke for the migrate command.
+#[tokio::test]
+async fn migrate_fake_runs_without_a_database() {
+    let migrate = |rest: &[&str]| waaagh_cli(["migrate", "--fake"].iter().chain(rest).map(ToString::to_string).collect());
+    let embedded = waaagh_db::migrate::MIGRATIONS;
+    let last = embedded.last().expect("migrations").version;
+
+    let list = stdout_ok(&migrate(&["list"]).await, "list");
+    assert_eq!(list.lines().count(), embedded.len(), "{list}");
+    let status = stdout_ok(&migrate(&["status"]).await, "status");
+    assert!(status.contains(&format!("version: none  dirty: false  pending: {}", embedded.len())), "{status}");
+    let up = stdout_ok(&migrate(&["up"]).await, "up");
+    assert!(up.contains(&format!("version: {last}  dirty: false  pending: 0")), "{up}");
+    let one = stdout_ok(&migrate(&["up-one"]).await, "up-one");
+    assert!(one.contains("version: 1  dirty: false"), "{one}");
+    let forced = stdout_ok(&migrate(&["force", "none"]).await, "force none");
+    assert!(forced.contains("forced to None"), "{forced}");
+
+    let bad = migrate(&["force", "abc"]).await;
+    assert!(!bad.status.success(), "a non-numeric version is rejected");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Data layer. Tests named `*_on_test_backend` run on the in-memory fakes by default and, when
+// `WAAAGH_TEST_DATABASE_URL` is set (feature `postgres`), on a throwaway database of their own
+// (`waaagh_db::testdb`); CI's `check` job runs them on Postgres 17. A test
+// that passes on the fake but fails on Postgres is a bug in the test, the code or the fake.
+// The remaining Postgres/Valkey tests skip unless their `WAAAGH_TEST_*` variable is set.
+// ---------------------------------------------------------------------------------------------
+
+#[cfg(any(feature = "postgres", feature = "valkey"))]
+fn test_env(var: &str) -> Option<String> {
+    let v = std::env::var(var).ok().filter(|v| !v.is_empty());
+    if v.is_none() {
+        eprintln!("skipping: {var} is not set");
+    }
+    v
+}
+
+#[cfg(feature = "postgres")]
+type TestDb = waaagh_db::testdb::TestDatabase;
+#[cfg(not(feature = "postgres"))]
+type TestDb = std::convert::Infallible;
+
+/// A fresh database when `WAAAGH_TEST_DATABASE_URL` is set, else `None` (use the fakes).
+#[cfg(feature = "postgres")]
+async fn test_database() -> Option<TestDb> {
+    let base = waaagh_db::testdb::url_from_env()?;
+    Some(TestDb::create(&base).await.expect("create test database"))
+}
+
+#[cfg(not(feature = "postgres"))]
+#[expect(clippy::unused_async, reason = "the same signature as the `postgres` build's, which awaits")]
+async fn test_database() -> Option<TestDb> {
+    if waaagh_db::testdb::url_from_env().is_some() {
+        eprintln!("{} is set but feature `postgres` is off: running on the fakes", waaagh_db::testdb::ENV);
+    }
+    None
+}
+
+fn test_migrator(db: Option<&TestDb>) -> Box<dyn waaagh_db::migrate::Migrator> {
+    match db {
+        None => Box::new(waaagh_db::migrate::FakeMigrator::new(waaagh_db::migrate::MIGRATIONS)),
+        #[cfg(feature = "postgres")]
+        Some(db) => Box::new(waaagh_db::pg::PgMigrator::new(waaagh_db::pg::pool(db.url(), 4).expect("pool"))),
+        #[cfg(not(feature = "postgres"))]
+        Some(never) => match *never {},
+    }
+}
+
+/// Migrations up → down → up, from an empty database.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn migrations_round_trip_on_test_backend() {
+    use waaagh_db::migrate::MIGRATIONS;
+
+    let db = test_database().await;
+    let m = test_migrator(db.as_ref());
+    // Only a real database has tables to look at; the fake tracks versions alone.
+    #[cfg(feature = "postgres")]
+    let pool = db.as_ref().map(|db| waaagh_db::pg::pool(db.url(), 1).expect("pool"));
+    let job_table = async |expected: bool| {
+        #[cfg(feature = "postgres")]
+        if let Some(pool) = &pool {
+            let c = pool.get().await.expect("conn");
+            let row = c.query_one("SELECT to_regclass('waaagh_job') IS NOT NULL", &[]).await.expect("to_regclass");
+            assert_eq!(row.get::<_, bool>(0), expected, "waaagh_job exists");
+        }
+        let _ = expected;
+    };
+    let versions: Vec<i64> = MIGRATIONS.iter().map(|m| m.version).collect();
+    let last = versions.last().copied();
+
+    assert_eq!(m.status().await.map(|s| (s.current, s.dirty)), Ok((None, false)), "starts empty");
+    assert_eq!(m.up_all().await, Ok(versions.clone()));
+    let st = m.status().await.expect("status");
+    assert_eq!((st.current, st.dirty, st.pending()), (last, false, vec![]));
+    assert_eq!(m.up_one().await, Ok(None), "nothing left to apply");
+    job_table(true).await;
+
+    let mut downs = Vec::new();
+    while let Some(v) = m.down_one().await.expect("down") {
+        downs.push(v);
+    }
+    let expected: Vec<i64> = versions.iter().rev().skip(1).copied().collect();
+    assert_eq!(downs, expected, "each down reports the version that becomes current");
+    assert_eq!(m.status().await.map(|s| (s.current, s.dirty)), Ok((None, false)));
+    job_table(false).await;
+
+    assert_eq!(m.up_one().await, Ok(versions.first().copied()));
+    assert_eq!(m.up_all().await, Ok(versions[1..].to_vec()));
+}
+
+/// `/readyz`'s database probe against a real database; the fake has no connection to probe.
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_probe_tells_a_live_database_from_a_dead_one() {
+    use waaagh_server::{PgProbe, Probe as _};
+
+    let dead = PgProbe(waaagh_db::pg::pool("postgres://u:p@127.0.0.1:1/db?sslmode=disable", 1).expect("pool"));
+    assert!(dead.check().await.is_err(), "nothing listens there");
+    let Some(db) = test_database().await else { return };
+    assert_eq!(PgProbe(waaagh_db::pg::pool(db.url(), 1).expect("pool")).check().await, Ok(()));
+}
+
+/// TLS to Postgres: `WAAAGH_TEST_DATABASE_TLS_URL` (`sslmode=require`) to a server whose self-signed
+/// certificate is in `WAAAGH_PG_CA`. The connection must be encrypted, and must fail without that CA.
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_over_tls_trusts_rb_pg_ca_only() {
+    let Some(url) = test_env("WAAAGH_TEST_DATABASE_TLS_URL") else { return };
+    assert!(std::env::var_os("WAAAGH_PG_CA").is_some(), "WAAAGH_TEST_DATABASE_TLS_URL needs WAAAGH_PG_CA");
+
+    let pool = waaagh_db::pg::pool(&url, 1).expect("pool");
+    let c = pool.get().await.expect("connect over TLS");
+    let row = c.query_one("SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()", &[]).await.expect("pg_stat_ssl");
+    assert!(row.get::<_, bool>(0), "connection is encrypted");
+
+    let cfg: waaagh_db::pg::tokio_postgres::Config = url.parse().expect("url");
+    let webpki_only = waaagh_tls::client_config(waaagh_tls::ClientOptions {
+        trust: waaagh_tls::Trust::WebPki,
+        alpn: vec![b"postgresql".to_vec()],
+        identity: None,
+    })
+    .expect("client config");
+    let r = cfg.connect(waaagh_db::pg::MakeRustls::new(webpki_only)).await;
+    assert!(r.is_err(), "a self-signed server certificate is rejected without WAAAGH_PG_CA");
+}
+
+/// `PgStore` against the same `Store` contract suite `MemStore` runs in-module (claims under
+/// contention, uniqueness, retries, rescue, periodic exactly-once, clean, LISTEN wakeups), plus
+/// transactional enqueue, on a database of its own.
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_job_store_meets_the_store_contract() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use waaagh_core::cache::BoxFut;
+    use waaagh_db::migrate::Migrator;
+    use waaagh_jobs::conformance::{Harness, run_all};
+    use waaagh_jobs::{NewJob, PgStore, PingArgs, Store};
+
+    struct Pg {
+        pool: waaagh_db::pg::Pool,
+        store: Arc<dyn Store>,
+    }
+    impl Harness for Pg {
+        fn fresh(&self) -> BoxFut<'_, Arc<dyn Store>> {
+            Box::pin(async {
+                let c = self.pool.get().await.expect("conn");
+                c.batch_execute("TRUNCATE waaagh_job, waaagh_periodic").await.expect("truncate");
+                self.store.clone()
+            })
+        }
+        fn now(&self) -> SystemTime {
+            UNIX_EPOCH + waaagh_core::clock::Clock::unix(&waaagh_core::clock::System)
+        }
+        // Moving every stored time back is moving the database's clock forward.
+        fn advance(&self, d: Duration) -> BoxFut<'_, ()> {
+            Box::pin(async move {
+                let c = self.pool.get().await.expect("conn");
+                let back = d.as_secs_f64();
+                c.execute(
+                    "UPDATE waaagh_job SET scheduled_at = scheduled_at - make_interval(secs => $1),
+                         attempted_at = attempted_at - make_interval(secs => $1),
+                         finalized_at = finalized_at - make_interval(secs => $1),
+                         created_at = created_at - make_interval(secs => $1)",
+                    &[&back],
+                )
+                .await
+                .expect("shift jobs");
+                c.execute("UPDATE waaagh_periodic SET next_run_at = next_run_at - make_interval(secs => $1)", &[&back])
+                    .await
+                    .expect("shift periodic");
+            })
+        }
+    }
+
+    let Some(db) = test_database().await else {
+        eprintln!("skipping: {} is not set (MemStore runs the same suite in waaagh-jobs)", waaagh_db::testdb::ENV);
+        return;
+    };
+    let url = db.url().to_string();
+    let pool = waaagh_db::pg::pool(&url, 16).expect("pool");
+    waaagh_db::pg::PgMigrator::new(pool.clone()).up_all().await.expect("migrate");
+
+    let store: Arc<dyn Store> = Arc::new(PgStore::new(pool.clone(), Some(&url)).await.expect("store with LISTEN"));
+    let h = Pg { pool: pool.clone(), store: store.clone() };
+    run_all(&h).await;
+
+    // insert_in: the job (and its wakeup) exist only if the caller's transaction commits.
+    h.fresh().await;
+    let job = || NewJob::from_args(&PingArgs { message: "tx".into() }, h.now()).expect("job");
+    let mut c = pool.get().await.expect("conn");
+    let tx = c.transaction().await.expect("begin");
+    assert!(PgStore::insert_in(&*tx, &job()).await.expect("insert_in").is_some());
+    tx.rollback().await.expect("rollback");
+    assert_eq!(store.counts().await.expect("counts").available, 0, "rolled back: no job");
+    let tx = c.transaction().await.expect("begin");
+    let id = PgStore::insert_in(&*tx, &job()).await.expect("insert_in");
+    tx.commit().await.expect("commit");
+    assert!(id.is_some());
+    assert_eq!(store.counts().await.expect("counts").available, 1, "committed: one job");
+    drop(c);
+}
+
+#[cfg(feature = "valkey")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn valkey_cache_get_set_incr() {
+    use waaagh_core::cache::Cache;
+
+    let Some(url) = test_env("WAAAGH_TEST_VALKEY_URL") else { return };
+    let cache = waaagh_db::valkey::ValkeyCache::connect(&url).await.expect("connect");
+    cache.ping().await.expect("ping");
+    // Per-process keys: reruns against the same server don't see each other's values.
+    let key = |name: &str| format!("waaagh-e2e:{}:{name}", std::process::id());
+
+    assert_eq!(cache.get(&key("missing")).await, Ok(None));
+    cache.set(&key("plain"), "v1".into(), None).await.expect("set");
+    assert_eq!(cache.get(&key("plain")).await, Ok(Some("v1".into())));
+    cache.set(&key("plain"), "v2".into(), None).await.expect("overwrite");
+    assert_eq!(cache.get(&key("plain")).await, Ok(Some("v2".into())));
+    cache.set(&key("ttl"), "x".into(), Some(Duration::from_secs(60))).await.expect("set with ttl");
+    assert_eq!(cache.get(&key("ttl")).await, Ok(Some("x".into())));
+    assert_eq!(cache.incr(&key("gen")).await, Ok(1));
+    assert_eq!(cache.incr(&key("gen")).await, Ok(2));
+    assert_eq!(cache.get(&key("gen")).await, Ok(Some("2".into())));
+}
+
+/// A file of this repository, by its path from the root.
+fn repo_file(path: &str) -> String {
+    let full = repo_root().join(path);
+    std::fs::read_to_string(&full).unwrap_or_else(|e| panic!("{}: {e}", full.display()))
+}
+
+/// The checkout this test runs in, read at run time. A path baked in with `env!` names the
+/// checkout that compiled the binary, which a reused or seeded worktree can leave stale
+/// (docs/development.md, "Working in several worktrees").
+fn repo_root() -> std::path::PathBuf {
+    let manifest = std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
+    // Absolute: Bazel sets a path relative to the test's directory.
+    std::path::absolute(&manifest).expect("an absolute manifest dir").join("../..")
+}
+
+/// Lines in Rust `source` that bake the manifest dir into a binary at compile time.
+fn baked_manifest_dirs(source: &str) -> Vec<usize> {
+    let needle = concat!("env!(", "\"CARGO_MANIFEST_DIR\")");
+    source.lines().enumerate().filter(|(_, l)| l.contains(needle)).map(|(i, _)| i + 1).collect()
+}
+
+fn rust_sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        if path.is_dir() {
+            if name != "target" && name != "node_modules" {
+                rust_sources(&path, out);
+            }
+        } else if path.extension().is_some_and(|e| e == "rs") && name != "build.rs" {
+            out.push(path);
+        }
+    }
+}
+
+/// One version per tool (ci/tools.txt): every tarball `scripts/cloud-env-setup.sh` and
+/// `scripts/ci/actionlint.sh` download at the pinned version has a SHA-256 in ci/tools.sha256, so
+/// bumping a version without its hash fails here, not on someone's new VM.
+#[test]
+fn tool_pins_have_their_checksums() {
+    let tools = repo_file("ci/tools.txt");
+    let version = |tool: &str| {
+        tools
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .find_map(|l| {
+                let mut f = l.split_whitespace();
+                (f.next() == Some(tool)).then(|| f.next().expect("a version").to_string())
+            })
+            .unwrap_or_else(|| panic!("ci/tools.txt: no {tool}"))
+    };
+    let sums = repo_file("ci/tools.sha256");
+    let names: Vec<&str> = sums.lines().filter_map(|l| l.split_whitespace().nth(1)).collect();
+    let (actionlint, binstall, shellcheck) = (version("actionlint"), version("cargo-binstall"), version("shellcheck"));
+    let mut wants = Vec::new();
+    for host in ["linux_amd64", "linux_arm64", "darwin_amd64", "darwin_arm64"] {
+        wants.push(format!("actionlint_{actionlint}_{host}.tar.gz"));
+    }
+    for arch in ["x86_64", "aarch64"] {
+        wants.push(format!("cargo-binstall-{binstall}-{arch}-unknown-linux-musl.tgz"));
+        wants.push(format!("shellcheck-v{shellcheck}.linux.{arch}.tar.xz"));
+    }
+    for want in &wants {
+        assert!(names.contains(&want.as_str()), "ci/tools.sha256 has no {want}: add its SHA-256");
+    }
+}
+
+/// MSRV policy (docs/development.md#msrv): `rust-version` is the pinned toolchain's minor version,
+/// and clippy's `msrv` says the same, so a toolchain bump moves all three together.
+#[test]
+fn msrv_matches_the_pinned_toolchain() {
+    fn quoted_value(file: &str, key: &str) -> String {
+        let text = repo_file(file);
+        let line = text.lines().find(|l| l.trim_start().starts_with(key)).unwrap_or_else(|| panic!("{file}: no {key}"));
+        line.split('"').nth(1).unwrap_or_else(|| panic!("{file}: {key} is not quoted")).to_string()
+    }
+    let channel = quoted_value("rust-toolchain.toml", "channel");
+    let minor: String = channel.split('.').take(2).collect::<Vec<_>>().join(".");
+    let rust_version = quoted_value("Cargo.toml", "rust-version");
+    let clippy_msrv = quoted_value("clippy.toml", "msrv");
+    assert_eq!(rust_version, minor, "Cargo.toml rust-version vs rust-toolchain.toml channel {channel}");
+    assert_eq!(clippy_msrv, rust_version, "clippy.toml msrv vs Cargo.toml rust-version");
+}
+
+/// The Bazel build (docs/bazel.md) names every crate and the toolchain a second time.
+#[test]
+fn bazel_names_every_crate_and_the_pinned_toolchain() {
+    let module = repo_file("MODULE.bazel");
+    let root = repo_file("BUILD.bazel");
+    let mut crates = vec!["apps/waaagh".to_string()];
+    for entry in std::fs::read_dir(repo_root().join("crates")).expect("read crates/").flatten() {
+        if entry.path().join("Cargo.toml").is_file() {
+            crates.push(format!("crates/{}", entry.file_name().to_string_lossy()));
+        }
+    }
+    for krate in crates {
+        assert!(module.contains(&format!("\"//{krate}:Cargo.toml\"")), "MODULE.bazel: no manifest for {krate}");
+        assert!(root.contains(&format!("\"//{krate}:repo_files\"")), "BUILD.bazel: no repo_files for {krate}");
+    }
+    let toolchain = repo_file("rust-toolchain.toml");
+    let channel = toolchain.lines().find(|l| l.starts_with("channel")).and_then(|l| l.split('"').nth(1)).expect("a channel");
+    assert!(module.contains(&format!("versions = [\"{channel}\"]")), "MODULE.bazel: toolchain isn't {channel}");
+}
+
+#[test]
+fn no_compile_time_manifest_dir_outside_build_scripts() {
+    let root = repo_root();
+    let mut files = Vec::new();
+    for dir in ["apps", "crates"] {
+        rust_sources(&root.join(dir), &mut files);
+    }
+    assert!(files.len() > 10, "found only {files:?}");
+    let hits: Vec<String> = files
+        .iter()
+        .flat_map(|f| {
+            let src = std::fs::read_to_string(f).unwrap_or_default();
+            baked_manifest_dirs(&src).into_iter().map(move |n| format!("{}:{n}", f.display()))
+        })
+        .collect();
+    assert!(hits.is_empty(), "read CARGO_MANIFEST_DIR at run time (std::env::var_os), not with env!: {hits:?}");
+}
+
+#[test]
+fn baked_manifest_dir_is_found() {
+    let src = concat!("let a = 1;\nlet p = env!(", "\"CARGO_MANIFEST_DIR\");\n");
+    assert_eq!(baked_manifest_dirs(src), vec![2]);
+    assert_eq!(baked_manifest_dirs("std::env::var_os(\"CARGO_MANIFEST_DIR\")"), [] as [usize; 0]);
+}
+
+/// `waaagh devup` drives the repo's `docker-compose.yml`; `waaagh devup env` must point at what it
+/// publishes (same user, password, database and host ports).
+#[test]
+fn devup_env_matches_the_compose_file() {
+    let compose = repo_file("docker-compose.yml");
+    for service in ["postgres:", "valkey:", "otel-collector:", "api:"] {
+        assert!(compose.contains(&format!("\n  {service}\n")), "compose file defines {service}");
+    }
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_waaagh")).args(["devup", "env"]).output().expect("waaagh devup env");
+    let env = String::from_utf8(out.stdout).expect("utf8");
+    assert!(out.status.success());
+    let mut checked = 0;
+    for line in env.lines() {
+        let (_, url) = line.split_once('=').expect("KEY=value");
+        let (_, rest) = url.split_once("://").expect("scheme");
+        let (auth, host) = rest.split_once('@').unwrap_or(("", rest));
+        let port = host.split(['/', '?']).next().and_then(|h| h.rsplit_once(':')).map(|(_, p)| p).expect("port");
+        assert!(compose.contains(&format!("\"127.0.0.1:{port}:{port}\"")), "{line}: compose publishes {port}");
+        if let Some((user, pass)) = auth.split_once(':') {
+            let db = host.split_once('/').and_then(|(_, d)| d.split('?').next()).expect("database");
+            for want in [format!("POSTGRES_USER: {user}"), format!("POSTGRES_PASSWORD: {pass}"), format!("POSTGRES_DB: {db}")] {
+                assert!(compose.contains(&want), "{line}: compose sets {want}");
+            }
+        }
+        checked += 1;
+    }
+    assert_eq!(checked, 2, "{env}");
+}
+
+/// The hosted service is described in four places that only meet at deploy time: `fly.toml`, the
+/// image, the deploy workflow and the owner's commands in docs/hosting.md.
+#[test]
+fn hosting_files_agree() {
+    let fly = repo_file("fly.toml");
+    let hosting = repo_file("docs/hosting.md");
+    let deploy = repo_file(".github/workflows/deploy.yml");
+    assert!(fly.contains("\napp = \"waaagh\"\n") && deploy.contains("--app waaagh "), "one Fly app name");
+    assert!(
+        fly.contains("WAAAGH_ADDR = \"0.0.0.0:8080\"") && fly.contains("internal_port = 8080"),
+        "Fly routes to the port waaagh listens on"
+    );
+    assert!(fly.contains("path = \"/healthz\""), "the check Fly polls leaves the database alone");
+    // The internal listener is reachable only inside Fly's network: no service maps its port.
+    assert!(fly.contains("WAAAGH_INTERNAL_ADDR = \"[::]:9091\"") && fly.contains("[metrics]\nport = 9091\npath = \"/metrics\""), "metrics");
+    assert_eq!((fly.matches("internal_port").count(), fly.matches("[[services").count()), (1, 0), "one public port");
+    let dockerfile = fly.lines().find_map(|l| l.trim().strip_prefix("dockerfile = \"")?.strip_suffix('"')).expect("a dockerfile");
+    assert!(repo_root().join(dockerfile).is_file(), "fly.toml builds {dockerfile}");
+    for name in ["DATABASE_URL", "DATABASE_URL_DIRECT"] {
+        assert!(hosting.contains(&format!("s/^/{name}=/")), "docs/hosting.md has no command that sets {name}");
+        assert!(!fly.contains(&format!("{name} =")), "{name} is a secret, not a fly.toml setting");
+    }
+    assert!(
+        deploy.contains("secrets.FLY_API_TOKEN") && hosting.contains("gh secret set FLY_API_TOKEN --env production"),
+        "the deploy token"
+    );
+}
+
+/// The repository is public, so anyone can open a pull request. Its code runs in ci.yml, which has
+/// no secret. A workflow that has one (deploy.yml, and the plugin's app-broker.yml) never runs for a
+/// pull request, except bazel.yml with grotz's two, which GitHub withholds from a fork.
+#[test]
+fn a_fork_reaches_no_secret_and_no_environment() {
+    let mut seen = 0;
+    for entry in std::fs::read_dir(repo_root().join(".github/workflows")).expect("workflows").flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let text = std::fs::read_to_string(entry.path()).expect("a workflow");
+        let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.starts_with('#')).collect();
+        let has = |needle: &str| lines.iter().any(|l| l.contains(needle));
+        assert!(!has("pull_request_target"), "{name}: pull_request_target runs with secrets on a fork's request");
+        assert!(!has("self-hosted"), "{name}: a fork's code would run on our machine");
+        seen += 1;
+        if name == "deploy.yml" {
+            for guard in [
+                "github.event.workflow_run.conclusion == 'success' &&",
+                "github.event.workflow_run.event == 'push' &&",
+                "github.event.workflow_run.head_branch == 'main' &&",
+                "github.event.workflow_run.head_repository.full_name == github.repository",
+            ] {
+                assert!(lines.contains(&guard), "deploy.yml lost its guard: {guard}");
+            }
+            assert!(!has("pull_request") && !has("workflow_dispatch"), "deploy.yml runs after CI on main and no other way");
+        } else if name == "bazel.yml" {
+            // Its two secrets reach grotz's cache; GitHub gives none of them to a fork's pull request.
+            let others = lines
+                .iter()
+                .filter(|l| l.contains("secrets."))
+                .filter(|l| !l.ends_with("${{ secrets.GROTZ_APP }}") && !l.ends_with("${{ secrets.GROTZ_KEY }}"));
+            assert!(others.count() == 0, "bazel.yml may use the secrets GROTZ_APP and GROTZ_KEY only");
+            for forbidden in ["secrets:", "environment:", "id-token"] {
+                assert!(!has(forbidden), "{name}: {forbidden} in a workflow that a pull request starts");
+            }
+        } else {
+            let on_pull_request = lines.iter().any(|l| l.starts_with("pull_request:") || l.starts_with("on: pull_request"));
+            for forbidden in ["secrets.", "secrets:", "environment:", "id-token"] {
+                assert!(!(on_pull_request && has(forbidden)), "{name}: {forbidden} in a workflow that a pull request starts");
+            }
+        }
+    }
+    assert!(seen >= 2, "found {seen} workflows");
+}
+
+/// A fresh directory for one test, removed when it drops, on a failed assertion too (waaagh-testkit).
+#[cfg(target_os = "linux")]
+fn scratch(name: &str) -> waaagh_testkit::Scratch {
+    waaagh_testkit::Scratch::new(&format!("e2e-{name}"))
+}
+
+/// Internal deps carry the workspace version exactly.
+#[test]
+fn internal_dependencies_are_pinned_to_the_workspace_version() {
+    let root = repo_file("Cargo.toml");
+    let version =
+        root.split("[workspace.package]\nversion = \"").nth(1).and_then(|r| r.split('"').next()).expect("workspace.package.version");
+    let pins: Vec<&str> = root.lines().filter(|l| l.starts_with("waaagh-") && l.contains("path = ")).collect();
+    assert_ne!(pins, [] as [&str; 0]);
+    for pin in pins {
+        assert!(pin.contains(&format!("version = \"={version}\"")), "{pin}: pin it with version = \"={version}\"");
+    }
+}
+
+/// AGENTS.md is read on every agent turn, so its size is a cost on every turn: it keeps its
+/// sections in order and within a byte budget. Grow the rules by moving detail into docs/, not by
+/// raising the budget.
+#[test]
+fn agents_md_keeps_its_sections_and_size_budget() {
+    let agents = repo_file("AGENTS.md");
+    let sections: Vec<&str> = agents.lines().filter_map(|l| l.strip_prefix("## ")).collect();
+    assert_eq!(
+        sections,
+        ["Next", "Working rules", "Layout", "CI and deploys", "Build & validate", "Unsafe boundaries", "Map"],
+        "AGENTS.md sections changed: update this list too"
+    );
+    let map = agents.find("\n## Map\n").expect("a Map section");
+    let (rules, map) = (map, agents.len() - map);
+    assert!(rules <= 7_500, "AGENTS.md rules are {rules} bytes, over the 7,500 budget");
+    assert!(map <= 2_500, "AGENTS.md Map is {map} bytes, over the 2,500 budget: one line per crate");
+}
+
+/// The rows of the README table under `heading`: each row's first cell.
+fn readme_table_keys(heading: &str) -> Vec<String> {
+    let readme = repo_file("README.md");
+    let at = readme.find(&format!("\n{heading}\n")).unwrap_or_else(|| panic!("README has no {heading}"));
+    let body = &readme[at + heading.len() + 2..];
+    let body = &body[..body.find("\n#").unwrap_or(body.len())];
+    body.lines()
+        .filter(|l| l.starts_with("| `"))
+        .map(|l| l.trim_start_matches("| ").split(" |").next().unwrap_or_default().to_owned())
+        .collect()
+}
+
+/// README "Commands" names every `waaagh` subcommand and no other: a hand-kept table that mirrors the
+/// code drifts unless something checks it (AGENTS.md, "Layout").
+#[test]
+fn readme_command_table_matches_the_cli() {
+    let help = std::process::Command::new(env!("CARGO_BIN_EXE_waaagh")).arg("--help").output().expect("waaagh --help");
+    let help = String::from_utf8_lossy(&help.stdout);
+    let commands = help.split("Commands:\n").nth(1).expect("waaagh --help lists commands");
+    let mut cli: Vec<&str> =
+        commands.lines().take_while(|l| l.starts_with("  ")).filter_map(|l| l.split_whitespace().next()).filter(|c| *c != "help").collect();
+    let mut readme: Vec<String> = readme_table_keys("### Commands")
+        .iter()
+        .flat_map(|cell| {
+            cell.split("`waaagh ").skip(1).map(|c| c.split([' ', '`']).next().unwrap_or_default().to_owned()).collect::<Vec<_>>()
+        })
+        .collect();
+    cli.sort_unstable();
+    readme.sort();
+    assert_eq!(readme, cli, "README \"### Commands\" and `waaagh --help` list different subcommands");
+}
+
+/// README "API" lists every route of each router, with the one it is on, and no other: a new public
+/// route has to be written down as one.
+#[test]
+fn readme_route_table_matches_the_routers() {
+    let src = repo_file("crates/waaagh-server/src/api.rs");
+    let routes = |function: &str, who: &str| {
+        let body = &src[src.find(function).unwrap_or_else(|| panic!("api.rs has {function}"))..];
+        let body = &body[..body.find("\n}\n").expect("the function ends")];
+        body.split(".route(\"").skip(1).map(|r| format!("{who} {}", r.split('"').next().unwrap_or_default())).collect::<Vec<_>>()
+    };
+    let mut routers = [routes("pub fn router(", "public"), routes("pub fn internal_router(", "internal")].concat();
+    let readme = repo_file("README.md");
+    let mut table: Vec<String> = readme
+        .lines()
+        .filter_map(|l| {
+            let mut cells = l.strip_prefix("| `GET ")?.split('|').map(str::trim);
+            let path = cells.next()?.trim_end_matches('`').to_owned();
+            Some(format!("{} {path}", cells.next()?))
+        })
+        .collect();
+    routers.sort();
+    table.sort();
+    assert_eq!(table, routers, "README \"### API\" and waaagh-server's api.rs list different routes");
+}
+
+/// Runs `git args` in `dir`; panics on failure. Returns stdout.
+#[cfg(unix)]
+fn git(dir: &std::path::Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git").args(args).current_dir(dir).output().expect("run git");
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+/// The license is chosen once, in root Cargo.toml (`scripts/template/init.py --license` switches
+/// it): every manifest that names one, the license files and every crate's links to them, the
+/// README's License section, CONTRIBUTING and `deny.toml`'s allow list must all say the same.
+#[test]
+#[cfg(unix)]
+fn license_is_one_choice_everywhere() {
+    let root = repo_root();
+    let manifest_license =
+        |text: &str| text.lines().find_map(|l| l.strip_prefix("license = \"").and_then(|l| l.strip_suffix('"')).map(str::to_owned));
+    let spdx = manifest_license(&repo_file("Cargo.toml")).expect("root Cargo.toml sets license");
+    let files: Vec<&str> = match spdx.as_str() {
+        "MIT OR Apache-2.0" => vec!["LICENSE-MIT", "LICENSE-APACHE"],
+        // The plugin's own file, older than the service: one LICENSE at the root, none in a crate.
+        "MIT" => vec!["LICENSE"],
+        "Apache-2.0" => vec!["LICENSE-APACHE"],
+        other => panic!("license {other:?}: init.py --license knows MIT, Apache-2.0 and MIT OR Apache-2.0"),
+    };
+
+    let tracked = git(&root, &["ls-files"]);
+    let mut crate_dirs = std::collections::BTreeMap::<&str, Vec<&str>>::new();
+    for path in tracked.lines() {
+        let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+        if name == "Cargo.toml" {
+            if let Some(own) = manifest_license(&repo_file(path)) {
+                assert_eq!(own, spdx, "{path}: license differs from root Cargo.toml's");
+            }
+        } else if name.starts_with("LICENSE") {
+            assert!(files.contains(&name), "{path}: {spdx} has no {name}; init.py --license removes it");
+            crate_dirs.entry(dir).or_default().push(name);
+        }
+    }
+    for (dir, mut have) in crate_dirs {
+        have.sort_unstable();
+        let mut want = files.clone();
+        want.sort_unstable();
+        assert_eq!(have, want, "{dir:?}: license files");
+    }
+
+    let readme = repo_file("README.md");
+    let section = readme.split("\n## License\n").nth(1).expect("README has a License section");
+    let section = section.split("\n## ").next().unwrap_or(section);
+    for name in ["LICENSE", "LICENSE-MIT", "LICENSE-APACHE"] {
+        let linked = section.contains(&format!("]({name})"));
+        assert_eq!(linked, files.contains(&name), "README's License section and {name} for {spdx}");
+    }
+    let contributing = repo_file("CONTRIBUTING.md").replace('\n', " ");
+    assert!(contributing.contains(&format!("licensed under {spdx}, as in")), "CONTRIBUTING.md names {spdx}");
+    let deny = repo_file("deny.toml");
+    for id in spdx.split(" OR ") {
+        assert!(deny.contains(&format!("\"{id}\",")), "deny.toml's license allow list lacks {id}");
+    }
+}
+
+/// `scripts/leak-check.sh <cmd>` with its own temp dir, so the entries these checks plant never
+/// reach the real one and other tests' scratch dirs never count.
+#[cfg(target_os = "linux")]
+fn leak_check(tmp: &std::path::Path, script: &str) -> (Option<i32>, String) {
+    leak_check_in(tmp, tmp, script)
+}
+
+/// `leak_check` with `dirs` as the directory it searches and `tmp` as the command's `TMPDIR`.
+#[cfg(target_os = "linux")]
+fn leak_check_in(tmp: &std::path::Path, dirs: &std::path::Path, script: &str) -> (Option<i32>, String) {
+    let out = std::process::Command::new(repo_root().join("scripts/leak-check.sh"))
+        .args(["sh", "-c", script])
+        .env("TMPDIR", tmp)
+        .env("LEAK_CHECK_DIRS", dirs)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run leak-check.sh");
+    (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn leak_check_fails_a_run_that_leaves_a_dir_or_a_process() {
+    let tmp = scratch("leak-check");
+    let (code, err) = leak_check(&tmp, "mkdir \"$TMPDIR/waaagh-test-made-and-removed\"; rmdir \"$TMPDIR/waaagh-test-made-and-removed\"");
+    assert_eq!(code, Some(0), "{err}");
+
+    let (code, err) = leak_check(&tmp, "exit 7");
+    assert_eq!(code, Some(7), "the command's own failure wins: {err}");
+
+    let (code, err) = leak_check(&tmp, "mkdir \"$TMPDIR/waaagh-test-left-behind\" \"$TMPDIR/other\"");
+    assert_eq!(code, Some(3), "{err}");
+    assert!(err.contains("waaagh-test-left-behind") && !err.contains("other"), "only `waaagh-test-` entries count: {err}");
+
+    // A directory given as a symlink is searched too: macOS's /tmp is one (-> private/tmp).
+    let real = tmp.join("real");
+    let link = tmp.join("link");
+    std::fs::create_dir(&real).expect("mkdir real");
+    std::os::unix::fs::symlink(&real, &link).expect("symlink");
+    let (code, err) = leak_check_in(&real, &link, "mkdir \"$TMPDIR/waaagh-test-behind-a-link\"");
+    assert_eq!(code, Some(3), "{err}");
+    assert!(err.contains("waaagh-test-behind-a-link"), "{err}");
+
+    // The bug behind #69: a shell stopped by pid orphans its child, which let go of the output,
+    // so nextest's leak-timeout can't see it. The sweep lists the `sleep` and kills it.
+    let (code, err) = leak_check(&tmp, "sleep 600 >/dev/null 2>&1 & exit 0");
+    assert_eq!(code, Some(3), "{err}");
+    assert!(err.contains("sleep 600"), "{err}");
+}

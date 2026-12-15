@@ -230,3 +230,30 @@ model-unaffected: test" skills/orchestrate/scripts/lock.sh
   WAAAGH_PREPUSH_CAP=0 run "$R/dev/pre-push.sh" origin </dev/null
   [ "$status" -eq 2 ]
 }
+
+@test "a push touching lane-safety.md or its corpus runs the spec lint (#640); a failing lint fails the push" {
+  mkdir -p "$R/skills/orchestrate" "$R/testdata/lane-safety"
+  printf '# contract\n' >"$R/skills/orchestrate/lane-safety.md"
+  printf '# corpus\n' >"$R/testdata/lane-safety/corpus.tsv"
+  printf '#!/usr/bin/env bash\necho "spec lint ran"\nexit "$(cat testdata/lane-safety/rc 2>/dev/null || echo 0)"\n' >"$R/dev/lane-safety-spec.sh"
+  chmod +x "$R/dev/lane-safety-spec.sh"
+  git -C "$R" add -A && git -C "$R" commit -q -m "lint" && git -C "$R" push -q origin main
+  BASE=$(git -C "$R" rev-parse HEAD)
+  commit "contract: reword" skills/orchestrate/lane-safety.md
+  prepush
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  [[ "$output" == *"spec lint ran"*"lane-safety spec: ok"* ]]
+  [[ "$output" == *"lane-safety corpus: skipped"* ]]
+  printf '1\n' >"$R/testdata/lane-safety/rc"
+  commit "corpus: a row" testdata/lane-safety/corpus.tsv
+  prepush
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"lane-safety spec: FAIL"* ]]
+  # A push touching nothing of lane-safety does not run it.
+  rm "$R/testdata/lane-safety/rc"
+  git -C "$R" add -A && git -C "$R" commit -q -m "rc gone"
+  B2=$(git -C "$R" rev-parse HEAD)
+  commit "other: tweak" skills/orchestrate/scripts/other.sh
+  prepush "$B2"
+  [[ "$output" != *"lane-safety spec"* ]]
+}

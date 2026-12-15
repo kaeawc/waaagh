@@ -8,3 +8,19 @@ updates:
     groups:
       actions:
         patterns: ["*"]
+  # The hosted service. A release must be a few days old before a PR proposes it.
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 3
+    groups:
+      cargo:
+        patterns: ["*"]
+  - package-ecosystem: rust-toolchain
+    directory: /
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7

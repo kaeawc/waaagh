@@ -424,6 +424,41 @@ calls() { [ -f "$FX/calls" ] || { echo 0; return; }; grep -cF -- "$1" "$FX/calls
   [[ "$output" == *"pass merged=1 reviews=0 repairs=0 dispatched=0 main=green" ]]
 }
 
+@test "the App login: tinkworks-bot[bot] on a tinkworks repository, waaagh-bot[bot] elsewhere, ORCHESTRATE_APP_LOGIN over both" {
+  printf '5\tREADY\t%s\tMERGEABLE\t3\t-\t-\n' "${H40:0:9}" >"$FX/rows"
+  jq -n --arg s "$H40" '{head: {sha: $s}}' >"$FX/pull-5.json"
+  printf 'x\t5\tship\t%s\t-\n' "$H40" >"$FX/ledger-5"
+  pr 5
+  # On o/r, a success from tinkworks-bot is not the App's: no merge, a review label instead.
+  app_status "$H40" success 'tinkworks-bot[bot]'; app_status "${H40:0:9}" success 'tinkworks-bot[bot]'
+  run cyc
+  [ "$status" -eq 0 ]
+  [ "$(calls 'app-broker.sh merge')" -eq 0 ]
+  grep -qxF 'gh api -X POST repos/o/r/issues/5/labels -f labels[]=cloud-review' "$FX/calls"
+  # ORCHESTRATE_APP_LOGIN names it: the same status merges.
+  : >"$FX/calls"
+  ORCHESTRATE_APP_LOGIN='tinkworks-bot[bot]' run cyc
+  [ "$status" -eq 0 ]
+  grep -qx "app-broker.sh merge --repo o/r --pr 5 --sha $H40" "$FX/calls"
+  # On a tinkworks repository (any case) it is the default; waaagh-bot's status no longer counts there.
+  "$SCRIPTS/travel-store.sh" set-mode traveling --store "$T/store" --repo TinkWorks/r >/dev/null
+  app_status "$H40" success; app_status "${H40:0:9}" success
+  : >"$FX/calls"
+  run cyc --repo TinkWorks/r
+  [ "$status" -eq 0 ]
+  [ "$(calls 'app-broker.sh merge')" -eq 0 ]
+  app_status "$H40" success 'tinkworks-bot[bot]'; app_status "${H40:0:9}" success 'tinkworks-bot[bot]'
+  : >"$FX/calls"
+  run cyc --repo TinkWorks/r
+  [ "$status" -eq 0 ]
+  grep -qx "app-broker.sh merge --repo TinkWorks/r --pr 5 --sha $H40" "$FX/calls"
+  app_status "$H40" success; app_status "${H40:0:9}" success
+  # --app still wins over everything.
+  : >"$FX/calls"
+  ORCHESTRATE_APP_LOGIN='tinkworks-bot[bot]' run cyc --app 'waaagh-bot[bot]'
+  grep -qx "app-broker.sh merge --repo o/r --pr 5 --sha $H40" "$FX/calls"
+}
+
 ready_issues() { # FIRST LAST: cloud-ready issues FIRST..LAST, appended to the issue list
   [ -f "$FX/issues.json" ] || echo '[]' >"$FX/issues.json"
   jq --argjson a "$1" --argjson b "$2" '. + [range($a; $b + 1) | {number: ., labels: [{name: "cloud-ready"}]}]' "$FX/issues.json" >"$FX/i" && mv "$FX/i" "$FX/issues.json"
@@ -676,4 +711,32 @@ set_issue() { jq "(.[] | select(.number == $1)) |= ($2)" "$FX/issues.json" >"$FX
   printf '5\tBLOCK\t%s\tMERGEABLE\t3\tthreads=1\t-\n' "${H40:0:9}" >"$FX/rows"
   run cyc --stale-hours 999999
   [[ "$output" == *"repairs=0 "* ]]
+}
+
+@test "route: a request whose label GitHub refused is retried after --route-hours, not --route-again-hours" {
+  for n in 40 41; do unrouted "$n"; done
+  unrouted 77 route-request   # an open request, without the label
+  # The comment posts; adding cloud-triage is refused.
+  printf '#!/usr/bin/env bash\necho "gh $*" >>"$FX/calls"\ncase "$*" in *"issues/77/labels"*) exit 1 ;; esac\n' >"$T/bin/gh"
+  run cyc
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"cloud-triage could not be added to #77"* ]]
+  [[ "$output" == *"route-request issue #77 supply=0 batch=40,41"* ]]
+  # Within --route-hours: nothing new. Past it, well inside --route-again-hours: asked again.
+  export ORCHESTRATE_NOW=$((ORCHESTRATE_NOW + 7 * 3600)); : >"$FX/calls"
+  run cyc
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"route-request issue #77 supply=0 batch=40,41"* ]]
+  [ "$(calls 'issues/77/comments')" -eq 1 ]
+}
+
+@test "route: a request whose label was added still waits --route-again-hours for the same batch" {
+  for n in 40 41; do unrouted "$n"; done
+  unrouted 77 route-request
+  run cyc
+  [[ "$output" == *"route-request issue #77 supply=0 batch=40,41"* ]]
+  export ORCHESTRATE_NOW=$((ORCHESTRATE_NOW + 7 * 3600)); : >"$FX/calls"
+  run cyc
+  [[ "$output" != *"batch=40,41"* ]]
+  [[ "$output" == *"nothing unrouted to route"* ]]
 }

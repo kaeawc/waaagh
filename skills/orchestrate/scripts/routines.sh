@@ -35,8 +35,8 @@
 #            which fires the orchestrator (a routine has no CI-finished trigger of its own). Exit 2
 #            when the checkout has no pull_request workflow.
 #   --store   the private state store (default: <owner>/orchestrate-state)
-#   --waaagh  the waaagh checkout the orchestrator and reviewer run scripts from (default
-#             kaeawc/waaagh)
+#   --waaagh  the repository whose main every routine runs its scripts from (default
+#             tinkworks/waaagh)
 #   --model   default: claude-haiku-5-5 for the orchestrator (it only runs travel-cycle.sh; anything
 #             that needs judgment goes to a worker by label), claude-sonnet-5-5 for review and
 #             triage, claude-opus-5-5 for implement and repair
@@ -50,7 +50,7 @@ orch_gh_priority normal
 
 op=${1:-}
 case "$op" in roles | render | hook | record | forget | list | labels | ci-tick) shift ;; -h | --help) orch_usage; exit 0 ;; *) orch_usage >&2; exit 2 ;; esac
-role="" repo="" env_id="" store="" waaagh=kaeawc/waaagh model="" minute=7 update=no trigger="" apply=no dir=.
+role="" repo="" env_id="" store="" waaagh=tinkworks/waaagh model="" minute=7 update=no trigger="" apply=no dir=.
 while (($#)); do
   case "$1" in
     --role) role=${2:-}; shift 2 ;;

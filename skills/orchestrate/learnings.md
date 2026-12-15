@@ -64,7 +64,7 @@ never imported again (`learnings/imported.log`).
 - `--scope global`: true of every repository a campaign could run on (a GitHub or tool
   behaviour, a gap in this doctrine). Propose it upstream as a waaagh doctrine change:
   `learning.sh upstream --id ID` prints the issue; with the owner's go-ahead for writes to
-  kaeawc/waaagh, `--create` opens it and records the URL in the learning, once. Keep applying the
+  tinkworks/waaagh, `--create` opens it and records the URL in the learning, once. Keep applying the
   learning locally until a waaagh release carries the change.
 
 ## Consolidation

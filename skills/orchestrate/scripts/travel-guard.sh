@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The travel guard (#268): a repository ruleset that makes GitHub refuse any merge to the default
-# branch without a success `orchestrate/review` commit status posted by the waaagh-bot App. On only
+# branch without a success `orchestrate/review` commit status posted by the App whose ID is given (tinkworks-bot on tinkworks, waaagh-bot elsewhere; #771). On only
 # while traveling, so cloud merges are guarded by GitHub itself even if the orchestrator has a bug;
 # off at home, where local merges do not post that status. Run it on the host, as the owner (it
 # needs admin on the repository): `on` when the trip starts, `off` on return.

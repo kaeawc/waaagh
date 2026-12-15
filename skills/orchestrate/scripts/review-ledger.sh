@@ -9,6 +9,7 @@
 #
 # Usage: review-ledger.sh record   --pr N --verdict ship|fix-first|rethink [--head SHA] [--note TEXT]
 #                                  [--findings FILE] [--repo OWNER/REPO]
+#        review-ledger.sh check    --findings FILE [--verdict ship|fix-first|rethink]
 #        review-ledger.sh fix      --pr N [--head SHA] [--note TEXT] [--repo OWNER/REPO]
 #        review-ledger.sh repair   --pr N --session ID [--head SHA] [--note TEXT] [--repo R]
 #        review-ledger.sh repaired --pr N [--session ID] [--head SHA] [--note TEXT] [--repo R]
@@ -33,6 +34,11 @@
 #            changes), with a hidden marker so the same PR, --head and verdict posts once. Whose
 #            account posts it is gh's auth: point it at a bot (GH_TOKEN, or a gh shim) to post as
 #            the bot. A failed post warns and leaves the exit code alone.
+#   check    the header validation `record` runs on --findings, with no side effects: nothing is
+#            written to the state dir, ledger, holds or GitHub, and --pr/--head are not needed.
+#            Exit 0 when `record` would accept the findings' headers (--verdict defaults to ship;
+#            only a ship verdict is checked, as in record), 6 with record's message when the
+#            ship is incomplete, 4 when the file is unreadable. Run it when a review returns.
 #   fix     a fix pass on the PR starts: append verdict `fixing` and hold it like a non-ship
 #            verdict. Run it before the fix lane starts; only a newer `ship` lets the PR merge.
 #   repair   a repair session was dispatched to the PR (cloud-dispatch.sh record --kind repair
@@ -79,9 +85,9 @@
 # The ledger is <state dir>/reviews.tsv, one row per verdict: iso  pr  verdict  head  note
 # [session] (head and note `-` when not given; the session only on repairing and repaired rows).
 # Rows are only appended; never edit the file by hand.
-# Exit: 0 ok | 2 usage | 3 no verdict (latest) | 4 the ledger could not be read
+# Exit: 0 ok | 2 usage | 3 no verdict (latest) | 4 the ledger (check: the findings) could not be read
 #       | 5 a write failed (ledger or hold) | 6 refused: a repair is in flight, or an incomplete
-#       ship verdict (recorded as `incomplete`, which holds the PR)
+#       ship verdict (recorded as `incomplete`, which holds the PR; check records nothing)
 #       | 7 settle: a PR's comments could not be read (its repair stays in flight)
 #       | 8 delta: unverified (see delta)
 set -euo pipefail
@@ -94,7 +100,7 @@ orch_gh_priority normal
 usage() { orch_usage >&2; exit 2; }
 cmd=${1:-}
 case "$cmd" in
-  record | fix | repair | repaired | settle | inflight | latest | blocked | shipped | rounds | list | delta) shift ;;
+  record | check | fix | repair | repaired | settle | inflight | latest | blocked | shipped | rounds | list | delta) shift ;;
   -h | --help) orch_usage; exit 0 ;;
   *) usage ;;
 esac
@@ -118,7 +124,7 @@ case "$cmd" in
   rounds) [[ (-z "$pr" || "$pr" =~ ^[0-9]+$) && "$min" =~ ^[1-9][0-9]*$ ]] || usage ;;
   delta) [[ "$pr" =~ ^[0-9]+$ && "$head" =~ ^([0-9a-f]{7,40})?$ ]] || usage ;;
 esac
-if [[ "$cmd" == record ]]; then
+if [[ "$cmd" == record || ( "$cmd" == check && -n "$verdict" ) ]]; then
   case "$verdict" in
     ship | fix-first | rethink) ;;
     *) echo "review-ledger.sh: --verdict must be ship, fix-first or rethink" >&2; exit 2 ;;
@@ -127,7 +133,8 @@ fi
 [[ "$cmd" != repair || -n "$session" ]] || { echo "review-ledger.sh: repair needs --session" >&2; exit 2; }
 [[ "$session" =~ ^[A-Za-z0-9_.:-]*$ ]] || { echo "review-ledger.sh: --session must be one word" >&2; exit 2; }
 case "$cmd" in fix) verdict=fixing ;; repair) verdict=repairing ;; repaired) verdict=repaired ;; esac
-[[ -z "$findings" || "$cmd" == record ]] || usage
+[[ -z "$findings" || "$cmd" == record || "$cmd" == check ]] || usage
+[[ "$cmd" != check || -n "$findings" ]] || usage
 # Validated only for record: a bad global value must not turn `latest` into "ledger unreadable".
 post=${ORCHESTRATE_REVIEW_POST:-off}
 [[ "$cmd" != record ]] || case "$post" in off | comment) ;; *) echo "review-ledger.sh: ORCHESTRATE_REVIEW_POST must be off or comment" >&2; exit 2 ;; esac
@@ -160,9 +167,22 @@ incomplete_ship() {
       else if (decl == "changed" && !callers) print "the Callers of changed functions section lists no caller"
     }' "$1"
 }
+# ship_headers_why FILE -> why a ship's findings are incomplete, or nothing; exit 4 when unreadable.
+# The one validation `record` and `check` both run, so they cannot drift.
+ship_headers_why() {
+  [[ -f "$1" && -r "$1" ]] || { echo "error: could not read findings $1" >&2; exit 4; }
+  incomplete_ship "$1"
+}
+if [[ "$cmd" == check ]]; then
+  if [[ "${verdict:-ship}" == ship ]]; then
+    why=$(ship_headers_why "$findings") || exit $?
+    [[ -z "$why" ]] || { echo "error: incomplete ship: $why (roles/review.md)" >&2; exit 6; }
+  fi
+  echo "ok: the findings headers are complete"
+  exit 0
+fi
 if [[ -n "$findings" && "$verdict" == ship ]]; then
-  [[ -f "$findings" && -r "$findings" ]] || { echo "error: could not read findings $findings" >&2; exit 4; }
-  why=$(incomplete_ship "$findings")
+  why=$(ship_headers_why "$findings") || exit $?
   [[ -z "$why" ]] || verdict=incomplete note="incomplete ship: $why${note:+; $note}"
 fi
 
