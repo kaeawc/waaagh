@@ -267,4 +267,7 @@ prints exactly its header comment, and an unknown flag exits 2 before any GitHub
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+Licensed under the [Functional Source License, Version 1.1, ALv2 Future License](LICENSE-FSL.md)
+(FSL-1.1-ALv2): the source is available, you may use it for anything except a competing service, and
+each version becomes Apache-2.0 two years after its release. Unless you explicitly state otherwise, any
+contribution intentionally submitted for inclusion in this project by you is licensed the same way.

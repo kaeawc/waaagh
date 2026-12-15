@@ -16,7 +16,7 @@ review).
 | `michael-denyer/agent-formal-verify` | `formal-verify` skill: a deeper take on the same method, with helper scripts | `ea1e09306605f58d25fc021a5e07732d540381b5` | GPL-3.0 |
 
 Ideas only: no text or code from these is copied into waaagh. `agent-formal-verify` is GPL-3.0
-and waaagh is MIT, so its scripts must not be vendored.
+and waaagh is FSL-1.1-ALv2, so its scripts must not be vendored.
 
 **The ports change nothing that matters.** The three skills are byte-identical in
 `backnotprop/pstack`. `michael-denyer/pstack-claude` adds a "read the platform mapping" line per
