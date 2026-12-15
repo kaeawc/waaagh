@@ -39,11 +39,11 @@
 #               16. Repair is the shepherd's: a fix-first verdict for this head is recorded
 #               (review-ledger.sh record --note `red: <check>: <decide line>; ...`), which holds the
 #               PR (exit 14 from then on) and makes the next `shepherd.sh pass` print `hold` or
-#               `repair engine:<e>` (roles/pr-shepherd.md). A log not available yet or not
-#               readable at all (job-log.sh exit 11-15: an expired or forbidden log, or a check
-#               with no Actions run such as a third-party status, which no classifier can place
-#               without a run id), a head that moved before the verdict is written, or a read or
-#               write that fails: exit 9 (`unverified: ...`, nothing recorded), so the next poll
+#               `repair engine:<e>` (roles/pr-shepherd.md). A check whose log can never
+#               be read (job-log.sh exit 12 expired, 13 forbidden, 15 no Actions run, such as a
+#               third-party status) goes to repair too, `red: <check>: <why>`, nothing re-run (#734).
+#               A log not available yet (exit 11, 14), a failed log read, a head that moved before the
+#               verdict is written, or a read or write that fails: exit 9 (`unverified: ...`, nothing recorded), so the next poll
 #               tries again. Without --route-red such a row is exit 7.
 #               A loop: 0 merged, 16 stop (repair owns it), 17 and 7 poll again, 14 stop (held).
 # Without --admin the same fresh row must be READY for this exact head, or the merge is refused
@@ -380,7 +380,7 @@ ship_covers() {
 # when no ship covers the head, or when a failing check's job runs again; otherwise re-runs its
 # flakes once per workflow run (exit 17) or records the repair (exit 16); see the header.
 route_red() {
-  local t fails="" c jl jrc lp run v d dl reasons="" out rrc i j lead rfull live mode
+  local t fails="" c jl jrc lw lp run v d dl reasons="" out rrc i j lead rfull live mode
   local -a fl=() rc_checks=() rc_runs=() rc_full=() runs=() fx=()
   for t in $1; do
     case "$t" in
@@ -403,8 +403,13 @@ route_red() {
         return 0 ;;
       11 | 14) log "red: log of $c not available yet"
         echo "unverified: PR $pr is red ($c) and its log is not available yet; nothing was attempted"; exit 9 ;;
-      *) # 12 expired, 13 forbidden, 15 no Actions run (a status context or third-party check), or a
-        # failed read: no log and no run id, so no classifier can place it. Not a fix-first.
+      12 | 13 | 15) # an expired or forbidden log, or no Actions run (a status context or third-party
+        # check): it never clears, so it goes to repair with the reason, not to exit 9 forever (#734).
+        case "$jrc" in 12) lw="its log expired" ;; 13) lw="its log is forbidden" ;; *) lw="no Actions run to read" ;; esac
+        log "red: log of $c unreadable (job-log.sh exit $jrc)"
+        reasons+="; $c: $lw (job-log.sh exit $jrc)"
+        continue ;;
+      *) # a failed read: nothing says the log is gone for good, so poll again.
         log "red: log of $c unreadable (job-log.sh exit $jrc: ${jl:-none})"
         echo "unverified: PR $pr is red ($c) and its log cannot be read (job-log.sh exit $jrc: ${jl:-none}); nothing was attempted"; exit 9 ;;
     esac
