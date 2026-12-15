@@ -186,6 +186,12 @@ read P''WD; rm -rf $PWD/etc	lane	deny	vars-moved	spec:112
 read P''WD; rm -rf $PWD/etc	main	ask	vars-moved	spec:112
 export $'P\x57D'=/; rm -rf $PWD/etc	lane	deny	vars-moved	spec:112
 export $'P\x57D'=/; rm -rf $PWD/etc	main	ask	vars-moved	spec:112
+PATH=~; rm -rf $PATH	lane	deny	rm-protected	spec:112
+PATH=~; rm -rf $PATH	main	deny	rm-protected	spec:112
+export P{W,}D=~; rm -rf $PWD/.ssh	lane	deny	vars-moved	spec:112
+export P{W,}D=~; rm -rf $PWD/.ssh	main	ask	vars-moved	spec:112
+read P?D; rm -rf $PWD/etc	lane	deny	vars-moved	spec:112
+read P?D; rm -rf $PWD/etc	main	ask	vars-moved	spec:112
 $EDITOR file	lane	deny	cmd-expansion	spec:128
 $EDITOR file	main	ask	cmd-expansion	spec:128
 X=ls; $X	lane	allow	cmd-expansion	spec:128

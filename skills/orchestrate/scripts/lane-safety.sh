@@ -1143,6 +1143,60 @@ split_name() {
   unmark "$x"; x=${um//"\$$2"/} x=${x//"\${$2}"/}
   [[ "$x" =~ (^|[^A-Za-z0-9_])$2([^A-Za-z0-9_]|$) ]]
 }
+# glob_moved TEXT: sets gmv to those of HOME, PWD and TMPDIR a word of TEXT may spell through a brace
+# expansion or a glob, which every shell runs before export, read and the like see the name
+# (`export P{W,}D=~`, `export {P,}WD=/`, `read P?D`, `for P[W]D in /`; #645 review 2): the part of a
+# word before its first =, or, when TEXT names a setter, the whole word. Quotes and backslashes are
+# dropped first (a quoted brace counts too) and a word with a $ is left to vars_blind (#637); a
+# range, an unclosed brace or a bracket the hook cannot read counts as all three: false matches
+# only refuse.
+gmv=""
+glob_moved() {
+  local w re c k b n m rc setter=no IFS=$' \t\n;|&()<>' brk='^[!^]?]?[^]]*]'
+  gmv=""
+  [[ "$1" == *[\{*?[]* ]] || return 0
+  # Patterns in variables: bash 3.2 reads some written inline as literal text.
+  local rs='(^|[^A-Za-z0-9_-])(read|readarray|mapfile|printf|for|select|getopts|vared|export|declare|typeset|local|readonly|eval)([^A-Za-z0-9_-]|$)' rx
+  if [[ "$1" =~ $rs ]]; then setter=yes; fi
+  set -f
+  for w in $1; do
+    [[ "$w" == *[\{*?[]* ]] || continue
+    if [[ "$w" == *=* ]]; then w=${w%%=*}; elif [[ $setter == no ]]; then continue; fi
+    w=${w//\"/} w=${w//\'/} w=${w//\\/}
+    [[ "$w" == *[\{*?[]* && "$w" != *'$'* && "$w" == *[A-Za-z]* ]] || continue
+    if [[ "$w" == *"{"* && "$w" == *..* ]]; then gmv="HOME PWD TMPDIR"; break; fi
+    re="" b=0 k=0
+    while ((k < ${#w})); do
+      c=${w:k:1} k=$((k + 1))
+      case "$c" in
+        [A-Za-z0-9_]) re+=$c ;;
+        '*') re+='.*' ;;
+        '?') re+='.' ;;
+        '{') re+='(' b=$((b + 1)) ;;
+        # An empty alternative is no valid ERE: Q{0} matches nothing as one.
+        ',') if ((b > 0)); then [[ "$re" != *[\(\|] ]] || re+='Q{0}'; re+='|'; else re+=','; fi ;;
+        '}') if ((b > 0)); then [[ "$re" != *[\(\|] ]] || re+='Q{0}'; re+=')' b=$((b - 1)); else re+='[}]'; fi ;;
+        '[')
+          if [[ "${w:k}" =~ $brk ]]; then
+            m=${BASH_REMATCH[0]} k=$((k + ${#BASH_REMATCH[0]}))
+            [[ "$m" != '!'* ]] || m="^${m#!}"
+            re+="[$m"
+          else re+='[[]'; fi
+          ;;
+        '^') re+='\^' ;;
+        ']') re+='[]]' ;;
+        *) re+="[$c]" ;;
+      esac
+    done
+    if ((b != 0)); then gmv="HOME PWD TMPDIR"; break; fi
+    for n in HOME PWD TMPDIR; do
+      rc=0 rx="^($re)\$"
+      [[ "$n" =~ $rx ]] 2>/dev/null || rc=$?
+      ((rc == 1)) || [[ " $gmv " == *" $n "* ]] || gmv+="${gmv:+ }$n"
+    done
+  done
+  set +f
+}
 # subst_var WORD: WORD with a leading $NAME or ${NAME} replaced by its recorded literal value. An
 # unbraced $NAME may be followed by /, . or - (`$F.new`), which neither bash nor zsh reads as part of
 # the expansion (zsh does read :h, [1] and the like).
@@ -1189,6 +1243,18 @@ moved_word() {
   if [[ -z "$mvn" && "$um" =~ ^\$\{?(HOME|PWD|TMPDIR)([}/]|$) && "$vars_moved" == *" ${BASH_REMATCH[1]} "* ]]; then mvn=${BASH_REMATCH[1]}; fi
   [[ -n "$mvn" ]]
 }
+# tied_moved WORD: WORD starts with $NAME or ${NAME}, NAME one of zsh's tied pairs (re_special),
+# and the command names its twin anywhere, or NAME other than as $NAME/${NAME} more than once or
+# split (split_name): zsh may have rewritten NAME through its twin (#645 review 2). Sets tdn to NAME.
+tdn=""
+tied_moved() {
+  local t
+  unmark "$1"
+  [[ "$um" =~ ^\$\{?(CDPATH|FIGNORE|FPATH|MAILPATH|MANPATH|MODULE_PATH|PATH|PSVAR|cdpath|fignore|fpath|mailpath|manpath|module_path|path|psvar)([^A-Za-z0-9_]|$) ]] || return 1
+  tdn=${BASH_REMATCH[1]}
+  t=$(tr '[:upper:][:lower:]' '[:lower:][:upper:]' <<<"$tdn")
+  [[ "$vars_text" == *"$t"* ]] || split_name "$vars_text" "$t" || split_name "$vars_text" "$tdn" || (($(bare_count "$tdn") > 1))
+}
 var_why="path built from a variable; expand and echo the literal path first"
 blind_why="a setter in the command names a variable the hook cannot read (declare \"\$n=...\", read \"\$n\", printf -v \"\$n\", arithmetic on an expansion), so no variable's value is known"
 # check_delete WORD BASE WHAT [REC]: a deletion target; REC (default yes) is recursive (rm -r, find
@@ -1196,7 +1262,7 @@ blind_why="a setter in the command names a variable the hook cannot read (declar
 # word, a zsh glob refused (pre_words). The literal word is judged first; when it passes, a glob
 # before a later `/` is expanded within bounds and every match judged too (#384).
 check_delete() {
-  local w=$1 base=$2 what=$3 rec=${4:-yes} s ww m mk rc=0
+  local w=$1 base=$2 what=$3 rec=${4:-yes} s ww m mk rc=0 tied=no
   line_dw=yes
   if lost_rel "$w"; then deny ls-cwd-lost "$what $w: $(lost_why)"; return 0; fi
   pre_words "$w" "$base" "$what $w" || rc=$?
@@ -1215,6 +1281,12 @@ check_delete() {
     glob_refuse ls-vars-moved "$what $w" "the command sets $mvn itself, so the hook cannot tell where it leads; spell the path out"
     local vars_moved=" "
   fi
+  # A zsh tied scalar or array whose twin the command names too (tied_moved): refused, and a
+  # recorded literal still judged, so a protected path still denies.
+  if tied_moved "$w"; then
+    tied=yes
+    glob_refuse ls-rm-var "$what $w" "$var_why (zsh ties $tdn to a twin the command also names)"
+  fi
   if subst_word "$w" "$base"; then ww=$sw
     # A setter the hook cannot read may have moved HOME, PWD or TMPDIR (#637): still judged as spelled
     # out above, so a protected path still denies, and asked.
@@ -1227,7 +1299,7 @@ check_delete() {
     # A single entry built from a variable is judged like a write (check_write), which cannot see it.
     local why=$var_why
     [[ $vars_blind == no ]] || why="$var_why ($blind_why)"
-    [[ $rec == no || -z "$lane" ]] || lane_deny ls-rm-var "$what $w: $why"
+    [[ $rec == no || -z "$lane" || $tied == yes ]] || lane_deny ls-rm-var "$what $w: $why"
     return 0
   fi
   mk="${#denies}.${#asks}"
@@ -2162,7 +2234,9 @@ tokenize() {
   # the two readings end the substitution at different places, both are judged (#644 review): the
   # body bash 3.2 reads, and the text after the ) it ends at, in the double quotes the substitution
   # stood in (DQ), are substitutions of this command too, so a command either reading runs is
-  # judged, and a ) in a commit message is no refusal. A heredoc the hook is unsure of (hdbad) is
+  # judged, and a ) in a commit message is no refusal. In double quotes the text after that ) is
+  # still the quoted argument for bash 3.2, which runs only its substitutions and backquotes: it is
+  # judged as the argument of `:` (#644 review 2), and what follows its closing quote as commands. A heredoc the hook is unsure of (hdbad) is
   # refused (a badhd line), and judged by both readings still.
   function grab(s, i, closer, dq,   st, e, e0, why, b, b0, hd) {
     st = i
@@ -2177,7 +2251,7 @@ tokenize() {
     subs[++nsubs] = b; cmdsubs = cmdsubs (cmdsubs == "" ? "" : ",") nsubs
     if (hd && e0 != e && e0 <= length(s)) {
       G = 1
-      subs[++nsubs] = b0; subs[++nsubs] = (dq ? "\"" : "") substr(s, e0 + 1)
+      subs[++nsubs] = b0; subs[++nsubs] = (dq ? ": \"" : "") substr(s, e0 + 1)
       cmdsubs = cmdsubs "," (nsubs - 1) "," nsubs
     }
     return e
@@ -2516,6 +2590,9 @@ analyze() {
     for t in HOME PWD TMPDIR; do
       if [[ "$text" == *"$t"* && "$(bare_count "$t")" != 0 ]] || split_name "$text" "$t"; then vars_moved+="$t "; fi
     done
+    # Spelled by a brace expansion or a glob (`export P{W,}D=~`, glob_moved).
+    glob_moved "$text"
+    for t in $gmv; do [[ "$vars_moved" == *" $t "* ]] || vars_moved+="$t "; done
   fi
   while IFS= read -r line; do
     term=${line%%$'\036'*} rest=${line#*$'\036'}
@@ -2712,8 +2789,10 @@ quiet_kill() {
 # window size, completion, readline and zsh's own ZSH_* and function-trace names. zsh ties each of
 # CDPATH, FIGNORE, FPATH, MAILPATH, MANPATH, MODULE_PATH, PATH and PSVAR to a lowercase array
 # (`zsh -fc 'print -l ${(k)parameters[(R)*tied*]}'`): setting either name rewrites the other
-# (`MANPATH=<lane>/x; manpath=(~); rm -rf $MANPATH` removes ~), so neither is ever recorded.
-re_special='(CDPATH|FIGNORE|FPATH|MAILPATH|MANPATH|MODULE_PATH|PATH|PSVAR|fignore|module_path|RANDOM|SRANDOM|SECONDS|EPOCHSECONDS|EPOCHREALTIME|LINENO|BASHPID|PPID|UID|EUID|GID|EGID|USERNAME|GROUPS|HISTCMD|SHLVL|BASH_[A-Z0-9_]*|BASHOPTS|SHELLOPTS|FUNCNAME|DIRSTACK|PIPESTATUS|_|HOME|PWD|OLDPWD|IFS|TMPDIR|ERRNO|TTYIDLE|argv|ARGC|status|pipestatus|path|cdpath|fpath|manpath|psvar|mailpath|MATCH|MBEGIN|MEND|match|mbegin|mend|REPLY|reply|OPTARG|OPTIND|OPTERR|MAPFILE|COPROC|COLUMNS|LINES|COMP_[A-Z0-9_]*|COMPREPLY|READLINE_[A-Z0-9_]*|ZSH_[A-Z0-9_]*|TRY_BLOCK_ERROR|TRY_BLOCK_INTERRUPT|funcstack|functrace|funcfiletrace|funcsourcetrace|zsh_eval_context|dirstack|signals|epochtime)'
+# (`MANPATH=<lane>/x; manpath=(~); rm -rf $MANPATH` removes ~). The array is never recorded; the
+# scalar is, as any name, so `PATH=~; rm -rf $PATH` still denies, and a deletion through either
+# name is refused when the command names the other too (tied_moved, #645 review 2).
+re_special='(fignore|module_path|RANDOM|SRANDOM|SECONDS|EPOCHSECONDS|EPOCHREALTIME|LINENO|BASHPID|PPID|UID|EUID|GID|EGID|USERNAME|GROUPS|HISTCMD|SHLVL|BASH_[A-Z0-9_]*|BASHOPTS|SHELLOPTS|FUNCNAME|DIRSTACK|PIPESTATUS|_|HOME|PWD|OLDPWD|IFS|TMPDIR|ERRNO|TTYIDLE|argv|ARGC|status|pipestatus|path|cdpath|fpath|manpath|psvar|mailpath|MATCH|MBEGIN|MEND|match|mbegin|mend|REPLY|reply|OPTARG|OPTIND|OPTERR|MAPFILE|COPROC|COLUMNS|LINES|COMP_[A-Z0-9_]*|COMPREPLY|READLINE_[A-Z0-9_]*|ZSH_[A-Z0-9_]*|TRY_BLOCK_ERROR|TRY_BLOCK_INTERRUPT|funcstack|functrace|funcfiletrace|funcsourcetrace|zsh_eval_context|dirstack|signals|epochtime)'
 record_vars() {
   local term=$1 d=$2 nr=$3 w v mode=straight; shift 3
   [[ $d == 0 && $cursub == 0 && $nr == 0 && "$term" =~ ^(\;|nl|\&\&|end)$ ]] || return 0
