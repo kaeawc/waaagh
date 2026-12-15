@@ -70,7 +70,7 @@ Whatever is generic (HTTP MCP, sign-in, the Rune web build) is offered back to t
 
 ## Connections
 
-**GitHub and Actions.** The waaagh-bot App sends webhooks to the service. Postgres holds PRs, issues,
+**GitHub and Actions.** The GitHub App (tinkworks-bot[bot] on tinkworks, waaagh-bot[bot] elsewhere) sends webhooks to the service. Postgres holds PRs, issues,
 reviews, checks and runs. A workflow runs on GitHub or on mek; waaagh sees both as checks on a commit.
 
 **Hive.** The service launches workers with Hive's REST API, and an idempotency key means a retry never
