@@ -82,6 +82,40 @@ allowed() { [ "$status" -eq 0 ] && [ -z "$output" ]; }
   [[ "$(reason)" == *"cannot tell where"* ]]
 }
 
+@test "a variable the same command sets to a literal is read as that literal (#700)" {
+  L=$T/home/worktrees.noindex/widget
+  run guard "W=$L/fix-12; git -C \"\$R\" worktree add -q \"\$W\" -b work/fix-12 origin/main"
+  allowed
+  run guard "W='$L'"$'\n'"git worktree add \"\${W}/a\" && echo done"
+  allowed
+  run guard "W=$T/elsewhere/fix-12; git -C \"\$R\" worktree add -q \"\$W\" -b work/fix-12 origin/main"
+  denied
+  [[ "$(reason)" == "worktree-guard: git worktree add $T/elsewhere/fix-12 is outside a .noindex directory, so Spotlight indexes it (#394): create it under the lane root instead, "* ]]
+  run guard "W=$L/a; W=$T/elsewhere/b; git worktree add \"\$W\""
+  denied
+  [[ "$(reason)" == *"git worktree add $T/elsewhere/b is outside"* ]]
+}
+
+@test "a variable is not resolved when it may hold something else: reassigned, shell-set, not run here, quoted" {
+  L=$T/home/worktrees.noindex/widget
+  for c in "W=$L/a; W=\$(pwd)/x; git worktree add \"\$W\"" "W=$L/a; read -r W; git worktree add \"\$W\"" \
+    "W=$L/a; W+=/b; git worktree add \"\$W\"" "W=$L/a; eval \"\$X\"; git worktree add \"\$W\"" \
+    "REPLY=$L/a; git worktree add \"\$REPLY\"" "PWD=$L/a; git worktree add \"\$PWD\"" "OPTARG=$L/a; git worktree add \"\$OPTARG\"" \
+    "W=$L/a git worktree add \"\$W\"" "W=$L/a | true; git worktree add \"\$W\"" "(W=$L/a); git worktree add \"\$W\"" \
+    "false && W=$L/a; git worktree add \"\$W\"" "if x; then W=$L/a; fi; git worktree add \"\$W\"" \
+    "\"W=$L/a\"; git worktree add \"\$W\"" "W=$L/a # x"$'\n'"git worktree add \"\$W\"" "W=~/worktrees.noindex/widget/a; git worktree add \"\$W\"" \
+    "W=$L/a; git worktree add \"\$W-2\""; do
+    run guard "$c"
+    denied
+    [[ "$(reason)" == *"cannot tell where"* ]]
+  done
+  # A $ that expands nothing is never read as $W: the path is the literal $W.
+  run guard "W=$L/a; git worktree add '\$W'"
+  denied
+  run guard "W=$L/a; git worktree add \\\$W"
+  denied
+}
+
 @test "other commands, other worktree subcommands and quoted mentions pass untouched" {
   for c in "echo hi" "git worktree list" "git worktree remove ../x" "git worktree move a b" "git status" \
     "echo 'git worktree add ../x'" "grep -r 'worktree add' ." "jj workspace list" "ls /workspaces"; do
