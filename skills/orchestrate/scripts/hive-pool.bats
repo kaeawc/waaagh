@@ -373,3 +373,55 @@ beat() { ORCHESTRATE_NOW=$((ORCHESTRATE_NOW - ${3:-0})) "$HP" beat --repo "$1" -
   [ "$status" -eq 3 ]
   [ ! -e "$POOL/full" ]
 }
+
+@test "take: a token dated a day ahead (a clock stepped back) is stamped now and stops blocking by T+300 (#752)" {
+  beat o/a 1
+  mkdir -p "$POOL/launch"
+  printf 'o/a %s\n' "$((ORCHESTRATE_NOW + 86400))" >"$POOL/launch/tok-future"
+  printf '%s\to/a\n' "$((ORCHESTRATE_NOW + 86400))" >"$POOL/launches"
+  run hp take --repo o/a --running ""
+  [ "$status" -eq 4 ]
+  [ "$(cat "$POOL/launch/tok-future")" = "o/a 1790510400" ]
+  ORCHESTRATE_NOW=$((ORCHESTRATE_NOW + 299)) run hp take --repo o/a --running ""
+  [ "$status" -eq 4 ]
+  ORCHESTRATE_NOW=$((ORCHESTRATE_NOW + 300)) run hp take --repo o/a --running ""
+  [ "$status" -eq 0 ]
+  [ ! -e "$POOL/launch/tok-future" ]
+}
+
+@test "take: 20 launches dated a day ahead are stamped now and stop the pacer by T+60 (#752)" {
+  beat o/a 9
+  mkdir -p "$POOL"
+  for i in $(seq 1 20); do printf '%s\to/other\n' "$((ORCHESTRATE_NOW + 86400))"; done >"$POOL/launches"
+  run hp take --repo o/a --running ""
+  [ "$status" -eq 5 ]
+  [ "$(wc -l <"$POOL/launches" | tr -d ' ')" = 20 ]
+  ORCHESTRATE_NOW=$((ORCHESTRATE_NOW + 59)) run hp take --repo o/a --running ""
+  [ "$status" -eq 5 ]
+  ORCHESTRATE_NOW=$((ORCHESTRATE_NOW + 60)) run hp take --repo o/a --running ""
+  [ "$status" -eq 0 ]
+}
+
+@test "take: a launch dated 300 s ahead is not clamped; one 301 s ahead is (#752)" {
+  beat o/a 9
+  mkdir -p "$POOL"
+  printf '%s\to/other\n' "$((ORCHESTRATE_NOW + 300))" >"$POOL/launches"
+  run hp take --repo o/a --running ""
+  [ "$status" -eq 0 ]
+  [ "$(head -n 1 "$POOL/launches")" = "$(printf '%s\to/other' "$((ORCHESTRATE_NOW + 300))")" ]
+  printf '%s\to/other\n' "$((ORCHESTRATE_NOW + 301))" >"$POOL/launches"
+  run hp take --repo o/a --running ""
+  [ "$status" -eq 0 ]
+  [ "$(head -n 1 "$POOL/launches")" = "$(printf '%s\to/other' "$ORCHESTRATE_NOW")" ]
+}
+
+@test "full: an end a day ahead is read as an hour ahead (#752)" {
+  beat o/a 1
+  printf 'until=%s\n' "$((ORCHESTRATE_NOW + 86400))" >"$POOL/full"
+  run hp take --repo o/a --running ""
+  [ "$status" -eq 4 ]
+  [[ "$output" == *"no launch until 2026-09-27T13:00:00Z"* ]]
+  run hp full --for 10
+  [ "$output" = "full until 2026-09-27T13:00:00Z" ]
+  [ "$(cat "$POOL/full")" = "until=1790514000" ]
+}
