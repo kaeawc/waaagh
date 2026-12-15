@@ -27,7 +27,8 @@
 #             before one Hive launch: under the pool lock, take a launch token and print its path.
 #             Refused (exit 4) while a `full` backoff is on or free is 0, counting as running for
 #             this repository every launch of the last 60 s and every token held longer (one dated
-#             after now, from a clock stepped back or another host's skew, counts and is kept);
+#             after now, from a clock stepped back or another host's skew, counts and is kept, and
+#             one more than 300 s after now is restamped now);
 #             refused (exit 5) when 20 launches were taken in the last 60 s (the pacer: Hive allows
 #             20 a minute on the account). Each take is recorded as a launch in <pool>/launches.
 #   release --token PATH
@@ -164,6 +165,8 @@ read_clock() {
   full_until=0
   [[ ! -f "$pool/full" ]] || fu=$(sed -n 's/^until=\([0-9]\{1,12\}\)$/\1/p' "$pool/full" 2>/dev/null || true)
   [[ -z "$fu" ]] || full_until=$((10#$fu))
+  # A backoff end more than an hour away is read as an hour away (a clock stepped back).
+  ((full_until <= now + 3600)) || full_until=$((now + 3600))
 }
 
 if [[ "$cmd" == full ]]; then
@@ -297,16 +300,29 @@ fi
 # take: one launch token, under the lock, past the backoff, the pacer and this repository's free.
 pool_lock
 read_clock
-# A launch or token stamped after now (a clock stepped back, or another host's skew) is live, never
-# dropped: only an entry 60 s (a launch) or 300 s (a token) older than now is swept.
+# A launch or token stamped more than 300 s after now (a clock stepped back, or another host's
+# skew) is clamped: it is stamped now, in the file too, so it counts and is kept but expires 60 s
+# (a launch) or 300 s (a token) from now. One stamped up to 300 s after now stays live as written.
+# Only an entry 60 s (a launch) or 300 s (a token) older than now is swept.
+lim=$((now + 300))
 recent=""
 if [[ -f "$pool/launches" ]]; then
+  if awk -F'\t' -v lim="$lim" 'NF == 2 && $1 ~ /^[0-9]+$/ && length($1) <= 12 && $1 + 0 > lim { f = 1 } END { exit !f }' "$pool/launches"; then
+    clamped=$(awk -F'\t' -v now="$now" -v lim="$lim" 'NF == 2 && $1 ~ /^[0-9]+$/ && length($1) <= 12 && $2 ~ /^[a-z0-9._-]+\/[a-z0-9._-]+$/ { print ($1 + 0 > lim ? now : $1) "\t" $2 }' "$pool/launches")
+    printf '%s\n' "$clamped" | put "$pool/launches"
+  fi
   recent=$(awk -F'\t' -v now="$now" 'NF == 2 && $1 ~ /^[0-9]+$/ && length($1) <= 12 && now - $1 < 60 && $2 ~ /^[a-z0-9._-]+\/[a-z0-9._-]+$/' "$pool/launches")
 fi
 held="" n_launch=0
 for t in "$pool/launch"/tok-*; do
   [[ -f "$t" ]] || continue
   read -r t_repo t_at _ <"$t" || true
+  if [[ "$t_repo" =~ ^[a-z0-9._-]+/[a-z0-9._-]+$ && "$t_at" =~ ^[0-9]{1,12}$ ]]; then
+    if ((10#$t_at > lim)); then
+      t_at=$now
+      printf '%s %s\n' "$t_repo" "$now" | put "$t"
+    fi
+  fi
   if [[ "$t_repo" =~ ^[a-z0-9._-]+/[a-z0-9._-]+$ && "$t_at" =~ ^[0-9]{1,12}$ ]] && ((now - 10#$t_at < 300)); then
     # A token still held after its launch left the 60 s window counts on its own.
     ((now - 10#$t_at < 60)) || held+="$t_repo"$'\n'

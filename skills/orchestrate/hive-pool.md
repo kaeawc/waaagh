@@ -52,7 +52,7 @@ Every Hive launch goes through the pool, one at a time:
      tokens held longer count as running for their repository, so two orchestrators on this host
      never both launch into the last slot, and one orchestrator launching several workers against
      the same saved `hive_workers` answer stops at its share. A launch or token dated after now (a
-     clock stepped back) counts too and is kept. A `hive_workers` answer saved after a launch can
+     clock stepped back) counts too and is kept. One dated more than 300 s after now is clamped: stamped now, so it expires from now, and a `full` end more than an hour ahead is read as an hour ahead. A `hive_workers` answer saved after a launch can
      already show that worker, so it counts twice for 60 s (300 s while its token is held): the pool
      only under-launches for that while, so release promptly and re-read `hive_workers` once a tick.
    - **exit 5**: the pacer. Hive allows 20 launches a minute on the account, and 20 takes were
