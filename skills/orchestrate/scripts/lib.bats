@@ -244,3 +244,12 @@ dbranch() { (set -o pipefail; source "$SCRIPTS/_lib.sh" && orch_default_branch "
   [ "$(orch_conf_get "$f" C)" = "a # b" ]
   [ "$(orch_conf_get "$f" D)" = "plain" ]
 }
+
+@test "orch_app_login_into: tinkworks-bot[bot] for tinkworks (any case), waaagh-bot[bot] otherwise, ORCHESTRATE_APP_LOGIN first" {
+  login() { (unset ORCHESTRATE_APP_LOGIN; source "$SCRIPTS/_lib.sh"; orch_app_login_into v "$1"; echo "$v"); }
+  [ "$(login tinkworks/waaagh)" = 'tinkworks-bot[bot]' ]
+  [ "$(login TinkWorks/rust-build)" = 'tinkworks-bot[bot]' ]
+  [ "$(login kaeawc/dotfiles)" = 'waaagh-bot[bot]' ]
+  [ "$(login tinkworks-fork/waaagh)" = 'waaagh-bot[bot]' ]
+  [ "$(ORCHESTRATE_APP_LOGIN='other[bot]'; export ORCHESTRATE_APP_LOGIN; source "$SCRIPTS/_lib.sh"; orch_app_login_into v tinkworks/waaagh; echo "$v")" = 'other[bot]' ]
+}

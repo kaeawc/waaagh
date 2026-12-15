@@ -42,6 +42,9 @@ The full reference is `../orchestrate/routines.md`. Read it first. Also read
    - The cloud environment: take its ID from an existing routine's
      `job_config.ccr.environment_id`, or ask the user.
 
+   The GitHub App is `tinkworks-bot` (App ID 6221913) on a tinkworks repository: already installed
+   on every tinkworks repository, with `GH_APP_ID` and `GH_APP_PRIVATE_KEY` as organization secrets,
+   so add no repository copy. Elsewhere it is `waaagh-bot`, with those secrets on the repository.
    Stop and ask the user about what only they can do: installing the GitHub App, its secrets,
    its permissions (Workflows write too, to merge a PR that changes a workflow file; and Actions
    write: worker-triage re-runs a flake through the broker's `rerun`,
