@@ -47,6 +47,7 @@ per-repo `git-net.env` is read as data and admits only `url.<base>.insteadOf` re
 |---|---|---|---|
 | Implementation lane — routine, fully specified work (the spec settles the outcome; static-analysis fixes such as Detekt or lint) | `general-purpose` | `model: "sonnet"` | yes: code and tests in its worktree, uncommitted |
 | Implementation lane — judgment work (PR doctor, conflict lane, supersede evidence, anything the spec cannot settle) | `general-purpose` | `model: "opus"` | yes: code and tests in its worktree |
+| Formal verification lane — proofs, harnesses and models behind a frozen property file (`roles/formal-verification.md`) | `general-purpose` | `model: "opus"` | yes: proof code in its worktree; never the property file |
 | Premise check before a lane — is the issue still real, is a PR already open | `general-purpose` | `model: "haiku"` (`subagent-hygiene.md`) | no |
 | Scouting / exploration / log grep | `Explore` | `model: "haiku"` | no |
 | Validation — run commands, compact result | `general-purpose` | `model: "haiku"` | no* |

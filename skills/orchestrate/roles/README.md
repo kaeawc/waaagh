@@ -47,6 +47,7 @@ Each file is a complete brief for one single-pass agent. To launch a role:
 | Local sweep | `local-sweep.md` | `general-purpose`, `model: "sonnet"` | evidence-backed closes of bucket A; sweep and batch plan files |
 | Verify batch | `verify-batch.md` | `general-purpose`, `model: "sonnet"` | one verdict comment per issue, evidence-backed closes, issues for twice-reproduced failures |
 | Verification | `verification.md` | `general-purpose`, `model: "sonnet"` | new issues for findings |
+| Formal verification lane | `formal-verification.md` | `general-purpose`, `model: "opus"` | proof harnesses, models and proofs behind a frozen property file, uncommitted; never the property itself |
 | Implementation lane | `implementation-lane.md` | `general-purpose`, `model: "sonnet"` (routine, fully specified) or `model: "opus"` (judgment) | code and tests, as an uncommitted diff in its worktree; the orchestrator commits |
 | PR doctor | `pr-doctor.md` | `general-purpose`, `model: "opus"` | commits on its own PR branches; follow-up issues and thread resolves via `review-followup.sh` |
 | Conflict lane | `conflict-lane.md` | `general-purpose`, `model: "opus"` | resolved markers, uncommitted; stops first on a `supersede-check.sh` SUPERSEDED-CANDIDATE |

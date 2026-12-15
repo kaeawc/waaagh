@@ -96,6 +96,23 @@ conflicted files was removed or weakened (compare the test files at the reviewed
 base branch and at the new head). A missing behaviour or test is a blocker with
 `regression: yes`.
 
+## Frozen property review (formal verification lanes)
+
+When the change comes from a formal verification lane (`roles/formal-verification.md`), your
+prompt names the frozen property file. Check, before anything else:
+1. The property file is byte-identical at the head and on the base branch
+   (`git -C <worktree> diff --quiet <base> <head> -- <property file>` exits 0). Any change, even
+   whitespace, is a blocker.
+2. Every harness, model or theorem states its bound, and the bound used is at least the minimum
+   the property file gives. A missing or lowered bound is a blocker.
+3. The diff adds no assumption, no stub of the function under proof or its reference oracle, no
+   disabled or skipped check, and no `sorry`, `admit` or `axiom` that the property file does not
+   list. Each one found is a blocker.
+4. Where the prompt gives one, the mutation check: the planted bug makes the proof fail.
+
+A `TIMEOUT` the lane reported is not a finding against the lane; it is an owner question about the
+bound or the budget.
+
 ## Verdict
 
 Write the findings to the findings path in your prompt, then reply in under 250 words with a

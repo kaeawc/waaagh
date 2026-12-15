@@ -65,3 +65,21 @@ has() { grep -qF -- "$2" "$1" || { echo "missing in ${1#"$ROOT"/}: $2"; return 1
   has "$SKILL" "\`review-ledger.sh delta --pr N\`"
   has "$D/review-rounds.md" "\`review-ledger.sh delta --pr N\`"
 }
+
+@test "#477: the formal verification lane works behind a frozen property, and the reviewer checks it" {
+  local FV="$D/roles/formal-verification.md"
+  has "$D/roles/README.md" "| Formal verification lane | \`formal-verification.md\` | \`general-purpose\`, \`model: \"opus\"\`"
+  has "$SKILL" "\`roles/formal-verification.md\`"
+  has "$FV" "**Never edit the property file**"
+  has "$FV" "No frozen property file: STOP"
+  has "$FV" "lower a bound below its minimum"
+  has "$FV" "**time budget**"
+  has "$FV" "**Probe small, then raise.**"
+  has "$FV" "**The budget is a stop line.**"
+  has "$FV" "**Time each run in two parts:**"
+  has "$FV" "only its owner may revise it"
+  has "$FV" "| build s | solve s |"
+  has "$D/roles/review.md" "## Frozen property review (formal verification lanes)"
+  has "$D/roles/review.md" "is byte-identical at the head and on the base branch"
+  has "$D/roles/review.md" "the bound used is at least the minimum"
+}
