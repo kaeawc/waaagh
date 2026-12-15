@@ -20,7 +20,7 @@ check() {
 check rust=false docs/ci.md
 check scripts=false docs/ci.md
 check scripts=false docs/ci.md NOTES.md LICENSE
-check rust=false NOTES.md LICENSE-MIT
+check rust=false NOTES.md LICENSE-FSL.md
 check rust=true CONTRIBUTING.md
 check rust=true fly.toml
 check rust=true .github/workflows/deploy.yml

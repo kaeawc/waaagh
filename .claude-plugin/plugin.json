@@ -7,6 +7,6 @@
   },
   "homepage": "https://github.com/tinkworks/waaagh",
   "repository": "https://github.com/tinkworks/waaagh",
-  "license": "MIT",
+  "license": "FSL-1.1-ALv2",
   "keywords": ["orchestration", "agents", "pull-requests", "merge-queue", "issue-triage", "sdlc", "hive", "cloud-agents"]
 }

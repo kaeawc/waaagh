@@ -843,11 +843,8 @@ fn license_is_one_choice_everywhere() {
         |text: &str| text.lines().find_map(|l| l.strip_prefix("license = \"").and_then(|l| l.strip_suffix('"')).map(str::to_owned));
     let spdx = manifest_license(&repo_file("Cargo.toml")).expect("root Cargo.toml sets license");
     let files: Vec<&str> = match spdx.as_str() {
-        "MIT OR Apache-2.0" => vec!["LICENSE-MIT", "LICENSE-APACHE"],
-        // The plugin's own file, older than the service: one LICENSE at the root, none in a crate.
-        "MIT" => vec!["LICENSE"],
-        "Apache-2.0" => vec!["LICENSE-APACHE"],
-        other => panic!("license {other:?}: init.py --license knows MIT, Apache-2.0 and MIT OR Apache-2.0"),
+        "FSL-1.1-ALv2" => vec!["LICENSE-FSL.md"],
+        other => panic!("license {other:?}: init.py --license knows FSL-1.1-ALv2"),
     };
 
     let tracked = git(&root, &["ls-files"]);
@@ -873,14 +870,16 @@ fn license_is_one_choice_everywhere() {
     let readme = repo_file("README.md");
     let section = readme.split("\n## License\n").nth(1).expect("README has a License section");
     let section = section.split("\n## ").next().unwrap_or(section);
-    for name in ["LICENSE", "LICENSE-MIT", "LICENSE-APACHE"] {
+    for name in ["LICENSE", "LICENSE-FSL.md", "LICENSE-MIT", "LICENSE-APACHE"] {
         let linked = section.contains(&format!("]({name})"));
         assert_eq!(linked, files.contains(&name), "README's License section and {name} for {spdx}");
     }
     let contributing = repo_file("CONTRIBUTING.md").replace('\n', " ");
     assert!(contributing.contains(&format!("licensed under {spdx}, as in")), "CONTRIBUTING.md names {spdx}");
     let deny = repo_file("deny.toml");
-    for id in spdx.split(" OR ") {
+    // FSL-1.1-ALv2 is never an allowed dependency license: our own crates are private to cargo-deny.
+    let allowed: Vec<&str> = if spdx == "FSL-1.1-ALv2" { vec![] } else { spdx.split(" OR ").collect() };
+    for id in allowed {
         assert!(deny.contains(&format!("\"{id}\",")), "deny.toml's license allow list lacks {id}");
     }
 }
