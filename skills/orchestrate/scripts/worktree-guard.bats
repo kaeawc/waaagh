@@ -116,6 +116,67 @@ allowed() { [ "$status" -eq 0 ] && [ -z "$output" ]; }
   denied
 }
 
+@test "a continuation line after && || or | does not run in sequence: its assignment is not trusted (#700)" {
+  L=$T/home/worktrees.noindex/widget
+  for op in '&&' '||' '|'; do
+    run guard "W=$T/elsewhere/x; false $op"$'\n'"W=$L/a; git worktree add \"\$W\""
+    denied
+    [[ "$(reason)" == *"cannot tell where"* ]]
+  done
+  # A blank line after a plain line is still a sequence: the issue's example over several lines.
+  run guard "W=$L/a"$'\n\n'"git worktree add \"\$W\" -b a"
+  allowed
+}
+
+@test "a value with a redirection or any other shell character is not a literal (#700)" {
+  L=$T/home/worktrees.noindex/widget
+  for v in "$T/elsewhere/x>$T/z.noindex" "$T/elsewhere/x<$L" "$T/elsewhere/x>>$T/z.noindex" "$T/elsewhere/x&>$T/z.noindex" \
+    "$T/elsewhere/x!$L" "$T/elsewhere/x{a,b}$L" "$T/elsewhere/x^$L"; do
+    run guard "W=$v; git worktree add \"\$W\""
+    denied
+  done
+  run guard "W=$L/a-1.2_b@c%d+e=f:g,h; git worktree add \"\$W\""
+  allowed
+}
+
+@test "a command that can set a variable by a computed name, or run code later, turns resolution off (#700)" {
+  L=$T/home/worktrees.noindex/widget
+  E=$T/elsewhere/x
+  printf 'x\n' >"$T/f"
+  for c in "N=W; W=$L/a; printf -v \"\$N\" %s $E; git worktree add \"\$W\"" "N=W; W=$L/a; export \"\$N=$E\"; git worktree add \"\$W\"" \
+    "N=W; W=$L/a; read -r \"\$N\" < $T/f; git worktree add \"\$W\"" "N=W; W=$L/a; : \$((\$N=1)); git worktree add \"\$W\"" \
+    "N=W; W=$L/a; : \$[\$N=1]; git worktree add \"\$W\"" "N=W; W=$L/a; ((\$N=1)); git worktree add \"\$W\"" \
+    "N=W; W=$L/a; let \"\$N=1\"; git worktree add \"\$W\"" "N=W; W=$L/a; declare \"\$N=$E\"; git worktree add \"\$W\"" \
+    "N=W; W=$L/a; typeset \"\$N=$E\"; git worktree add \"\$W\"" "N=W; W=$L/a; readonly \"\$N=$E\"; git worktree add \"\$W\"" \
+    "N=W; W=$L/a; mapfile -t \"\$N\" < $T/f; git worktree add \"\$W\"" "N=W; W=$L/a; getopts a \"\$N\"; git worktree add \"\$W\"" \
+    "N=W; W=$L/a; eval \"\$N=$E\"; git worktree add \"\$W\"" "W=$L/a; source $T/f; git worktree add \"\$W\"" \
+    "W=$L/a; . $T/f; git worktree add \"\$W\"" "N=W; W=$L/a; A[\$N=1]=x; git worktree add \"\$W\"" \
+    "N=W; W=$L/a; [[ \$N=1 -eq 1 ]]; git worktree add \"\$W\""; do
+    run guard "$c"
+    denied
+    [[ "$(reason)" == *"cannot tell where"* ]]
+  done
+}
+
+@test "a trap, alias, function, shell option or hook before the git command turns resolution off (#700)" {
+  L=$T/home/worktrees.noindex/widget
+  E=$T/elsewhere/x
+  for c in "trap 'W=$E' DEBUG; W=$L/a; git worktree add \"\$W\"" "W=$L/a; trap 'W=$E' DEBUG; git worktree add \"\$W\"" \
+    "alias x='W=$E'"$'\n'"W=$L/a; x; git worktree add \"\$W\"" "W=$L/a; alias x='W=$E'"$'\n'"x; git worktree add \"\$W\"" \
+    "f() { :; }; W=$L/a; f; git worktree add \"\$W\"" "W=$L/a; f() { :; }; f; git worktree add \"\$W\"" \
+    "function f { :; }; W=$L/a; f; git worktree add \"\$W\"" "set -o functrace; W=$L/a; git worktree add \"\$W\"" \
+    "W=$L/a; setopt aliases; git worktree add \"\$W\"" "W=$L/a; enable -n cd; git worktree add \"\$W\"" \
+    "W=$L/a; builtin cd .; git worktree add \"\$W\"" "W=$L/a; command_not_found_handler=1; git worktree add \"\$W\"" \
+    "W=$L/a; precmd_functions=x; git worktree add \"\$W\"" "W=$L/a; preexec_functions=x; git worktree add \"\$W\""; do
+    run guard "$c"
+    denied
+    [[ "$(reason)" == *"cannot tell where"* ]]
+  done
+  # What runs after the git command does not matter, and plain commands between are fine.
+  run guard "W=$L/a; mkdir -p $L; git worktree add \"\$W\" -b a && trap 'x' EXIT"
+  allowed
+}
+
 @test "other commands, other worktree subcommands and quoted mentions pass untouched" {
   for c in "echo hi" "git worktree list" "git worktree remove ../x" "git worktree move a b" "git status" \
     "echo 'git worktree add ../x'" "grep -r 'worktree add' ." "jj workspace list" "ls /workspaces"; do

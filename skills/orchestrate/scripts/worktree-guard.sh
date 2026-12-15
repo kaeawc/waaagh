@@ -11,8 +11,9 @@
 #   Allowed besides: a path built by "$(wt-root.sh path NAME)", and $TMPDIR. $NAME or ${NAME}
 #   (alone or before /...) is read as the literal an earlier `NAME=literal; ...` in the same command
 #   set it to (#700), when the command is a plain list (no subshell, pipe into it, compound, comment,
-#   here-document or backquote), NAME is not one the shell sets itself and nothing in between names
-#   it. A path built from any other variable or substitution is denied: the hook cannot tell where
+#   here-document, backquote or arithmetic), NAME is not one the shell sets itself, nothing in between
+#   names it and nothing before can set a variable by another name (printf -v, read, export, trap,
+#   alias, a function ...). A path built from any other variable or substitution is denied: the hook cannot tell where
 #   it lands.
 #   Temp dirs: $WAAAGH_LANE_TEMP (colon list), default /tmp:/private/tmp:/var/folders:$TMPDIR.
 #   Active on macOS (Spotlight's host) unless WAAAGH_WORKTREE_GUARD=off; =on makes it active
@@ -109,11 +110,14 @@ shell_set() {
   esac
   return 1
 }
-# literal VALUE: a value that means the same quoted or not: no expansion, splitting or globbing.
+# literal VALUE: a value that means the same quoted or not: no expansion, splitting, globbing or
+# redirection. Only a plain path charset; letters spelled out, so no locale widens a range.
 literal() {
-  case "$1" in "" | =* | *[\$\`~*?\[\\]* | *[[:space:]]*) return 1 ;; esac
+  case "$1" in "" | =* | *[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._/@%+=:,-]*) return 1 ;; esac
   return 0
 }
+# off: forget every known value and trust no later assignment.
+off() { var_names=() var_vals=(); straight=no; }
 # remember NAME VALUE: NAME now holds VALUE ("" for unknown).
 remember() {
   local k
@@ -174,10 +178,18 @@ track() {
     all=no; head=${words[k]}; break
   done
   case "$head" in
-    if | then | else | elif | fi | do | done | while | until | for | case | 'esac' | select | function | repeat | foreach | coproc | '{' | '}') straight=no ;;
-    eval | source | . | builtin | command | exec | typeset | declare) var_names=() var_vals=(); straight=no ;;
+    if | then | else | elif | fi | do | done | while | until | for | case | 'esac' | select | repeat | foreach | coproc | '{' | '}') straight=no ;;
+    # Each can set a variable by a computed name, run code later or elsewhere, or change how a
+    # later command runs: from here on nothing is known (#700).
+    eval | source | . | builtin | command | exec | enable | disable | typeset | declare | local | export | readonly | integer | float | private) off ;;
+    read | mapfile | readarray | getopts | let | unset | printf | print | vared | wait | zparseopts | zstyle | strftime | sysread | zformat | zstat | getln | zle) off ;;
+    trap | alias | unalias | function | set | setopt | unsetopt | shopt | emulate | autoload | zmodload | fc | r | test | '[' | '[[') off ;;
   esac
-  case " ${words[*]} " in *IFS*) var_names=() var_vals=(); straight=no ;; esac
+  for ((k = 0; k < ${#words[@]}; k++)); do
+    case "${words[k]}" in
+      *IFS* | *'['* | *']'* | command_not_found_handl* | precmd* | preexec* | chpwd* | periodic* | zshexit* | TRAP*) off ;;
+    esac
+  done
   if [[ "$all" == yes && "$straight" == yes && "$seq" == yes ]]; then
     for ((k = 0; k < ${#words[@]}; k++)); do
       is_assign "$k"
@@ -285,7 +297,8 @@ analyze() {
 # escape starts (-1: none), so a quoted "NAME=..." is not taken for an assignment.
 words=() wqs=() w="" inword=no i=0 n=${#cmd} q="" qstart=-1
 # What the splitter does not model hides where an assignment runs: trust none (#700).
-case "$cmd" in *'#'* | *'<<'* | *'`'* | *"\$'"*) straight=no ;; esac
+# $(( )) and $[ ] can assign by a computed name (#700).
+case "$cmd" in *'#'* | *'<<'* | *'`'* | *"\$'"* | *'$(('* | *'$['*) straight=no ;; esac
 rest=$cmd
 while [[ "$straight" == yes && "$rest" == *'${'* ]]; do
   rest=${rest#*'${'}
@@ -298,8 +311,11 @@ flush_cmd() {
     analyze "${words[@]}"
     track "$1"
   fi
-  case "$1" in '(' | ')') straight=no ;; esac
-  prev_sep=$1 words=() wqs=()
+  # A subshell, (( )) or a function definition: what it runs is not modelled (#700).
+  case "$1" in '(' | ')') off ;; esac
+  # A line that ends in && || or | continues on the next: it keeps that separator (#700).
+  if ((${#words[@]})) || [[ "$1" != nl ]]; then prev_sep=$1; fi
+  words=() wqs=()
 }
 quoted() { ((qstart >= 0)) || qstart=${#w}; }
 # dollar: append the $ at i, as $ when a name, { or ( follows it, else as $\.
