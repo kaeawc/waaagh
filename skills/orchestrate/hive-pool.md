@@ -42,18 +42,38 @@ A repository running more than its share gets free 0 and launches nothing until 
 finish. Nothing is cancelled to rebalance: cancelling a worker needs the owner's yes. The share is
 recomputed every tick, so it follows demand within one tick.
 
-## Races and "Session limit reached"
+## Launching: take a token, release it, back off on "full"
 
-Two orchestrators can both see a free slot and launch in the same minute. Hive's own limit settles
-that race. A launch answered "Session limit reached" means the account is **full**: launch nothing
-more on Hive this tick, put the issue back to be planned next tick (cloud routines may take it),
-and do not count it as a worker failure, a retry or a strike against the issue. Hive also limits
-launches to 20 a minute; launch Hive workers one at a time.
+Every Hive launch goes through the pool, one at a time:
+
+1. `hive-pool.sh take --repo O/R --workers FILE` before the launch. It takes the pool lock
+   (`_slots.sh`'s `slot_lock` on the pool directory) and prints a token path, or refuses:
+   - **exit 4**: no free slot. A `full` backoff is on, or free is 0. Launches of the last 60 s and
+     tokens held longer count as running for their repository, so two orchestrators on this host
+     never both launch into the last slot, and one orchestrator launching several workers against
+     the same saved `hive_workers` answer stops at its share. A launch or token dated after now (a
+     clock stepped back) counts too and is kept. A `hive_workers` answer saved after a launch can
+     already show that worker, so it counts twice for 60 s (300 s while its token is held): the pool
+     only under-launches for that while, so release promptly and re-read `hive_workers` once a tick.
+   - **exit 5**: the pacer. Hive allows 20 launches a minute on the account, and 20 takes were
+     recorded on this host in the last 60 s. The message says when the next one is allowed.
+2. Launch with `hive_launch_session`.
+3. `hive-pool.sh release --token PATH` when the launch returns, whatever its answer. A token not
+   released expires 300 s after its take.
+4. If Hive answered "Session limit reached", run `hive-pool.sh full` (default 600 s, about one
+   tick; `--for SECONDS`, 1 to 3600). The account is **full**: every orchestrator on this host then
+   gets free 0 and `take` exit 4 until it ends. Launch nothing more on Hive this tick, put the
+   issue back to be planned next tick (cloud routines may take it), and do not count it as a
+   worker failure, a retry or a strike against the issue.
+
+Two orchestrators on different hosts can still both see a free slot in the same minute; Hive's own
+limit settles that race, and the `full` backoff then holds this host back.
 
 ## Where the pool lives
 
 On one host the pool is `~/.claude/orchestrate/hive-pool/` (`--pool DIR`, or
-`ORCHESTRATE_HIVE_POOL`). Beats are written under a flock on `demand.lock`; reads need no lock,
-because each write replaces the file whole. Cloud orchestrators in traveling mode do not see this
+`ORCHESTRATE_HIVE_POOL`). Beats are written under a flock on `demand.lock`; `full`, `launches` and
+the tokens in `launch/` under the pool lock. Reads need no lock, because each write replaces the
+file whole (a temp file and `mv`). Cloud orchestrators in traveling mode do not see this
 directory: until the travel state store carries a demand file per repository, they take part only
 through the running counts that Hive reports.
