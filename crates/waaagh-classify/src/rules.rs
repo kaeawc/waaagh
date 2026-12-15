@@ -194,7 +194,9 @@ mod tests {
         check("rust=false", &["skills/orchestrate/SKILL.md", "hooks/hooks.json", "models/README.md", ".mcp.json"]);
         check("rust=true", &["docs/example/Cargo.toml"]);
         check("rust=false", &["_typos.toml", ".editorconfig"]);
-        check("rust=false", &[".bazelrc", "bazel/crate.bzl", "buildbuddy.yaml", "docs/bazel.md"]);
+        check("rust=false", &[".bazelrc", "bazel/crate.bzl", "docs/bazel.md"]);
+        // apps/waaagh/tests/e2e.rs reads it (#765).
+        check("rust=true", &[".github/workflows/bazel.yml"]);
         check("rust=false", &["scripts/template/init.py", "scripts/template/update.sh"]);
         check("rust=false", &["dev/test.sh", "actions/app-broker/action.yml", ".claude-plugin/plugin.json"]);
         check("rust=true", &["ci/tools.txt"]);
