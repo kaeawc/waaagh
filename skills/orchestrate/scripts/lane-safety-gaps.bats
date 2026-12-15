@@ -531,6 +531,92 @@ unregister_lane() { rm -f "$ORCHESTRATE_STATE_DIR/o__r/lanes.tsv"; }
   [[ "$out" == *"the check took too long"* ]]
 }
 
+# many_rows N: a lanes.tsv of N live rows for worktrees that are not this lane, with no symlink
+# along their paths (#707).
+many_rows() {
+  mkdir -p "$ORCHESTRATE_STATE_DIR/many"
+  awk -v n="$1" 'BEGIN { for (i = 1; i <= n; i++) printf "/nonexistent-707/r%d/lane-%d\twork/%d-x\t%d\tsrc/\tlane-agent\tpr-open\n", i % 7, i, i, i }' >"$ORCHESTRATE_STATE_DIR/many/lanes.tsv"
+}
+# probed CMD CWD: the hook judges CMD; its decision in out, and in $T/probe one line per lane lookup
+# and per row it resolved (WAAAGH_LANE_SAFETY_PROBE). Not xtrace: under bashcov the trace is bashcov's.
+probed() {
+  : >"$T/probe"
+  out=$(WAAAGH_LANE_SAFETY_PROBE="$T/probe" "$SCRIPTS/lane-safety.sh" <<<"$(payload "$1" "$2")")
+}
+# count ERE: the probe lines matching ERE.
+count() { awk -v re="$1" '$0 ~ re { n++ } END { print n + 0 }' "$T/probe"; }
+
+@test "a command nothing refuses never looks the lane up, however many lanes.tsv rows (#707)" {
+  local out n1 n1000
+  many_rows 1000
+  probed uptime "$LANE"
+  [ -z "$out" ]
+  [ "$(count lane_lookup)" -eq 0 ]
+  unregister_lane
+  probed uptime "$LANE"
+  [ -z "$out" ]
+  [ "$(count lane_lookup)" -eq 0 ]
+  # A refusal looks it up once, and resolves (pwd -P) no row whose path no symlink can change: none
+  # with 1,000 rows, as with one.
+  probed "rm -rf $MAIN/x" "$LANE"
+  [ "$(jq -r .hookSpecificOutput.permissionDecision <<<"$out")" = ask ]
+  [ "$(count '^lane_lookup$')" -eq 1 ]
+  n1000=$(count '^resolve ')
+  many_rows 1
+  probed "rm -rf $MAIN/x" "$LANE"
+  n1=$(count '^resolve ')
+  [ "$n1000" -eq 0 ]
+  [ "$n1" -eq 0 ]
+  # A row below a symlink is resolved, and only that one.
+  ln -s /nonexistent-707 "$T/sym"
+  many_rows 1000
+  printf '%s\tb\t1\tf\ta\tactive\n' "$T/sym/w" >>"$ORCHESTRATE_STATE_DIR/many/lanes.tsv"
+  probed "rm -rf $MAIN/x" "$LANE"
+  [ "$(jq -r .hookSpecificOutput.permissionDecision <<<"$out")" = ask ]
+  [ "$(count '^resolve ')" -eq 1 ]
+  [ "$(count "^resolve $T/sym/w\$")" -eq 1 ]
+  register_lane "$LANE"
+  many_rows 1000
+  probed "rm -rf $MAIN/x" "$LANE"
+  [ "$(jq -r .hookSpecificOutput.permissionDecision <<<"$out")" = deny ]
+}
+
+@test "the lookup finds a lane through a symlinked row among 1,000, and no other (#707)" {
+  local W="echo x > $HOME/.claude/notes.md" L="$ORCHESTRATE_STATE_DIR/many/lanes.tsv"
+  unregister_lane
+  many_rows 1000
+  ln -s "$T" "$T/alias"
+  ln -s "$LANE" "$T/l2"
+  mkdir -p "$T/elsewhere"
+  ln -s "$T/elsewhere" "$T/l3"
+  expect ask "$W" "$LANE" "no registered lane"
+  printf '%s\tb\t1\tf\ta\tactive\n' "$T/l3" >>"$L"
+  expect ask "$W" "$LANE" "no registered lane"
+  printf '%s\tb\t1\tf\ta\tactive\n' "$T/alias/lane" >>"$L"
+  expect deny "$W" "$LANE" "writes outside"
+  many_rows 1000
+  printf '%s\tb\t1\tf\ta\tactive\n' "$T/l2" >>"$L"
+  expect deny "$W" "$LANE" "writes outside"
+  done_
+}
+
+@test "a timeout the worker never looked the lane up for still denies in a known lane (#707)" {
+  local out L="$ORCHESTRATE_STATE_DIR/many/lanes.tsv"
+  export WAAAGH_LANE_SAFETY_TEST_STALL=4 WAAAGH_LANE_SAFETY_DEADLINE=1
+  many_rows 1000
+  out=$("$SCRIPTS/lane-safety.sh" <<<"$(payload uptime "$LANE")")
+  [ "$(jq -r .hookSpecificOutput.permissionDecision <<<"$out")" = deny ]
+  [[ "$out" == *"[ls-deadline]"* ]]
+  [ "$(awk -F'\t' 'END { print $2 "|" $4 }' "$ORCHESTRATE_STATE_DIR/lane-safety/decisions.tsv")" = "deny|$LANE" ]
+  unregister_lane
+  out=$("$SCRIPTS/lane-safety.sh" <<<"$(payload uptime "$LANE")")
+  [ "$(jq -r .hookSpecificOutput.permissionDecision <<<"$out")" = ask ]
+  ln -s "$T" "$T/alias"
+  printf '%s\tb\t1\tf\ta\tactive\n' "$T/alias/lane" >>"$L"
+  out=$("$SCRIPTS/lane-safety.sh" <<<"$(payload uptime "$LANE")")
+  [ "$(jq -r .hookSpecificOutput.permissionDecision <<<"$out")" = deny ]
+}
+
 @test "a command holding the tokenizer's mark bytes is refused, so it cannot forge a quote (#387 review)" {
   local c
   for c in $'echo \026; rm -rf ~' $'bash -c \'echo \026; rm -rf ~\'' $'echo x \026 > out/a; rm -rf hm/.ssh' $'ls \021' $'ls \001' $'ls \002' $'ls \036' $'ls \037' \

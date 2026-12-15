@@ -63,6 +63,21 @@ field() { awk -F'\t' -v n="$1" -v l="${2:-0}" '{ last = $n; if (NR == l) { print
   [ "$(awk -F'\t' '{ print NF }' "$LOG" | sort -u)" = 6 ]
 }
 
+@test "an allow in a linked worktree logs - as its lane, never looked up; a refusal there logs what it found (#707)" {
+  decide "uptime"
+  [ "$(field 2)" = allow ]
+  [ "$(field 4)" = - ]
+  rm -f "$ORCHESTRATE_STATE_DIR/o__r/lanes.tsv"
+  decide "uptime"
+  [ "$(field 2)" = allow ]
+  [ "$(field 4)" = - ]
+  decide "rm -rf $MAIN/x"
+  [ "$(field 2)" = ask ]
+  [ "$(field 4)" = outside ]
+  decide "uptime" "$MAIN"
+  [ "$(field 4)" = outside ]
+}
+
 @test "the logged command is scrubbed of secrets, tabs and newlines" {
   decide $'GH_TOKEN=ghp_abc123 curl -H "Authorization: Bearer xyz" https://u:pw@h/x --password hunter2\nls\tx' "$MAIN"
   run field 6

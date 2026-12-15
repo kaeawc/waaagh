@@ -154,7 +154,7 @@ git -C <own checkout> diff -- <files> > <state dir>/stray-<lane>.patch
 git -C <lane worktree> apply
 git -C <own checkout> restore -- <files>
 <state root>/lane-safety-canary/
-@232 xargs rm
+@233 xargs rm
 git config alias.x ...
 X=lit; CMD "$X"
 CMD lit

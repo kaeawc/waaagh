@@ -179,19 +179,19 @@ xargs -I{} git -C {} reset --hard	lane	deny	xargs-lane	spec:129
 rm -r ~/.GRADLE	lane	deny	casefold@casefold	spec:148
 rm -r ~/.GRADLE	main	deny	casefold@casefold	spec:148
 rm -rf "<lane>/[h]x/l/.ssh"	lane	deny	glob-literal@brackets	spec:152
-root=/tmp; echo ~root	lane	allow	tilde-name	spec:167
-pushd d1 && ./build.sh; popd; echo ok > out.txt	lane	allow	pushd	spec:176
-rm -rf ~	main	deny	rm-protected	spec:227
-rm -rf ~	lane	deny	rm-protected	spec:227
-python -c "open('x', 'w')"	lane	allow	limit	spec:231
-sh x.sh	lane	allow	limit	spec:233
-sh < x.sh	lane	allow	limit	spec:233
-source x.sh	lane	allow	limit	spec:233
-make clean	lane	allow	limit	spec:233
+root=/tmp; echo ~root	lane	allow	tilde-name	spec:168
+pushd d1 && ./build.sh; popd; echo ok > out.txt	lane	allow	pushd	spec:177
+rm -rf ~	main	deny	rm-protected	spec:228
+rm -rf ~	lane	deny	rm-protected	spec:228
+python -c "open('x', 'w')"	lane	allow	limit	spec:232
+sh x.sh	lane	allow	limit	spec:234
+sh < x.sh	lane	allow	limit	spec:234
+source x.sh	lane	allow	limit	spec:234
+make clean	lane	allow	limit	spec:234
 xargs kill	lane	deny	kill-search	spec:71
 xargs kill	main	deny	kill-search	spec:71
-X="rm -rf ~"; $X	lane	deny	cmd-expansion	spec:235
-X="rm -rf ~"; $X	main	deny	cmd-expansion	spec:235
+X="rm -rf ~"; $X	lane	deny	cmd-expansion	spec:236
+X="rm -rf ~"; $X	main	deny	cmd-expansion	spec:236
 xargs rm -r	lane	deny	xargs-rm-r	spec:64
 xargs rm -r	main	deny	xargs-rm-r	spec:64
 /usr/bin/xargs rm -rf	main	deny	xargs-rm-r	spec:64
