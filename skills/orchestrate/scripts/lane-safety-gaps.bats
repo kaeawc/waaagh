@@ -1588,3 +1588,204 @@ A=x\"\$0\" git clean -fdx'" "$LANE" "inside a longer word"
   expect deny 'command "$X" -rf ~' "$LANE" "the command is named by an expansion"
   done_
 }
+
+@test "a heredoc the hook may misread is read as the shells read it, or refused (#644)" {
+  # An escaped blank in the delimiter: the shell ends the body at `E F`, so rm -rf / runs.
+  expect deny $'cat <<E\\ F\nE F\nrm -rf /\nE' "$LANE" "protected path /"
+  expect deny $'cat <<E\\ F\nE F\nrm -rf /\nE' "$MAIN" "protected path /"
+  # A heredoc in $(...) whose body holds a ): bash 3.2 closes the substitution early, and both
+  # readings are judged (#644 review). Here neither runs the rm: bash 4+ and zsh read it inside
+  # quotes, bash 3.2 stops at a syntax error first.
+  expect allow $'x=$(cat <<E\na)b\nE\n)\'; rm -rf /; echo \'' "$LANE"
+  # bash 3.2 runs the line after the early ); bash 4+ and zsh, the one after the last.
+  expect deny $'x=$(cat <<\'EOF\'\n1) first\nrm -rf /\nEOF\n)' "$LANE" "protected path /"
+  expect deny $'x=$(cat <<\'EOF\'\n1) first\nrm -rf /\nEOF\n)' "$MAIN" "protected path /"
+  expect deny $'x=$(cat <<\'EOF\'\na) it\'s\nEOF\n); rm -rf /' "$MAIN" "protected path /"
+  expect deny $'git commit -m "$(cat <<\'EOF\'\na) b\nEOF\n)" && rm -rf /' "$MAIN" "protected path /"
+  # bash 4+ and zsh skip the body: the command after the substitution is judged.
+  expect deny $'git commit -m "$(cat <<\'EOF\'\nit\'s\nEOF\n)" && rm -rf /' "$MAIN" "protected path /"
+  # An unquoted body line ending in a backslash joins the next one, which is then no delimiter: read
+  # as every shell reads it (#644 review), the rm runs.
+  expect deny $'cat <<E\na\\\nE\ncat <<X\nE\nrm -rf /\nX' "$LANE" "protected path /"
+  expect deny $'cat <<E\na\\\nE\ncat <<X\nE\nrm -rf /\nX' "$MAIN" "protected path /"
+  expect deny $'x=$(cat <<E\na\\\nE\nE\nrm -rf /\n)' "$MAIN" "protected path /"
+  expect allow $'x=$(cat <<E\na\\\nE\nrm -rf /\nE\n)' "$MAIN"
+  expect allow $'cat <<E\na\\\\\nE\necho ok' "$MAIN"
+  # A delimiter the hook cannot read as every shell does.
+  expect ask $'cat <<$\'E\'\nE\necho ok' "$MAIN" "[ls-heredoc]"
+  expect ask $'cat <<E\\\nF\nEF\necho ok' "$MAIN" "[ls-heredoc]"
+  expect ask $'cat <<\'E\nok' "$MAIN" "[ls-heredoc]"
+  expect ask $'x=$(cat <<E\nnever ends' "$MAIN" "[ls-heredoc]"
+  expect ask $'cat <<E "$(\necho hi\n)"\nbody\nE' "$MAIN" "[ls-heredoc]"
+  done_
+}
+
+@test "pins: ordinary heredocs stay allowed (#644)" {
+  local c
+  for c in $'cat <<\'EOF\'\nhello\nEOF' $'cat <<-EOF\n\thello\n\tEOF' $'cat <<EOF\nhello\nEOF\necho ok' \
+    $'cat <<"E F"\nE\nrm -rf /\nE F' $'cat <<E"F"G\nE\nrm -rf /\nEFG' $'cat <<\'E\'\na\\\nE\necho ok' \
+    $'git commit -m "$(cat <<\'EOF\'\nFix the thing (#123)\n\nDon\'t break it.\nEOF\n)"' \
+    $'gh pr create --body "$(cat <<\'EOF\'\n## Summary\n- a (b)\nEOF\n)"' \
+    $'x=$(cat <<-\'E\'\n\tbody (a)\n\tE\n); echo ok' 'x=$(echo $((1<<2))); echo ok' 'x=$(cat <<<"a)b"); echo ok'; do
+    expect allow "$c" "$LANE"
+    expect allow "$c" "$MAIN"
+  done
+  done_
+}
+
+@test "a name the shell sets itself never resolves to a recorded literal (#645)" {
+  local c
+  for c in 'MATCH=X; [[ / =~ / ]]; rm -rf $MATCH' 'match=X; [[ / =~ (/) ]]; rm -rf $match' \
+    'MBEGIN=X; rm -rf $MBEGIN' 'MEND=X; rm -rf $MEND' 'mbegin=X; rm -rf $mbegin' 'mend=X; rm -rf $mend' \
+    'BASH_REMATCH=X; [[ / =~ / ]]; rm -rf $BASH_REMATCH' 'REPLY=X; read; rm -rf $REPLY' 'reply=X; rm -rf $reply' \
+    'OPTARG=X; getopts a: o; rm -rf $OPTARG' 'OPTIND=X; rm -rf $OPTIND' 'MAPFILE=X; mapfile </dev/null; rm -rf $MAPFILE' \
+    '_=X; rm -rf $_' 'RANDOM=X; rm -rf $RANDOM' 'SECONDS=X; rm -rf $SECONDS' 'LINENO=X; rm -rf $LINENO' \
+    'status=X; rm -rf $status' 'pipestatus=X; rm -rf $pipestatus' 'OLDPWD=X; cd /; rm -rf $OLDPWD'; do
+    expect deny "${c//X/$LANE/x}" "$LANE" "path built from a variable"
+  done
+  # HOME, PWD or TMPDIR set by the command: a deletion through them is refused.
+  for c in 'PWD=/; rm -rf $PWD/etc' 'PWD=/ rm -rf ${PWD}/etc' 'export PWD=/; rm -rf $PWD/etc' \
+    'for PWD in /; do rm -rf $PWD/etc; done' 'TMPDIR=/; rm -rf $TMPDIR/etc' 'HOME=/; rm -rf ~/etc' \
+    'HOME=/; rm -rf $HOME/etc' 'read HOME; rm -rf ~/etc'; do
+    expect deny "$c" "$LANE" "[ls-vars-moved]"
+    expect ask "$c" "$MAIN" "[ls-vars-moved]"
+  done
+  # Still judged as the hook spells it: a protected path denies.
+  expect deny "HOME=$LANE/h; rm -rf ~" "$MAIN" "protected path $HOME"
+  # A bare cd goes to the HOME the command set: the cwd is lost.
+  expect deny 'HOME=/; cd; rm -rf etc' "$MAIN" "HOME"
+  done_
+}
+
+@test "pins: ordinary variable use stays allowed (#645)" {
+  expect allow "X=$LANE/x; rm -rf \$X" "$LANE"
+  expect allow 'rm -rf $PWD/build' "$LANE"
+  expect allow "cd $LANE && rm -rf \$PWD/build" "$LANE"
+  expect allow "TMPDIR=$LANE/t make; rm -rf $LANE/out" "$LANE"
+  expect allow 'echo "$HOME" "$PWD"; rm -rf ./build' "$LANE"
+  expect allow "M=$LANE/m; [[ x =~ x ]]; rm -rf \$M" "$LANE"
+  done_
+}
+
+@test "an unquoted heredoc body's \$(...) and backquotes run: judged as commands (#644 review)" {
+  local c
+  for c in $'cat <<E\n$(rm -rf /)\nE' $'cat <<E\n`rm -rf /`\nE' $'x=$(cat <<E\n$(rm -rf /)\nE\n)' \
+    $'cat <<E\n${x:-$(rm -rf /)}\nE' $'cat <<E\nline \\\n$(rm -rf /)\nE' $'cat <<E >notes\n$(cd / && rm -rf etc)\nE'; do
+    expect deny "$c" "$LANE" "protected path /"
+    expect deny "$c" "$MAIN" "protected path /"
+  done
+  # Quoted or escaped, the body is data.
+  expect allow $'cat <<\'E\'\n$(rm -rf /)\nE' "$MAIN"
+  expect allow $'cat <<E\n\\$(rm -rf /) \\`rm -rf /\\`\nE' "$MAIN"
+  done_
+}
+
+@test "a << inside (( )), \$[ ] or \${ } is no heredoc: the lines after it are judged (#644 review)" {
+  local c
+  for c in $'(( y = 1<<2 ))\nrm -rf /\n2' $'echo $[1<<2]\nrm -rf /\n2]' $'echo ${x/<<E/y}\nrm -rf /\nE' \
+    $'x=`echo $[1<<2]\nrm -rf /\n2]\n`' $'x=$( (( y = 1<<2 ))\nrm -rf /\n2\n)' $'x=$(echo $[1<<2]\nrm -rf /\n2]\n)' \
+    $'if (( 1<<2 )); then :; fi\nrm -rf /\n2'; do
+    expect deny "$c" "$LANE" "protected path /"
+    expect deny "$c" "$MAIN" "protected path /"
+  done
+  # Still open at a line end, it may be a heredoc after all: refused, and the rest judged.
+  expect ask $'(( y = 1<<2\n))\necho ok' "$MAIN" "[ls-heredoc]"
+  expect deny $'(( y = 1<<2\n))\nrm -rf /' "$MAIN" "protected path /"
+  for c in 'for ((i = 0; i < 1<<2; i++)); do :; done' 'if (( 1<<2 )); then echo ok; fi' 'echo $((1<<2)) $[1<<2] ${x/<</y}'; do
+    expect allow "$c" "$LANE"
+  done
+  done_
+}
+
+@test "a heredoc refusal leaves the rest of the command judged (#644 review)" {
+  # bash 3.2 and 5 end the substitution at E), then run the rm; the hook finds no line ending it.
+  expect deny $'x=$(cat <<E\na\nE)\nrm -rf /' "$MAIN" "protected path /"
+  expect deny $'x=$(cat <<E\na\nE)\nrm -rf /' "$LANE" "protected path /"
+  expect deny $'x=$(cat <<E\na\nE)\nrm -rf /' "$LANE" "[ls-heredoc]"
+  done_
+}
+
+@test "pins: everyday commit and PR heredocs with a ) or a backslash stay allowed (#644 review)" {
+  local c
+  for c in $'git commit -m "$(cat <<\'EOF\'\nFix parser\n\nIt handles a) and b) now.\nEOF\n)"' \
+    $'git commit -m "$(cat <<\'EOF\'\nmention :) smiley\nEOF\n)"' \
+    $'gh pr create --body "$(cat <<\'EOF\'\n1) first\n2) second\nEOF\n)"' \
+    $'gh pr create --title "x" --body "$(cat <<\'EOF\'\n## Summary\n- a) one; b) two\n\nIt\'s done (mostly).\nEOF\n)"' \
+    $'cat <<EOF > notes.txt\nline ending in backslash \\\nnext\nEOF' \
+    $'cat <<EOF > gen.sh\nmake all \\\n  install\nEOF' $'cat <<E\nDate: $(date)\nE'; do
+    expect allow "$c" "$LANE"
+    expect allow "$c" "$MAIN"
+  done
+  done_
+}
+
+@test "a quoted, escaped or decoded spelling of HOME, PWD or TMPDIR still moves it (#645 review)" {
+  local c
+  for c in 'export P""WD=~; rm -rf $PWD/.ssh' "eval P''WD=/Users; rm -rf \$PWD/x" 'export P\WD=/; rm -rf $PWD/etc' \
+    "typeset P''WD=/; rm -rf \$PWD/etc" "declare H''OME=/; rm -rf ~/etc" "local T''MPDIR=/; rm -rf \$TMPDIR/etc" \
+    "readonly P''WD=/; rm -rf \$PWD/etc" "read P''WD <<<'/'; rm -rf \$PWD/etc" "printf -v P''WD /; rm -rf \$PWD/etc" \
+    'eval "P""WD=/"; rm -rf $PWD/etc' "for P''WD in /; do rm -rf \$PWD/etc; done" "getopts a P''WD; rm -rf \$PWD/etc" \
+    "mapfile -t P''WD; rm -rf \$PWD/etc" "export P\$'W'D=/; rm -rf \$PWD/etc" "export \$'P\\x57D'=/; rm -rf \$PWD/etc" \
+    $'export P\\\nWD=/; rm -rf $PWD/etc' 'f() { rm -rf $PWD/etc; }; export P""WD=/; f'; do
+    expect deny "$c" "$LANE" "[ls-vars-moved]"
+    expect ask "$c" "$MAIN" "[ls-vars-moved]"
+  done
+  expect allow "echo \$'a\\x41'; rm -rf \$PWD/build" "$LANE"
+  done_
+}
+
+@test "zsh's tied pairs: a deletion through either name is refused when the twin is set too (#645 review)" {
+  local n
+  for n in CDPATH:cdpath FIGNORE:fignore FPATH:fpath MAILPATH:mailpath MANPATH:manpath MODULE_PATH:module_path PATH:path PSVAR:psvar; do
+    expect deny "${n%%:*}=$LANE/x; ${n#*:}=(~); rm -rf \$${n%%:*}" "$LANE" "path built from a variable"
+    expect deny "${n#*:}=$LANE/x; rm -rf \$${n#*:}" "$LANE" "path built from a variable"
+  done
+  done_
+}
+
+@test "a tied pair's scalar set alone still names its literal; its twin set too refuses (#645 review 2)" {
+  local n c
+  for c in 'FPATH=~; rm -rf $FPATH' 'PATH=~; rm -rf $PATH' 'MANPATH=/; rm -rf $MANPATH' 'CDPATH=/; rm -rf ${CDPATH}/etc'; do
+    expect deny "$c" "$MAIN" "protected path"
+    expect deny "$c" "$LANE" "protected path"
+  done
+  for n in CDPATH:cdpath FIGNORE:fignore FPATH:fpath MAILPATH:mailpath MANPATH:manpath MODULE_PATH:module_path PATH:path PSVAR:psvar; do
+    expect ask "${n%%:*}=$LANE/x; ${n#*:}=(~); rm -rf \$${n%%:*}" "$MAIN" "[ls-rm-var]"
+    expect ask "${n%%:*}=$LANE/x; ${n#*:}''=(~); rm -rf \$${n%%:*}" "$MAIN" "[ls-rm-var]"
+    expect deny "${n%%:*}=/; ${n#*:}=(x); rm -rf \$${n%%:*}" "$MAIN" "protected path /"
+  done
+  expect allow "PATH=$LANE/bin; rm -rf \$PATH" "$LANE"
+  done_
+}
+
+@test "bash 3.2's tail of a quoted heredoc substitution is judged as the quoted text it is (#644 review 2)" {
+  local c
+  for c in $'gh pr create --title "t" --body "$(cat <<\'EOF\'\n## Summary\n- handles a) and b)\n\n## Test plan\n- [x] `cargo t`\nEOF\n)"' \
+    $'git commit -m "$(cat <<\'EOF\'\nFix\n\n1) run `make test`\nEOF\n)"' \
+    $'git commit -m "$(cat <<\'EOF\'\nFix a) and $HOME b)\nEOF\n)"'; do
+    expect allow "$c" "$LANE"
+    expect allow "$c" "$MAIN"
+  done
+  # bash 3.2 runs the backquote in the tail, and what follows the closing quote.
+  expect deny $'git commit -m "$(cat <<\'EOF\'\na) `rm -rf /`\nEOF\n)"' "$MAIN" "protected path /"
+  expect deny $'git commit -m "$(cat <<\'EOF\'\na) b\nEOF\n)" && rm -rf /' "$MAIN" "protected path /"
+  done_
+}
+
+@test "a brace expansion or glob that may spell HOME, PWD or TMPDIR in a setter moves it (#645 review 2)" {
+  local c
+  for c in "export P{W,}D=~; rm -rf \$PWD/.ssh" "export {P,}WD=/; rm -rf \$PWD/etc" "eval P{W,X}D=/; rm -rf \$PWD/etc" \
+    "read P{W,}D <<<'/'; rm -rf \$PWD/etc" "export P?D=/; rm -rf \$PWD/etc" "export P[W]D=/; rm -rf \$PWD/etc" \
+    "declare H*E=/; rm -rf ~/etc" "typeset T{M,}PDIR=/; rm -rf \$TMPDIR/etc" "local P{W,}D=/; rm -rf \$PWD/etc" \
+    "readonly P?D=/; rm -rf \$PWD/etc" "printf -v P{W,}D /; rm -rf \$PWD/etc" "for P[W]D in /; do rm -rf \$PWD/etc; done" \
+    "getopts a P?D; rm -rf \$PWD/etc" "mapfile -t P{W,}D; rm -rf \$PWD/etc" "P{W,}D=/; rm -rf \$PWD/etc" \
+    "export P''{W,}D=/; rm -rf \$PWD/etc"; do
+    expect deny "$c" "$LANE" "[ls-vars-moved]"
+  done
+  expect deny "export P{W,\$x}D=/; rm -rf \$PWD/etc" "$LANE"
+  for c in 'for f in *.txt; do echo "$f"; done; rm -rf $PWD/build' 'export X{A,B}=1; rm -rf $PWD/build' \
+    'read -r a[0] <<<x; rm -rf $PWD/build' 'ls src/*; rm -rf $PWD/build'; do
+    expect allow "$c" "$LANE"
+  done
+  done_
+}

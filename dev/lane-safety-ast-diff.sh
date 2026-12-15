@@ -82,6 +82,9 @@ if ! grep -q WAAAGH_LANE_SAFETY_DUMP "$hook"; then
   hook=$work/hook.sh
 fi
 mkdir -p "$work/cwd"
+# Names the shell sets itself (the hook's re_special: RANDOM, PWD, MATCH, REPLY..., #637, #645) are
+# never expandable, whatever shfmt counts: not compared.
+special=$(sed -n "s/^re_special='\\(.*\\)'\$/\\1/p" "$hook" | head -n 1)
 
 # The AST side: shfmt's JSON to the dump's rows (w ROLE Q TEXT per command, with a K; v NAME
 # expandable count), or one "skip REASON" row. Words are rendered as the hook's tokenizer spells
@@ -184,6 +187,7 @@ for f in "${files[@]}"; do
     while IFS=$'\t' read -r _ name ok k; do
       hv=$(awk -F'\t' -v n="$name" '$1 == "v" && $2 == n { print $3 "\t" $4; exit }' <<<"$got")
       hrec=${hv%%$'\t'*} huse=${hv#*$'\t'}
+      [[ -z "$special" || ! "$name" =~ ^$special$ ]] || continue
       hok=no
       [[ "$hrec" != yes || "$huse" != 1 ]] || hok=yes
       [[ "$hok" == "$ok" ]] && continue
