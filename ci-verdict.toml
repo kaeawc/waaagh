@@ -19,7 +19,6 @@ nothing = [
     "LICENSE*",
     "_typos.toml",
     "bazel/**",
-    "buildbuddy.yaml",
     "docs/**",
     "scripts/template/**",
 ]
