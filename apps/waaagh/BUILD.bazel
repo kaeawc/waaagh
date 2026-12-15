@@ -1,0 +1,67 @@
+load("@crates//:defs.bzl", "aliases", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_test")
+load("//bazel:crate.bzl", "crate_files")
+
+exports_files(["Cargo.toml"])
+
+crate_files()
+
+rust_binary(
+    name = "waaagh",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(),
+    lint_config = ":lints",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    visibility = ["//visibility:public"],
+    deps = all_crate_deps(normal = True) + [
+        "//crates/waaagh-client",
+        "//crates/waaagh-core",
+        "//crates/waaagh-db",
+        "//crates/waaagh-jobs",
+        "//crates/waaagh-server",
+        "//crates/waaagh-telemetry",
+        "//crates/waaagh-tls",
+    ],
+)
+
+rust_test(
+    name = "unit",
+    size = "small",
+    aliases = aliases(normal_dev = True, proc_macro_dev = True),
+    crate = ":waaagh",
+    data = ["//:Cargo.toml"],
+    lint_config = ":lints",
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+    deps = all_crate_deps(normal_dev = True) + ["//crates/waaagh-testkit"],
+)
+
+rust_test(
+    name = "e2e",
+    size = "medium",
+    # The license test reads git's file list, which a remote machine doesn't have. `cargo t` runs it.
+    args = ["--skip=license_is_one_choice_"],
+    srcs = glob(["tests/**/*.rs"]),
+    aliases = aliases(normal_dev = True, proc_macro_dev = True),
+    crate_root = "tests/e2e.rs",
+    data = [
+        ":waaagh",
+        "//:repo_files",
+    ],
+    env = {"CARGO_MANIFEST_DIR": "apps/waaagh"},
+    lint_config = ":lints",
+    proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
+    rustc_env = {
+        "CARGO_BIN_EXE_waaagh": "$(rootpath :waaagh)",
+        "CARGO_TARGET_TMPDIR": "/tmp",
+    },
+    deps = all_crate_deps(normal = True, normal_dev = True) + [
+        "//crates/waaagh-client",
+        "//crates/waaagh-core",
+        "//crates/waaagh-db",
+        "//crates/waaagh-jobs",
+        "//crates/waaagh-server",
+        "//crates/waaagh-telemetry",
+        "//crates/waaagh-tls",
+        "//crates/waaagh-testkit",
+    ],
+)

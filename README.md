@@ -12,7 +12,7 @@ on small, tested `gh` scripts, so the expensive model reads verdict lines instea
 ## Install
 
 ```
-/plugin marketplace add kaeawc/waaagh
+/plugin marketplace add tinkworks/waaagh
 /plugin install waaagh@waaagh
 ```
 
@@ -52,7 +52,7 @@ marketplaces do not auto-update by default; turn it on under `/plugin` → Marke
 | `skills/manage-hive-worker/` | Running Hive workers: a cheap triage loop (`hive_workers`, `hive_follow` digests), what each worker state needs, surfacing questions verbatim, steering with confirmed delivery, cancel, takeover and hand-back |
 | `skills/organize-hive-worker/` | Naming Hive workers by one convention and sorting them into sidebar sections, pins and archives, with a propose-then-apply bulk pass (most of it is UI-only) |
 | `skills/hive-learnings/` | Keeping Hive's copies current: the waaagh operations Brain rendered from every campaign's learnings (`hive-brain.sh`), an optional operating-model Brain, the Workers standing instructions, and the spectra MCP server Hive runs in its VMs |
-| `actions/app-broker/` | The App broker as a composite action. A repository's `app-broker.yml` (`app-broker.sh workflow`) pins it to the commit of waaagh's newest release tag as `kaeawc/waaagh/actions/app-broker@<sha> # vX.Y.Z`, which the repository's Dependabot bumps (the Release tag workflow cuts a tag when the action changes; `dev/release-tag.sh`), so a cloud session can have the repository's GitHub App post `orchestrate/review` or merge without ever holding the App's key |
+| `actions/app-broker/` | The App broker as a composite action. A repository's `app-broker.yml` (`app-broker.sh workflow`) pins it to the commit of waaagh's newest release tag as `tinkworks/waaagh/actions/app-broker@<sha> # vX.Y.Z`, which the repository's Dependabot bumps (the Release tag workflow cuts a tag when the action changes; `dev/release-tag.sh`), so a cloud session can have the repository's GitHub App post `orchestrate/review` or merge without ever holding the App's key |
 
 ### Scripts
 
@@ -74,6 +74,7 @@ marketplaces do not auto-update by default; turn it on under `/plugin` → Marke
 | `counters.sh` | Cumulative campaign counters in the ledger (merged, dispatched, closed, owner blockers; today and campaign total) for the tick report (`skills/orchestrate/reporting.md`) |
 | `learning.sh` | Campaign learnings: one file per owner rule or procedural fix, an index in the ledger, `brief --role` for briefs, consolidation (`supersede`, `retire`), `upstream` of repo-agnostic ones as waaagh issues, and `import` of a project's Claude Code feedback memories (dry run unless `--apply`; each memory once) (`skills/orchestrate/learnings.md`) |
 | `hive-brain.sh` | Every campaign's active learnings rendered as one Markdown document for a Hive Brain (global first, then per repository; refuses anything that looks like a credential), and a sync ledger (`hive-brain.json`) whose `status` says whether the Brain is stale (`skills/hive-learnings/SKILL.md`) |
+| `hive-launch.sh` | Launch-time checks for a Hive worker (#459): `snapshot-record`/`snapshot-check` keep each repository's Snapshot id with the hash of the lockfiles, toolchain pins and setup files it was built from (`<state dir>/hive/snapshots.tsv`) and warn when the checkout's hash moved (rebuild it); `one-issue` refuses (exit 3) a brief naming more than one issue unless `--allow-multi`; `context-pack` renders the brief's 3 to 8 files to read first and the files to stay off from an issue's file list or body (`skills/hive-cloud-agent/SKILL.md`) |
 | `issues-ranked.sh` | Open issues updated recently, priority labels and bugs first; `--route` filters to one route for cloud or local dispatch |
 | `issue-candidates.sh` | Leads for already-fixed issues and duplicate titles; `sweep` sorts `needs-local:*` issues into A (closeable), B (fix merged, device check left), C (needs implementation) and D (unclear); `--drop-blocked` moves blocked C rows to a `blocked` bucket naming their blockers |
 | `verify-on-main.sh` | Open issues whose fix merged in a PR that did not close them ("Part of #N"): `scan --apply` labels them `verify-on-main` (left out of the tick's dispatch count and of routing) unless a result on a default-branch SHA after the fix exists, which makes them `closable` (reported with the link, never closed) or, on FAIL, implementation work again; `batch` groups them by platform label for one verification lane each |
@@ -95,15 +96,18 @@ marketplaces do not auto-update by default; turn it on under `/plugin` → Marke
 | `issue-route.sh` | Exactly one route label per actionable issue (`cloud-ready` or `needs-local:*`): route counts and unrouted/multi-routed issues, label bootstrap, and `set` with the local-work comment and a REST fallback |
 | `device-lock.sh` | Exclusive lock for emulators, simulators and attached hardware; token release, PID-reuse detection, `--no-pid`; records the holder's serials or UDIDs and `check`s ownership (AVD suffix, simctl) before device commands |
 | `lane-safety.sh` | PreToolUse hook (wired by `hooks/hooks.json`) enforcing the lane safety contract on Bash calls: denies deleting protected or out-of-lane paths, pattern kills, quitting Simulator.app, shell writes outside the lane worktree, and lane writes, mutating git and edit-tool calls in the orchestrator's own checkout (`lane-forbidden`, #218); asks about backgrounded or silenced destructive commands (`skills/orchestrate/lane-safety.md`) |
+| `permission-log.sh` | PermissionRequest hook (`hooks/hooks.json`, #701), off unless `WAAAGH_PERMISSION_LOG=on`: appends the time, tool and command shape (program and subcommand, never arguments) of each request Claude Code asks the owner about to a local log in the state dir, and never decides one; `report` ranks the shapes and marks the read-only ones, `suggest` prints allow rules for those as advice and never for an interpreter, shell, task runner, `env`, `xargs`, `sudo` or `gh api` |
 | `pr-intake.sh`, `pr-claim.sh` | Find and claim your own open PRs across sessions |
 | `validate.sh` | Run a validation command into a receipt outside the checkout; `check` says whether an independent, passing receipt for the exact current key can be reused |
 | `supersede-check.sh` | Before a conflict repair: SUPERSEDED-CANDIDATE (exit 10) when the PR's issue was closed by another merged PR or its conflict hunks overlap lines later merged PRs added for that issue, with a file/hunk/PR table; `--open` reports duplicate open PRs instead: the one another names in "Supersedes #N" (claims in a cycle: one `CONFLICT` line, none superseded), else a PR whose closing issues (GitHub's closing references) a newer PR on the same base closes all of; a draft never supersedes a ready PR, and a superseder that is itself superseded is followed to the last PR of the chain (#449); read-only |
 | `supersede-label.sh` | The merge pass's action on `supersede-check.sh --open` (#556): `pass` labels each duplicate open PR (both sides of a CONFLICT) `superseded-candidate`, prints `exclude <n>` for pr-ready's `--hold` and one "close #A?" line per pair for the owner, and releases a PR when the owner removes the label or its rival closed without merging (a rival that merged keeps it held: `duplicates merged PR #B`; a duplicate the owner closed is dropped silently; a newer PR joining a chain keeps the PR's hold and since, and relabelling a PR the owner released prints `relabelled <n> ...`, #578); closes nothing; one pass at a time (a flock on the records; not taken in 30 s is exit 3, #578); a failed read is exit 3 (the merge pass warns and goes on). `pr-merge.sh` refuses a labelled PR (exit 14). `report`: the labelled pairs with when each hold began, local only |
 | `regen-merge.sh` | Merge the base into a branch; conflicts only in generated files are resolved by taking the base and regenerating (verified stable); anything else aborts |
 | `registry-merge.sh` | Merge the base into a branch for append-mostly registries (`merge-sensitive` files): resolves conflicts where both sides only add rows (each side's block kept whole next to its related row), then stops on duplicate keys the merge introduced (TOML, JSON, Markdown tables, repeated lines), raised budget baselines and failing `registry-checks`; anything else aborts the merge (#458); `merge-queue.sh` and the rebase bot call it for registry-only conflicts (#560) |
-| `lane-claim.sh` | Duplicate-work guard: refuses a lane whose issue or files an active lane or open PR already covers; keeps `lanes.tsv`; `on-issue` / `closed` name the active lanes to stop when their issue closes |
+| `lane-claim.sh` | Duplicate-work guard: refuses a lane whose issue or files an active lane or open PR already covers; keeps `lanes.tsv`; `on-issue` / `closed` name the active lanes to stop when their issue closes; `rekey` renames a lane without unclaiming it |
+| `external-lane.sh` | External agent lanes (hosted coding agents steered through chat, `skills/orchestrate/external-agents.md`): `reserve` claims an issue in `lanes.tsv` before the dispatch (deduping a session still working with no PR) under a per-agent hourly cap, `bind` keys it by session ID, `release` drops it; `reconcile` against the live sessions (unknown, dead, pending) and `pool` (fewer free candidates than idle lanes) |
 | `decision.sh` | Owner decisions: `record` the "Owner decision (YYYY-MM-DD): ..." comment and clear `needs-decision`, `batch` the open ones into one question with every recommendation listed, `default` takes a stated default instead of a blocking question and queues it, `defaults` lists those for the report, `steps` lists owner-only steps; with `campaign.sh close-policy` and `issue-close.sh --as completed` (`skills/orchestrate/owner-decisions.md`) |
 | `relay.sh` | Peer-session relay ledger (`relay.tsv` in the state dir): `send` composes the message with the owner's words quoted verbatim and an ACK/DONE reply contract, `reply` applies a peer's ACK/DONE lines, `say` gives the exact queued / delivered / acknowledged / done wording for the owner, `check` exits 4 on messages past their window; for Hive workers, `send --hive` prints the `hive_message_session` call, `hive-ack` reads a saved follow answer, `resend` is the one resend and `hive-guard` checks a resume or a 409 relaunch (`skills/orchestrate/session-topology.md`) |
+| `hive-pool.sh` | One weighted fair share of the Hive account's running-session slots across every orchestrator (#718): `beat` publishes a repository's demand to the pool directory, `share`, `free` and `report` read a saved `hive_workers` answer (or `--running` counts); `take` and `release` hold a launch token under the pool lock with a shared pacer of 20 launches a minute, and `full` backs off after "Session limit reached"; `engine-route.sh plan --free hive=auto` uses `free` (`skills/orchestrate/hive-pool.md`) |
 | `gate-slot.sh`, `heavy-build-slot.sh` | Host-wide gate semaphore (default 3) with a per-repo gate environment; named exclusive classes (`--class db`, or `gate_class` in `gate-env.sh`) for checks that must never run at once, such as DB-backed suites (#396); Gradle/Xcode builds run alone with capped workers; each lane gets a private build output dir (TMPDIR, XDG cache, Xcode derived data, Gradle project cache) from `build-dirs.tsv` (`_build_dirs.sh`, overridable per repo); bounded waits, stale-holder reclaim |
 | `shared-build.sh` | Verification and device lanes on one tree fingerprint build once: the first builds into a commit-keyed shared dir under a lock and writes a completion marker, the others wait (bounded) and reuse the artifacts read-only or as a copy; implementation lanes build privately; pruned to a keep count and size cap (`wt-cleanup.sh` build rows) |
 | `update-pace.sh` | Pace CI-starting branch updates (#219): `run --pr N...` calls update-branch in the order given, `gate` / `record` pace other pushers (the merge queue's base merges, the rebase bot); a per-pass cap, a gap between updates and an optional host-load gate (HOLD, BACKOFF or a heavy build defers the rest to the next pass). Off unless `ORCHESTRATE_UPDATE_CAP` / `_GAP` / `_HOST_GATE` are set: set them when CI runs on self-hosted runners on the lanes' host |
@@ -114,7 +118,7 @@ marketplaces do not auto-update by default; turn it on under `/plugin` → Marke
 | `wt-root.sh` | The canonical lane worktree root, `~/worktrees.noindex/<repo>` (Spotlight skips `.noindex`; `WAAAGH_WORKTREE_HOME`, `ORCHESTRATE_WORKTREE_ROOT`): `path [NAME]` for `git worktree add` / `jj workspace add`, and `migrate` (dry run by default) that moves idle trees into it with `git worktree move`, or turns a whole directory into `DIR.noindex` plus a link (`--dir`, also for `.claude/worktrees`) |
 | `worktree-guard.sh` | PreToolUse(Bash) hook (`hooks/hooks.json`, on for macOS): denies `git worktree add` / `jj workspace add` outside a `.noindex` directory, the lane root or a temp dir, naming the path to use; a call that names no worktree costs only the shell start |
 | `worktree-create.sh` | WorktreeCreate / WorktreeRemove hook (`hooks/hooks.json`, #406): Claude Code's own worktrees (`--worktree`, `EnterWorktree`, `isolation: worktree`) are created with `git worktree add -b worktree-<name>` at `wt-root.sh path <name>` from Claude Code's default base, and removed (never forced, branch with `git branch -d`) only when they are this repository's linked worktrees below that root (or `.claude/worktrees`) on their own `worktree-<name>` branch; no hard `jq` dependency |
-| `app-broker.sh` | For cloud sessions, which never hold the waaagh-bot App's key: dispatch the `app-broker.yml` workflow to post the App's `orchestrate/review` status on a PR head, to merge at that head once it is success, to re-run a failed run once, or to start a `workflow_dispatch` workflow on a `work/*` branch or main (`dispatch`, read back with `result`, #659); `check` reads the status back; `workflow` prints the workflow a repository commits, pinned to the `kaeawc/waaagh/actions/app-broker` composite action (#268) |
+| `app-broker.sh` | For cloud sessions, which never hold the GitHub App's key (tinkworks-bot[bot] on tinkworks, waaagh-bot[bot] elsewhere): dispatch the `app-broker.yml` workflow to post the App's `orchestrate/review` status on a PR head, to merge at that head once it is success, to re-run a failed run once, or to start a `workflow_dispatch` workflow on a `work/*` branch or main (`dispatch`, read back with `result`, #659); `check` reads the status back; `workflow` prints the workflow a repository commits, pinned to the `tinkworks/waaagh/actions/app-broker` composite action (#268) |
 | `travel-store.sh` | Traveling mode's state store: `MODE`, the one-writer `LEASE` (take, renew, release; fast-forward-only pushes) and `journal.tsv` per target repository, plus a scan for anything resembling a credential |
 | `travel.sh` | The host's traveling-mode toggle: `enter` hands a campaign to the cloud (ledgers into the store after a credential scan, MODE=traveling, self-hosted runner variable off, travel guard on), `exit` takes it back (refuses a live cloud lease, restores ledgers with a backup, guard off, variable restored), `status`; a dry run unless `--apply` |
 | `travel-cycle.sh` | One traveling-mode orchestrator pass (what the hourly cloud routine runs): lease, main health, settle, merge through the App broker, review/repair/dispatch labels for the worker routines, hygiene, release; `--dry-run` writes nothing |
@@ -169,7 +173,69 @@ and from `<state dir>/lane-rules.md`.
   roots, pattern kills and quitting Simulator.app; inside a lane worktree it also blocks deletions
   and shell writes outside the lane (`skills/orchestrate/lane-safety.md`).
 
+## The hosted service
+
+waaagh is becoming a service on Fly, so that orchestration doesn't stop when a Mac does. The plan:
+[docs/hosted-service.md](docs/hosted-service.md). **Today it is a skeleton**, made from the
+[rust-build template](docs/template.md): an HTTP server with a health check and one static page, a
+database with migrations, and a background job queue. Everything above this section is the plugin,
+which works without it.
+
+How it is hosted, what a stranger can reach, and the one-time setup:
+[docs/hosting.md](docs/hosting.md). Working on it: [AGENTS.md](AGENTS.md) and
+[CONTRIBUTING.md](CONTRIBUTING.md).
+
+### Quick start
+
+```bash
+cargo run -p waaagh -- serve                             # http://127.0.0.1:8080, no database
+cargo run -p waaagh -- get http://127.0.0.1:8080/healthz # {"status":"ok"}
+```
+
+With Postgres, through Docker:
+
+```bash
+cargo run -p waaagh -- devup up postgres && eval "$(cargo run -q -p waaagh -- devup env)"
+cargo run -p waaagh --features postgres -- serve --migrate
+```
+
+`DATABASE_URL` is the app's database. `DATABASE_URL_DIRECT` is the same database without a
+connection pooler in between, for migrations and the job queue's `LISTEN`; leave it out when there
+is no pooler. `sslmode` is `disable`, `prefer` (the default) or `require`.
+
+### Commands
+
+`waaagh --help` lists them; `waaagh <command> --help` gives the flags. Only `serve` and `migrate` matter
+to the hosted service.
+
+| Command | |
+| --- | --- |
+| `waaagh serve` | the server (`--database-url`, `--migrate`, `--jobs`, `--internal-addr`) |
+| `waaagh migrate status\|up\|up-one\|down\|force\|list` | schema migrations (`--fake` needs no database) |
+| `waaagh jobs ping\|counts\|work` | enqueue, count and run background jobs |
+| `waaagh get`, `waaagh loadgen` | HTTP/1.1 + HTTP/2 client, load generator |
+| `waaagh cert` | self-signed certificates for development |
+| `waaagh devup up\|down\|ps\|logs\|restart\|env` | the local stack in [docker-compose.yml](docker-compose.yml) |
+| `waaagh scaffold crate\|command <name>` | generate a new crate or subcommand (`--dry-run`; never overwrites) |
+| `waaagh inspect --scenario steady\|bursty\|noisy` | the event bus under load, as a streaming report |
+
+### API
+
+The public listener (`--addr`) answers anyone. The internal one (`--internal-addr`, off by default)
+must not be reachable from the internet. Any other path is a 404.
+
+| Route | Listener | |
+| --- | --- | --- |
+| `GET /` | public | a static page that says what this is |
+| `GET /healthz` | public | the process answers; it never asks the database |
+| `GET /readyz` | internal | asks the database; 503 once shutdown starts |
+| `GET /metrics` | internal | Prometheus text: request counts and latency per route (and job counters with `--jobs`) |
+
+Errors use one envelope: `{"error": {"code": "...", "message": "..."}}`.
+
 ## Development
+
+The plugin and its shell engine (the service: [docs/development.md](docs/development.md)):
 
 ```
 shellcheck -S warning -x skills/orchestrate/scripts/*.sh skills/orchestrate/scripts/gh-shim/gh dev/*.sh
@@ -178,6 +244,10 @@ dev/test.sh --ignore-sigpipe   # the same with SIGPIPE ignored, as on GitHub's r
 dev/test.sh --bashcov-shellopts   # the same with bashcov's exported errexit/nounset/pipefail (CI runs this)
 git config core.hooksPath dev/githooks   # the pre-push check, dev/pre-push.sh: only what the push affects, 120 s cap
 dev/coverage.sh             # line coverage per script (needs: gem install bashcov)
+dev/lane-safety-oracle.sh --cases 2000 --seed 7   # generated commands vs lane-safety.sh, allowed ones run in a sandbox (#490)
+dev/lane-safety-spec.sh     # lane-safety.md's example commands are corpus rows (testdata/lane-safety/) the hook agrees with (#640); --fix-lines after a doc edit
+dev/lane-safety-ast-diff.sh  # lane-safety.sh's tokenizer vs shfmt's AST over testdata/lane-safety (#641; needs shfmt, else skipped)
+dev/lane-safety-mutants.sh --max 10   # weakened copies of lane-safety.sh's refusals vs its suites; survivors are untested sites (#643; all of them nightly, nightly-verify.yml)
 dev/coverage.sh skills/orchestrate/scripts/job-log.bats   # only these suites: partial numbers, said so
 dev/coverage.sh --changed   # only the suites naming scripts changed vs origin/main, then their floors (a lane's check: seconds to a few minutes; a full run is ~20 min)
 dev/coverage.sh --check dev/coverage-floor.tsv   # floors vs the last run; CI runs them on main and on PRs that change scripts (coverage.yml)
@@ -190,8 +260,8 @@ Every suite isolates its state under `$BATS_TEST_TMPDIR`, so suites can run in p
 `dev/test.sh -j "$(nproc)" --bashcov-shellopts`. The pre-push hook (`dev/githooks/pre-push`, #642) runs
 `dev/pre-push.sh` on the pushed range: shellcheck on the changed scripts, the stale-model guard (a
 `model-unaffected: <reason>` line in a commit message counts), the configurations of the affected
-models measured at 30 s or less, the changed scripts' own suites (`X.sh` to `X*.bats`) and, once it
-exists, the lane-safety corpus gate. A tree that passed, or one with a `validate.sh` PASS, is
+models measured at 30 s or less, the changed scripts' own suites (`X.sh` to `X*.bats`) and, when
+lane-safety changed, the corpus gate (the spec lint now, the replay once it exists). A tree that passed, or one with a `validate.sh` PASS, is
 skipped; past 120 s the push goes through and names what it left to CI. `WAAAGH_PREPUSH=skip` skips it. `cli-contract.bats` holds every script to the same command line: `-h`
 prints exactly its header comment, and an unknown flag exits 2 before any GitHub call.
 

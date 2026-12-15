@@ -58,7 +58,8 @@ Checked on 2026-11-21.
 
 Prerequisites, per target repository. Check each one, and fix any that is missing first.
 
-1. **The GitHub App** (waaagh-bot, or the owner's own) is installed on the repository, with these
+1. **The GitHub App** is installed on the repository: `tinkworks-bot` (App ID 6221913, org-owned)
+   on a tinkworks repository, `waaagh-bot` (on the owner's personal account) elsewhere. It has these
    permissions:
    - Contents: write
    - Pull requests: write
@@ -69,13 +70,17 @@ Prerequisites, per target repository. Check each one, and fix any that is missin
    - Workflows: write (the broker's `merge` of a PR that changes a file in `.github/workflows`;
      without it those PRs fail to merge and the owner merges them, and every other PR still merges)
 
-   The repository has the secrets `GH_APP_ID` and `GH_APP_PRIVATE_KEY`.
+   The repository can read the Actions secrets `GH_APP_ID` and `GH_APP_PRIVATE_KEY`: on tinkworks
+   they are organization secrets visible to every repository, and no repository keeps its own copy;
+   elsewhere they are repository secrets. The scripts count statuses and comments from the App's
+   login: `tinkworks-bot[bot]` on a tinkworks repository, else `waaagh-bot[bot]`;
+   `ORCHESTRATE_APP_LOGIN` (or travel-cycle.sh's `--app`) overrides it.
 2. **The App broker workflow.** Commit the output of `scripts/app-broker.sh workflow` as
    `.github/workflows/app-broker.yml`, through a PR, on the default branch. It pins
-   `kaeawc/waaagh/actions/app-broker` to the commit of waaagh's newest release tag
+   `tinkworks/waaagh/actions/app-broker` to the commit of waaagh's newest release tag
    (`@<sha> # vX.Y.Z`). Give the repository a Dependabot `github-actions` entry, so each new
    waaagh release reaches it as a bump PR (#359). If the repository limits which Actions may
-   run, allow `kaeawc/waaagh/actions/app-broker@*`. Optionally, the repository variable
+   run, allow `tinkworks/waaagh/actions/app-broker@*`. Optionally, the repository variable
    `APP_BROKER_ACTORS` lists who may start the broker; it defaults to the owner.
 3. **The briefs.** Install them with `scripts/cloud-dispatch.sh briefs install --gates "<the repo's
    gate commands>"`, then commit `.claude/briefs/implement.md` and `repair.md` through a PR.

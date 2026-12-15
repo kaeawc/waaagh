@@ -60,8 +60,9 @@ Every routine:
 
 - is created with `clear_mcp_connections: true`;
 - has the target repository as a source;
-- for the orchestrator only, also has the state store and kaeawc/waaagh as sources, so
-  `$SCRIPTS` is the waaagh checkout's `skills/orchestrate/scripts`.
+- has tinkworks/waaagh as a source, and the orchestrator also has the state store;
+- runs `$SCRIPTS` from a detached worktree of waaagh's `main`, made at the start of the run, never
+  from the checkout: a run that a PR event starts in waaagh can find that PR's branch checked out.
 
 No routine holds a GitHub App credential. A routine acts as the App only by asking the App broker
 (below) to act.
@@ -181,11 +182,15 @@ key. Automation never creates the App, never creates, reads, rotates or stores t
 key, and never asks for it. A cloud session never sees the key or an installation token.
 
 **How a cloud session acts as the App: the App broker** (owner decision, 2026-11-20, #268). The App
-is `waaagh-bot`, installed on each target repository; the store does not need it.
+is `tinkworks-bot` (App ID 6221913, owned by the tinkworks organization and installed on all its
+repositories, since 2026-12-14) on a tinkworks repository, and `waaagh-bot` (the owner's private
+App) on any other target repository; the store does not need it. The scripts know it by its login
+(`tinkworks-bot[bot]` or `waaagh-bot[bot]`, chosen by the repository's owner in `_lib.sh`'s
+`orch_app_login_into`; `ORCHESTRATE_APP_LOGIN` overrides it).
 
 - **Where.** One `app-broker.yml` workflow in each target repository, printed by
   `app-broker.sh workflow` from `skills/orchestrate/templates/app-broker.yml`. Its one step is the
-  `kaeawc/waaagh/actions/app-broker` composite action, pinned to a waaagh commit, which holds all
+  `tinkworks/waaagh/actions/app-broker` composite action, pinned to a waaagh commit, which holds all
   the checks below. waaagh's own copy runs the action from its checkout. There is no central
   broker. The pin reads `@<sha> # vX.Y.Z`, the newest waaagh release tag. The Release tag
   workflow cuts the next tag when the action changes on main (`dev/release-tag.sh`, #359), and each
@@ -193,8 +198,9 @@ is `waaagh-bot`, installed on each target repository; the store does not need it
   `repository_dispatch` event of type `app-broker`, which needs only Contents write: a cloud
   session's Claude GitHub App has that, but only Actions read, so GitHub refuses its
   `workflow_dispatch` (#268). `workflow_dispatch` stays for a manual run.
-- **The key.** The owner's `GH_APP_ID` and `GH_APP_PRIVATE_KEY` Actions secrets in that repository.
-  No other copy exists.
+- **The key.** The `GH_APP_ID` and `GH_APP_PRIVATE_KEY` Actions secrets: on tinkworks, organization
+  secrets visible to all its repositories (no repository keeps its own copy); elsewhere, the
+  owner's repository secrets. No other copy exists.
 - **The token.** One step mints an installation token with `actions/create-github-app-token`,
   scoped to that repository and to the permissions the write needs (`statuses`; `contents` and
   `pull-requests` for `merge`, plus `workflows` only when the PR changes a file in
@@ -303,7 +309,7 @@ on its next pass (`check`, or a read of the PR): on `absent`, send it again.
    failing check waits for the host.
 7. **Dispatch.** Add `cloud-dispatch` to `cloud-ready` issues that have no PR, branch, ledger row
    or open blocker (`open-blockers.sh`: native links, body lines, and "Blocked by #N" in comments
-   by the owner or waaagh-bot), up to the campaign's busy-worker target.
+   by the owner or the App), up to the campaign's busy-worker target.
    **Route.** When too few dispatchable `cloud-ready` issues are left, ask worker-triage to route
    a batch of unrouted ones (below).
 8. **Hygiene.** Strip attribution lines from PR bodies the workers opened.
@@ -373,7 +379,8 @@ force-pushes.
   3. Copy the state into the store and set `MODE=traveling` and `LEASE holder=none`.
   4. Push.
   5. Turn off the self-hosted-runner variable.
-  6. Turn the travel guard on in each target repository (`travel-guard.sh on --app-id <App ID>`).
+  6. Turn the travel guard on in each target repository (`travel-guard.sh on --app-id <App ID>`:
+     6221913, tinkworks-bot, on a tinkworks repository).
   7. Write a local `TRAVELING` marker.
   8. The owner then enables the routines.
 - **exit**, in order:
@@ -400,7 +407,7 @@ force-pushes.
 | The App key leaks | The key stays in each repository's Actions secret. No session, prompt or store file ever holds the key or a token |
 | Main red | One `main-red` issue, one fix lane (worker-triage, then a `cloud-ready` fix); merges go on (`forward-fix.md`) |
 | The `cloud-ready` queue drains | The route step: one `route-request` issue, a capped batch for worker-triage, the owner's exclusion honoured |
-| A blocker stated only in a comment | `open-blockers.sh` reads "Blocked by #N" in comments by the owner or waaagh-bot (#672) |
+| A blocker stated only in a comment | `open-blockers.sh` reads "Blocked by #N" in comments by the owner or the App (`tinkworks-bot[bot]` on tinkworks, else `waaagh-bot[bot]`; #672) |
 | Quota spent | `gh-budget.sh` reserves; skip the step |
 | A secret in state or a prompt | The toggle's scan; prompts carry numbers only |
 | Attribution lines or the skip-CI phrase from a worker | The briefs forbid both. The orchestrator strips attribution, and gives a skip-CI head one empty commit with a normal message |

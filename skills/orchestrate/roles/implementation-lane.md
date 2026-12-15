@@ -46,7 +46,10 @@ fully specified work and on Opus for judgment work; the orchestrator chose the m
    JDK is gone (`heavy-build-slot: ... daemon <pid> runs on a JDK that is gone`): report that PID;
    do not stop a daemon you did not start.
 
-Run every gate inline and wait for it; never background one. Record the PIDs of every process you
+Run every gate inline and wait for it; never background one. Device e2e loops and emulator or
+simulator boots are gates too: run them in the foreground with a timeout sized to the loop, and
+split one that won't fit in a single call into several foreground calls, never a background job
+plus a monitor (#671). Record the PIDs of every process you
 start (suites, servers) and kill exactly those before you report. Commit and push nothing: the
 orchestrator holds that authority.
 

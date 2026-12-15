@@ -10,7 +10,8 @@
 #                            [--route-hours H] [--route-again-hours H] [--dry-run]
 #   --store   a checkout of the state store; its <owner>__<repo>/ folder is the state dir
 #   --holder  this run's lease holder id, e.g. cloud-run:<session id>
-#   --app     the App's login, whose orchestrate/review statuses count (default waaagh-bot[bot])
+#   --app     the App's login, whose orchestrate/review statuses count (default ORCHESTRATE_APP_LOGIN,
+#             else tinkworks-bot[bot] on a tinkworks repository, else waaagh-bot[bot])
 #   caps      merges per pass (8), cloud-review labels per pass (6), cloud-repair labels per pass
 #             (4), worker labels live at once before dispatch stops (10)
 #   --ready-label  issues a cloud worker may take (default cloud-ready)
@@ -77,7 +78,7 @@ orch_gh_priority normal
 
 [[ "${1:-}" == run ]] || { [[ "${1:-}" == -h || "${1:-}" == --help ]] && { orch_usage; exit 0; }; orch_usage >&2; exit 2; }
 shift
-repo="" store="" holder="" app="waaagh-bot[bot]" merge_cap=8 review_cap=6 repair_cap=4 busy=10 ready_label=cloud-ready stale_h=3 dry=no
+repo="" store="" holder="" app="" merge_cap=8 review_cap=6 repair_cap=4 busy=10 ready_label=cloud-ready stale_h=3 dry=no
 route_low="" route_cap=10 route_h=6 route_again_h=72
 while (($#)); do
   case "$1" in
@@ -105,6 +106,7 @@ for v in "$merge_cap" "$review_cap" "$repair_cap" "$busy" "$stale_h" "${route_lo
 done
 route_low=${route_low:-$((busy * 2))}
 [[ "$repo" == */* && -n "$store" && -n "$holder" ]] || { echo "travel-cycle.sh: --repo, --store and --holder are required" >&2; exit 2; }
+[[ -n "$app" ]] || orch_app_login_into app "$repo"
 [[ -d "$store/.git" ]] || { echo "travel-cycle.sh: --store must be a checkout of the state store" >&2; exit 2; }
 export ORCHESTRATE_STATE_DIR=$store ORCHESTRATE_GH_API=${ORCHESTRATE_GH_API:-rest}
 ns=${repo//\//__} sdir="$store/$ns"
@@ -481,7 +483,8 @@ if ((supply < route_low)); then
   retry='[]'
   [[ "$req" != *" true" ]] || retry=$(awk -F'\t' '$3 == "route-request" { d = $4 } END { sub(/.*batch=/, "", d); gsub(/,/, "\n", d); print d }' \
     "$sdir/journal.tsv" 2>/dev/null | jq -R 'tonumber? // empty' | jq -sc .) || retry='[]'
-  asked=$(awk -F'\t' -v t="$(orch_iso $((now - route_again_h * 3600)))" '$3 == "route-request" && $1 > t {
+  # A request journaled "unlabelled" (comment posted, cloud-triage refused) never started a run: not asked.
+  asked=$(awk -F'\t' -v t="$(orch_iso $((now - route_again_h * 3600)))" '$3 == "route-request" && $1 > t && $4 !~ / unlabelled=yes /{
       sub(/.*batch=/, "", $4); gsub(/,/, "\n", $4); print $4 }' "$sdir/journal.tsv" 2>/dev/null | jq -R 'tonumber? // empty' | jq -sc .) || asked='[]'
   # Only issues we opened: on a public repository a stranger's issue must not reach a worker unattended.
   ours=$(printf '%s\n' "$me" "${repo%%/*}" "$app" 'github-actions[bot]' | jq -R . | jq -sc .)
@@ -501,7 +504,7 @@ if ((supply < route_low)); then
     if [[ "$req" == *" true" ]]; then say "route supply=$supply: request #${req%% *} still in flight"
     else say "route supply=$supply: last request at $last"; fi
   else
-    issue=${req%% *}
+    issue=${req%% *} unlabelled=""
     text=$(printf 'Traveling mode is short of routed work: %s dispatchable `%s` issues, fewer than %s (travel-cycle.sh).\n\nRoute these unrouted open issues, oldest first, at most %s: %s\n\nExcluded from routing (never route an issue carrying one): %s.\n\nworker-triage routes each with issue-route.sh set and comments a summary here.' \
       "$supply" "$ready_label" "$route_low" "$route_cap" "$batch" "$(printf '%s\n' "${exclude[@]}" | paste -sd, - | sed 's/,/, /g')")
     if [[ "$dry" == yes ]]; then
@@ -511,7 +514,7 @@ if ((supply < route_low)); then
       if [[ "$req" == *" true" ]]; then remove_label "$issue" cloud-triage 2>/dev/null || true; fi
       if gh api -X POST "repos/$repo/issues/$issue/comments" -f body="$text" >/dev/null 2>&1; then
         # Journaled either way, so a label GitHub refuses does not bring a comment every pass.
-        add_label "$issue" cloud-triage 2>/dev/null || say "route: cloud-triage could not be added to #$issue"
+        add_label "$issue" cloud-triage 2>/dev/null || { unlabelled=" unlabelled=yes"; say "route: cloud-triage could not be added to #$issue"; }
       else issue=""; fi
     else
       issue=$(gh api -X POST "repos/$repo/issues" -f title="Route unrouted issues (traveling mode)" \
@@ -519,7 +522,7 @@ if ((supply < route_low)); then
     fi
     if [[ "$dry" == yes ]]; then :
     elif [[ ! "$issue" =~ ^[0-9]+$ ]]; then say "route supply=$supply: the request could not be posted; the next pass tries again"
-    else journal route-request "issue=$issue supply=$supply batch=$batch"; say "route-request issue #$issue supply=$supply batch=$batch"; fi
+    else journal route-request "issue=$issue supply=$supply${unlabelled} batch=$batch"; say "route-request issue #$issue supply=$supply batch=$batch"; fi
   fi
 fi
 

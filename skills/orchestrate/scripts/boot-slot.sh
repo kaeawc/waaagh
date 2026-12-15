@@ -25,8 +25,10 @@
 #   --lock-name    the caller's device-lock.sh --name (default $ORCHESTRATE_DEVICE_LOCK_NAME): a boot
 #                  also waits while a live whole-host claim (`device-lock.sh claim --host`, or a
 #                  claim with no --device; #616) is held by someone else, as `device-lock.sh status
-#                  --host` reads it (the same lock path: ORCHESTRATE_DEVICE_LOCK_DIR, else this
-#                  checkout's repo). The claim is the caller's own, and the boot goes on, when its
+#                  --host` reads it: the host-wide <state root>/host-claim.lock whatever the repo,
+#                  or ORCHESTRATE_DEVICE_LOCK_DIR's when set (#626). Its files are resolved once
+#                  (`device-lock.sh where`) and passed to every poll, so polling makes no repo
+#                  lookup (no gh call). The claim is the caller's own, and the boot goes on, when its
 #                  name is WHO or its token is $ORCHESTRATE_DEVICE_LOCK_TOKEN (never by holder PID:
 #                  sibling lanes share one claude ancestor). A boot waiting on another's claim does not
 #                  hold the boot slot, so the claim holder's own boot gets it. When that status
@@ -99,12 +101,19 @@ over_limit() {
   return 1
 }
 lock_token=${ORCHESTRATE_DEVICE_LOCK_TOKEN:-}
+# The lock files, resolved once (#626): a repo lookup may call gh, and the loop polls. A
+# device-lock.sh that cannot say leaves each poll to resolve them itself.
+lock_at=()
+if where=$(orch_run device-lock.sh where); then
+  lp=$(sed -n 's/^path //p' <<<"$where") hp=$(sed -n 's/^host //p' <<<"$where")
+  if [[ -n "$lp" && -n "$hp" ]]; then lock_at=(--path "$lp" --host-path "$hp"); fi
+fi
 # host_claimed: prints why and returns 0 while someone else holds a live whole-host device lock.
 # The caller's own claim (by name or token) does not hold its boots. Not by holder PID: lanes are
 # subagents of one claude process, so a shared ancestor would make every lane's claim its own.
 host_claimed() {
   local st who
-  if ! st=$(orch_run device-lock.sh status --host ${lock_token:+--token "$lock_token"} 2>/dev/null); then
+  if ! st=$(orch_run device-lock.sh status --host ${lock_at[@]+"${lock_at[@]}"} ${lock_token:+--token "$lock_token"} 2>/dev/null); then
     echo "boot-slot: device-lock.sh status --host failed; not gating on a whole-host claim" >&2; return 1
   fi
   [[ "$st" == "held name="*" live=yes"* ]] || return 1

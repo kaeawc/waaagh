@@ -5,8 +5,8 @@
     "name": "Jason Pearson",
     "url": "https://github.com/kaeawc"
   },
-  "homepage": "https://github.com/kaeawc/waaagh",
-  "repository": "https://github.com/kaeawc/waaagh",
+  "homepage": "https://github.com/tinkworks/waaagh",
+  "repository": "https://github.com/tinkworks/waaagh",
   "license": "MIT",
   "keywords": ["orchestration", "agents", "pull-requests", "merge-queue", "issue-triage", "sdlc", "hive", "cloud-agents"]
 }

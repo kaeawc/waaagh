@@ -110,8 +110,8 @@ SCRIPTS is the orchestrate skill's scripts directory; the repository is $repo.
    wrap_up=on: no new work; still fix red main and merge ready PRs.
 2. Default branch: "\$SCRIPTS/main-health.sh" --repo $repo. Red: one lane owns the main-red
    issue (forward-fix.md); merging never stops for it.
-3. Merge: "\$SCRIPTS/pr-ready.sh" --repo $repo --delta. READY rows go to the merge bot,
-   conflicts to the rebase bot, failing or feedback-blocked PRs to the PR doctor.
+3. PRs: one PR shepherd pass, roles/pr-shepherd.md ("\$SCRIPTS/shepherd.sh" pass --repo $repo).
+   Its merge, review and repair rules live there, never here.
 4. Plan: "\$SCRIPTS/issues-ranked.sh" --repo $repo --skip-in-pr when the plan is stale.
 5. Verify: verification_due=yes in the campaign.sh status: one batch over what merged.
 6. Fill lanes up to the cap in owner-settings.md. Claim each with

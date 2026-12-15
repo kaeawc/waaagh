@@ -1,6 +1,6 @@
 ---
 name: travel-routines-create
-description: "Create the five waaagh traveling-mode cloud routines (orchestrator, worker-implement, worker-repair, worker-review, worker-triage) for one or more GitHub repositories, disabled, with their GitHub webhook triggers, after checking or installing what they need: the GitHub App and its secrets, the App broker workflow (the kaeawc/waaagh actions/app-broker composite action), the ci-tick workflow, the briefs, the labels, the state store and a cloud environment. USE WHEN the user wants to set up traveling mode, cloud routines or the cloud orchestrator for a repository, or to recreate routines that were torn down."
+description: "Create the five waaagh traveling-mode cloud routines (orchestrator, worker-implement, worker-repair, worker-review, worker-triage) for one or more GitHub repositories, disabled, with their GitHub webhook triggers, after checking or installing what they need: the GitHub App and its secrets, the App broker workflow (the tinkworks/waaagh actions/app-broker composite action), the ci-tick workflow, the briefs, the labels, the state store and a cloud environment. USE WHEN the user wants to set up traveling mode, cloud routines or the cloud orchestrator for a repository, or to recreate routines that were torn down."
 ---
 
 # Create the traveling-mode routines
@@ -42,6 +42,9 @@ The full reference is `../orchestrate/routines.md`. Read it first. Also read
    - The cloud environment: take its ID from an existing routine's
      `job_config.ccr.environment_id`, or ask the user.
 
+   The GitHub App is `tinkworks-bot` (App ID 6221913) on a tinkworks repository: already installed
+   on every tinkworks repository, with `GH_APP_ID` and `GH_APP_PRIVATE_KEY` as organization secrets,
+   so add no repository copy. Elsewhere it is `waaagh-bot`, with those secrets on the repository.
    Stop and ask the user about what only they can do: installing the GitHub App, its secrets,
    its permissions (Workflows write too, to merge a PR that changes a workflow file; and Actions
    write: worker-triage re-runs a flake through the broker's `rerun`,

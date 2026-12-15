@@ -16,7 +16,12 @@ name: Coverage
 # --shard line together. bashcov is one Ruby process that reads every traced line, and it is the
 # bottleneck: at 4 shards it sat at 100% CPU and a shard of about 600 weighed seconds took 28
 # minutes, so there were 6; at 6 the heaviest shard grew from 19 to over 30 minutes in a day as
-# suites grew (#592), so there are 8.
+# suites grew (#592), so there are 8. Much of that growth was bashcov's, not the suites' (#684): one
+# bashcov keeps every working directory a traced line ran in and, for each later line, joins every
+# one of them to the line's script path, so a suite ran 3 to 10 times slower late in a shard's run
+# than early in one (merge-sensitive.bats: 50 s in run 49033963803, 448 s in run 49109253598, both
+# shard 1's test.log). --shard now runs each suite under a bashcov of its own and adds up their
+# resultsets.
 on:
   push:
     branches: [main]

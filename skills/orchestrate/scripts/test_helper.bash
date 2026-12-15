@@ -47,6 +47,9 @@ export GH_READ_FAKE_SLEEP=1 GH_READ_JITTER=0
 # the host. Always a fresh per-test directory (an inherited value is replaced); a test that wants a
 # different one exports its own after loading this file.
 export ORCHESTRATE_STATE_DIR="${BATS_TEST_TMPDIR:-$BATS_FILE_TMPDIR}/orch-state-default"
+# No suite reaches GitHub through orch_state_dir's repository-id read (#667): a new state dir beside
+# another one would otherwise run the host's real gh. state-repo-id.bats turns it on, with a stub.
+export ORCHESTRATE_REPO_ID_LOOKUP=off
 # No suite paces its stubbed gh through gh-budget.sh unless it puts the shim on PATH itself.
 unset ORCHESTRATE_GH_BUDGET GH_BUDGET_ACTIVE
 # No suite posts review comments unless it sets ORCHESTRATE_REVIEW_POST itself: waaagh's own

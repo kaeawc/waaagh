@@ -17,10 +17,24 @@ jobs:
   scripts:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      BASH32_SHA256: 3fa9daf85ebf35068f090ce51283ddeeb3c75eb5bc70b1a4a7cb05868bfe06a4
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+      # `scripts` is required, so the job always starts: a pull request whose files the suites can't
+      # see (ci-verdict.toml, check `scripts`) skips the steps below and still reports success. Fails
+      # safe: if the plan can't be made, changes.sh says scripts=true, and if the step itself fails,
+      # the output is missing and the steps run.
+      - id: plan
+        continue-on-error: true
+        run: scripts/ci/changes.sh
+        env:
+          EVENT: ${{ github.event_name }}
       # bats from its pinned release (commit checked), instead of apt-get update + install.
       - name: Install bats
+        if: steps.plan.outputs.scripts != 'false'
         run: |
           git clone -q --depth 1 --branch v1.13.0 https://github.com/bats-core/bats-core.git "$RUNNER_TEMP/bats"
           test "$(git -C "$RUNNER_TEMP/bats" rev-parse HEAD)" = 3bca150ec86275d6d9d5a4fd7d48ab8b6c6f3d87
@@ -30,6 +44,7 @@ jobs:
       # it and never read the real host. This proves the release meets orch_spectra_require for
       # every capability the scripts use, minimum version included.
       - name: Install and check spectra
+        if: steps.plan.outputs.scripts != 'false'
         env:
           SPECTRA_VERSION: v0.3.2
         run: |
@@ -55,31 +70,74 @@ jobs:
       # against the release above: a field spectra renames or drops fails here. Read-only commands
       # under a scratch directory in the checkout (one idle process and a JVM, stopped on exit).
       - name: Check the spectra JSON contract
+        if: steps.plan.outputs.scripts != 'false'
         run: dev/spectra-contract.sh --spectra "$SPECTRA_BIN" --root "$GITHUB_WORKSPACE"
       - name: ShellCheck
+        if: steps.plan.outputs.scripts != 'false'
         run: shellcheck -S warning -x skills/orchestrate/scripts/*.sh skills/orchestrate/scripts/gh-shim/gh dev/*.sh models/*.sh models/*/*.sh
       - name: Validate manifests
+        if: steps.plan.outputs.scripts != 'false'
         run: jq -e . .claude-plugin/plugin.json .claude-plugin/marketplace.json hooks/hooks.json >/dev/null
       # bash 3.2.57 (macOS /bin/bash) from its GNU release (checksum checked), off PATH: the suites
       # run under the runner's bash 5, and cases that must hold on bash 3.2 (an empty "${a[@]}" is
       # unbound under set -u before 4.4, #397) run it as $BASH32. BASH32_REQUIRED=1 makes them fail
       # instead of skip when it is missing. gnu89 (in CC, so the build-time helpers get it too), as the
       # 2006 sources predate C99 and C23 rules; bison, as the release's y.tab.c is older than its patched parse.y.
+      # The built binary is cached (key: OS + the tarball's checksum + a version suffix), so a GNU
+      # outage costs nothing once main has saved it; a miss tries the mirrors in order (#736).
+      - name: Cache bash 3.2
+        if: steps.plan.outputs.scripts != 'false'
+        id: bash32-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/bash32-bin
+          key: bash32-${{ runner.os }}-${{ env.BASH32_SHA256 }}-v1
       - name: Build bash 3.2
-        env:
-          BASH32_SHA256: 3fa9daf85ebf35068f090ce51283ddeeb3c75eb5bc70b1a4a7cb05868bfe06a4
+        if: steps.plan.outputs.scripts != 'false' && steps.bash32-cache.outputs.cache-hit != 'true'
         run: |
           command -v bison >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq bison >/dev/null; }
           d="$RUNNER_TEMP/bash32" && mkdir -p "$d" && cd "$d"
-          curl -fsSLO https://ftp.gnu.org/gnu/bash/bash-3.2.57.tar.gz
-          echo "$BASH32_SHA256  bash-3.2.57.tar.gz" | sha256sum -c -
+          got=
+          for base in https://ftpmirror.gnu.org/bash/ https://mirrors.kernel.org/gnu/bash/ https://ftp.gnu.org/gnu/bash/; do
+            if curl -fsSL --connect-timeout 20 --retry 3 --retry-all-errors -o bash-3.2.57.tar.gz "${base}bash-3.2.57.tar.gz" &&
+              echo "$BASH32_SHA256  bash-3.2.57.tar.gz" | sha256sum -c -; then
+              got=$base
+              break
+            fi
+            echo "::warning::bash 3.2.57 from $base failed or did not match its checksum"
+          done
+          test -n "$got" || { echo "::error::no mirror served bash-3.2.57.tar.gz matching $BASH32_SHA256"; exit 1; }
+          echo "bash-3.2.57.tar.gz from $got"
           tar xzf bash-3.2.57.tar.gz && cd bash-3.2.57
           gcc --version | head -1
           ./configure --quiet --without-bash-malloc --disable-nls CC="gcc -std=gnu89" CFLAGS="-O1 -w" >/dev/null
           make -j"$(nproc)" -s >/dev/null
-          ./bash -c 'echo "$BASH_VERSION"' | grep -q '^3\.2\.57'
-          { echo "BASH32=$PWD/bash"; echo "BASH32_REQUIRED=1"; } >>"$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/bash32-bin" && cp bash "$RUNNER_TEMP/bash32-bin/bash"
+      - name: Export bash 3.2
+        if: steps.plan.outputs.scripts != 'false'
+        run: |
+          v=$("$RUNNER_TEMP/bash32-bin/bash" -c "printf %s \"\$BASH_VERSION\"")
+          case $v in 3.2.57*) ;; *) echo "::error::bash 3.2.57 expected, got '$v'"; exit 1 ;; esac
+          { echo "BASH32=$RUNNER_TEMP/bash32-bin/bash"; echo "BASH32_REQUIRED=1"; } >>"$GITHUB_ENV"
+      # shfmt (mvdan/sh) from its pinned release (checksum checked), off PATH, for the lane-safety AST
+      # cross-check (dev/lane-safety-ast-diff.sh, #641): SHFMT_REQUIRED=1 makes its tests fail
+      # instead of skip without it. The pre-#646 hook it must catch is fetched by commit.
+      - name: Install shfmt
+        if: steps.plan.outputs.scripts != 'false'
+        env:
+          SHFMT_VERSION: v3.10.0
+          SHFMT_SHA256: 1f57a384d59542f8fac5f503da1f3ea44242f46dff969569e80b524d64b71dbc
+          PRE646: cd46b4f00d79792c87438f6e34d67f69c70c5ee0
+        run: |
+          d="$RUNNER_TEMP/shfmt" && mkdir -p "$d"
+          curl -fsSL -o "$d/shfmt" "https://github.com/mvdan/sh/releases/download/$SHFMT_VERSION/shfmt_${SHFMT_VERSION}_linux_amd64"
+          echo "$SHFMT_SHA256  $d/shfmt" | sha256sum -c -
+          chmod +x "$d/shfmt"
+          "$d/shfmt" --version
+          git cat-file -e "$PRE646^{commit}" 2>/dev/null || git fetch -q --depth 1 origin "$PRE646"
+          { echo "SHFMT=$d/shfmt"; echo "SHFMT_REQUIRED=1"; } >>"$GITHUB_ENV"
       - name: Hostile git config (the suites must not depend on it)
+        if: steps.plan.outputs.scripts != 'false'
         run: |
           git config --global commit.gpgsign true
           git config --global gpg.program false
@@ -87,4 +145,5 @@ jobs:
       # fails only under the main-branch Coverage job fails here, before merge (#152, #153). Measured
       # at about the plain run's wall time (+6%), so it replaces the plain run instead of adding a job.
       - name: Self-test (every suite, in parallel, with bashcov's SHELLOPTS)
+        if: steps.plan.outputs.scripts != 'false'
         run: dev/test.sh -j "$(nproc)" --bashcov-shellopts

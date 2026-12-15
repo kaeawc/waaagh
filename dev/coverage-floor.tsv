@@ -13,6 +13,7 @@ skills/orchestrate/scripts/branch-idle.sh	99
 skills/orchestrate/scripts/campaign-gc.sh	80
 skills/orchestrate/scripts/campaign.sh	94
 skills/orchestrate/scripts/cancel-stale-runs.sh	80
+skills/orchestrate/scripts/cargo-seed.sh	92
 skills/orchestrate/scripts/ci-backlog.sh	85
 skills/orchestrate/scripts/claim-check.sh	95
 skills/orchestrate/scripts/cloud-dispatch.sh	96
@@ -20,7 +21,9 @@ skills/orchestrate/scripts/counters.sh	91
 skills/orchestrate/scripts/decision.sh	95
 skills/orchestrate/scripts/device-lock.sh	95
 skills/orchestrate/scripts/device-recheck.sh	98
+skills/orchestrate/scripts/engine-route.sh	80
 skills/orchestrate/scripts/excerpt.sh	99
+skills/orchestrate/scripts/external-lane.sh	85
 skills/orchestrate/scripts/failure-triage.sh	90
 skills/orchestrate/scripts/fingerprint.sh	95
 skills/orchestrate/scripts/freeze.sh	97
@@ -34,6 +37,8 @@ skills/orchestrate/scripts/gh-snapshot.sh	99
 skills/orchestrate/scripts/gh-status.sh	99
 skills/orchestrate/scripts/heavy-build-slot.sh	79
 skills/orchestrate/scripts/hive-brain.sh	85
+skills/orchestrate/scripts/hive-launch.sh	85
+skills/orchestrate/scripts/hive-pool.sh	80
 skills/orchestrate/scripts/hold.sh	96
 skills/orchestrate/scripts/host-load.sh	99
 skills/orchestrate/scripts/issue-candidates.sh	94
@@ -42,6 +47,7 @@ skills/orchestrate/scripts/issue-route.sh	95
 skills/orchestrate/scripts/issues-ranked.sh	94
 skills/orchestrate/scripts/job-log.sh	91
 skills/orchestrate/scripts/lane-claim.sh	95
+skills/orchestrate/scripts/lane-safety-dump.sh	99
 skills/orchestrate/scripts/lane-safety-hook.sh	96
 skills/orchestrate/scripts/lane-safety.sh	94
 skills/orchestrate/scripts/learning.sh	98
@@ -53,6 +59,7 @@ skills/orchestrate/scripts/merge-queue.sh	93
 skills/orchestrate/scripts/merge-sensitive.sh	95
 skills/orchestrate/scripts/open-blockers.sh	99
 skills/orchestrate/scripts/orphan-sweep.sh	85
+skills/orchestrate/scripts/permission-log.sh	96
 skills/orchestrate/scripts/pr-claim.sh	97
 skills/orchestrate/scripts/pr-footer.sh	99
 skills/orchestrate/scripts/pr-intake.sh	92
@@ -69,6 +76,7 @@ skills/orchestrate/scripts/review-gate.sh	96
 skills/orchestrate/scripts/review-ledger.sh	97
 skills/orchestrate/scripts/routines.sh	85
 skills/orchestrate/scripts/shared-build.sh	99
+skills/orchestrate/scripts/shepherd.sh	93
 skills/orchestrate/scripts/shipped-blocked.sh	99
 skills/orchestrate/scripts/stranded-merges.sh	80
 skills/orchestrate/scripts/supersede-check.sh	90

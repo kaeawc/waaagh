@@ -16,18 +16,18 @@ setup() {
 all="$*"; all=${all% --include}
 echo "$all" >>"$FX/calls"
 case "$all" in
-  "api repos/o/r/issues/"*/dependencies/blocked_by*)
-    n=${all#api repos/o/r/issues/}; n=${n%%/*}
+  "api repos/"*"/r/issues/"*/dependencies/blocked_by*)
+    n=${all#api repos/*/r/issues/}; n=${n%%/*}
     if [ ! -f "$FX/deps-$n.json" ]; then echo '[]'
     elif grep -qx 404 "$FX/deps-$n.json"; then echo "gh: Not Found (HTTP 404)" >&2; exit 1
     else cat "$FX/deps-$n.json"; fi ;;
-  "api repos/o/r/issues/"*/comments*)
-    n=${all#api repos/o/r/issues/}; n=${n%%/*}
+  "api repos/"*"/r/issues/"*/comments*)
+    n=${all#api repos/*/r/issues/}; n=${n%%/*}
     if [ ! -f "$FX/comments-$n.json" ]; then echo '[]'
     elif grep -qx 500 "$FX/comments-$n.json"; then echo "gh: Server Error (HTTP 500)" >&2; exit 1
     else cat "$FX/comments-$n.json"; fi ;;
-  "api repos/o/r/issues/"*)
-    n=${all#api repos/o/r/issues/}
+  "api repos/"*"/r/issues/"*)
+    n=${all#api repos/*/r/issues/}
     if [ ! -f "$FX/issue-$n.json" ]; then echo "gh: Not Found (HTTP 404)" >&2; exit 1
     elif grep -qx 500 "$FX/issue-$n.json"; then echo "gh: Server Error (HTTP 500)" >&2; exit 1
     else cat "$FX/issue-$n.json"; fi ;;
@@ -99,6 +99,43 @@ comment() { # login body
   [ "${lines[0]}" = "50 unreadable issue" ]
   [ "${lines[1]}" = "51 unreadable #52" ]
   [ "${lines[2]}" = "53 BLOCKED by #54" ]
+}
+
+@test "comments: the App login is ORCHESTRATE_APP_LOGIN when set; then waaagh-bot's lines stop counting" {
+  for n in 64 65; do issue "$n" open 'No blocker in the body.'; done
+  for n in 64 65; do jq '.comments = 1' "$FX/issue-$n.json" >"$FX/i" && mv "$FX/i" "$FX/issue-$n.json"; done
+  issue 73 open; issue 74 open
+  comment 'tinkworks-bot[bot]' 'Blocked by #73' | jq -s . >"$FX/comments-64.json"
+  comment 'waaagh-bot[bot]' 'Blocked by #74' | jq -s . >"$FX/comments-65.json"
+  run ob 64 65
+  [ "${lines[0]}" = "64 clear" ]
+  [ "${lines[1]}" = "65 BLOCKED by #74" ]
+  ORCHESTRATE_APP_LOGIN='tinkworks-bot[bot]' run ob 64 65
+  [ "$status" -eq 3 ]
+  [ "${lines[0]}" = "64 BLOCKED by #73" ]
+  [ "${lines[1]}" = "65 clear" ]
+}
+
+@test "comments: on a tinkworks repository the App is tinkworks-bot[bot] by default" {
+  for n in 64 65; do issue "$n" open 'No blocker in the body.'; done
+  for n in 64 65; do jq '.comments = 1' "$FX/issue-$n.json" >"$FX/i" && mv "$FX/i" "$FX/issue-$n.json"; done
+  issue 73 open; issue 74 open
+  comment 'tinkworks-bot[bot]' 'Blocked by #73' | jq -s . >"$FX/comments-64.json"
+  comment 'waaagh-bot[bot]' 'Blocked by #74' | jq -s . >"$FX/comments-65.json"
+  run env -u ORCHESTRATE_APP_LOGIN "$SCRIPTS/open-blockers.sh" --repo tinkworks/r 64 65
+  [ "$status" -eq 3 ]
+  [ "${lines[0]}" = "64 BLOCKED by #73" ]
+  [ "${lines[1]}" = "65 clear" ]
+}
+
+@test "comments: an ORCHESTRATE_APP_LOGIN in another case still matches the App's comment" {
+  issue 64 open 'No blocker in the body.'
+  jq '.comments = 1' "$FX/issue-64.json" >"$FX/i" && mv "$FX/i" "$FX/issue-64.json"
+  issue 73 open
+  comment 'Custom-App[bot]' 'Blocked by #73' | jq -s . >"$FX/comments-64.json"
+  ORCHESTRATE_APP_LOGIN='CUSTOM-app[BOT]' run ob 64
+  [ "$status" -eq 3 ]
+  [ "$output" = "64 BLOCKED by #73" ]
 }
 
 @test "comments: a Blocked-by line by the owner or waaagh-bot counts; the same line by anyone else does not (#672)" {
@@ -205,4 +242,22 @@ JSON
   [ "${lines[1]}" = "81 BLOCKED by #86" ]
   [ "${lines[2]}" = "82 BLOCKED by #85" ]
   [ "${lines[3]}" = "83 BLOCKED by #85" ]
+}
+
+@test "no longer blocked by issue #N, and by several issues, count none of them; plain blocked by still counts" {
+  issue 90 open $'No longer blocked by issue #85'
+  issue 91 open $'No longer blocked by #85'
+  issue 92 open $'No longer blocked by issues #85 and #86'
+  issue 93 open 'Blocked by #85'
+  issue 94 open 'Blocked by issue #85'
+  issue 95 open 'Blocked by #3; no longer blocked by issue #85'   # the old strip counted #85 here
+  issue 85 open; issue 86 open; issue 3 open
+  run ob 90 91 92 93 94 95
+  [ "$status" -eq 3 ]
+  [ "${lines[0]}" = "90 clear" ]
+  [ "${lines[1]}" = "91 clear" ]
+  [ "${lines[2]}" = "92 clear" ]
+  [ "${lines[3]}" = "93 BLOCKED by #85" ]
+  [ "${lines[4]}" = "94 BLOCKED by #85" ]
+  [ "${lines[5]}" = "95 BLOCKED by #3" ]
 }

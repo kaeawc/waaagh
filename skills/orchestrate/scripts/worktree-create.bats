@@ -78,6 +78,26 @@ remove() { printf '{"hook_event_name":"WorktreeRemove","cwd":"%s","worktree_path
   [ ! -e "$R/inc/notes.txt" ]
 }
 
+@test "create: ORCHESTRATE_CARGO_SEED=1 seeds the new tree (#451); a failed seed is only a note" {
+  mkdir -p "$M/.claude" "$M/scripts"
+  printf '{"worktree":{"baseRef":"head"}}' >"$M/.claude/settings.local.json"
+  printf '#!/bin/sh\npwd -P >"%s/init-cwd"\nexit "${INIT_RC:-0}"\n' "$T" >"$M/scripts/worktree-init.sh"
+  chmod +x "$M/scripts/worktree-init.sh"
+  git -C "$M" add scripts && git -C "$M" commit -q -m init-script
+  run --separate-stderr create plain
+  [ "$status" -eq 0 ]
+  [ ! -e "$T/init-cwd" ]
+  ORCHESTRATE_CARGO_SEED=1 run --separate-stderr create seeded
+  [ "$status" -eq 0 ]
+  [ "$output" = "$R/seeded" ]
+  [ "$(cat "$T/init-cwd")" = "$R/seeded" ]
+  [[ "$stderr" == *"cargo-seed	delegated	$R/seeded	scripts/worktree-init.sh exit 0"* ]]
+  INIT_RC=1 ORCHESTRATE_CARGO_SEED=1 run --separate-stderr create failing
+  [ "$status" -eq 0 ]
+  [ "$output" = "$R/failing" ]
+  [[ "$stderr" == *"cargo seed failed (cargo builds cold)"* ]]
+}
+
 @test "create: bad names are refused before anything is made" {
   for n in .. a/../b /a a/ a//b ./a -rf . "" 'a\u0007b'; do
     run --separate-stderr create "$n"

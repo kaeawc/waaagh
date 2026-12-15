@@ -94,8 +94,9 @@ instrument() {
   [[ "$(reason)" == *"failed its self-check"*"exit 1"* ]]
 }
 
-@test "a copy that never finishes gives ask within the canary's 6 seconds (#598)" {
+@test "a copy that never finishes gives ask within the canary's time (#598)" {
   printf '#!/usr/bin/env bash\nexec sleep 30\n' >"$D/lane-safety.sh"
+  export WAAAGH_LANE_SAFETY_DEADLINE=4
   s=$SECONDS
   hook 'ls'
   [ "$rc" -eq 0 ]
@@ -113,6 +114,17 @@ instrument() {
   hook 'uptime'
   [ "$rc" -eq 0 ]
   [ -z "$out" ]
+}
+
+@test "lane-safety.sh gets 120 seconds, or what WAAAGH_LANE_SAFETY_DEADLINE says up to 530 (#702)" {
+  printf '#!/usr/bin/env bash\necho "$WAAAGH_LANE_SAFETY_DEADLINE" >>"%s"\nexit 2\n' "$T/limits" >"$D/lane-safety.sh"
+  chmod +x "$D/lane-safety.sh"
+  stamp
+  hook 'ls'
+  for v in 300 530 531 0 x; do WAAAGH_LANE_SAFETY_DEADLINE=$v hook 'ls'; done
+  [ "$(paste -sd ' ' "$T/limits")" = "120 300 530 120 120 120" ]
+  # The self-check (60) and the longest call (532) fit the timeout Claude Code gives the hook.
+  (($(jq '.hooks.PreToolUse[].hooks[] | select(.command | endswith("/lane-safety-hook.sh")).timeout' "$SCRIPTS/../../../hooks/hooks.json") >= 595))
 }
 
 @test "exit 2 passes through with its stderr (#598)" {
@@ -201,4 +213,29 @@ instrument() {
   [ "$rc" -eq 0 ]
   [ "$(decision)" = ask ]
   [[ "$(reason)" == *"failed its self-check"* ]]
+}
+
+@test "through the wrapper, a deadline whose lane lookup hangs still denies in a known lane, not ask (#707 review)" {
+  local lane="$T/lane" fifo="$ORCHESTRATE_STATE_DIR/a-hang/lanes.tsv"
+  git -C "$T/work" init -q
+  git -C "$T/work" commit -q --allow-empty -m init
+  git -C "$T/work" worktree add -q "$lane" -b lane
+  register_lane "$lane"
+  # A lanes.tsv read before the lane's own row that never answers: the deadline handler's own lookup
+  # (the worker never needed one for uptime) blocks on it for good, as a slow one does on a loaded host.
+  mkdir -p "${fifo%/*}"
+  mkfifo "$fifo"
+  stamp
+  rc=0
+  out=$(WAAAGH_LANE_SAFETY_TEST_STALL=30 WAAAGH_LANE_SAFETY_DEADLINE=2 "$SCRIPTS/lane-safety-hook.sh" \
+    <<<"$(jq -cn --arg d "$lane" '{tool_name: "Bash", tool_input: {command: "uptime"}, cwd: $d}')" 2>"$T/err") || rc=$?
+  # Let the blocked reader finish, so nothing outlives the test.
+  exec 5<>"$fifo"
+  exec 5>&-
+  [ "$rc" -eq 0 ]
+  [ "$(decision)" = deny ]
+  [[ "$(reason)" == *"[ls-deadline]"* ]]
+  # The lookup it gave up on is killed without a job line on the hook's stderr.
+  [ ! -s "$T/err" ]
+  [ "$(awk -F'\t' 'END { print $2 "|" $3 "|" $4 }' "$ORCHESTRATE_STATE_DIR/lane-safety/decisions.tsv")" = "deny|ls-deadline|$lane" ]
 }

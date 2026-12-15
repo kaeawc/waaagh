@@ -135,7 +135,7 @@
 #   more than 2 globbed path parts, unquoted zsh glob syntax (( ), ^, **/, # after a glob character,
 #   ~ past the start), a brace around an unknown variable or beside a quoted brace or comma, and a
 #   word over 4096 characters or 64 braces are refused unexpanded (#387; asked outside a lane).
-#   A check undecided after 6 seconds fails closed (#388): denied in a known lane or for a
+#   A check undecided after 120 seconds fails closed (#388): denied in a known lane or for a
 #   subagent's call, asked elsewhere, well before the hook's 30-second timeout, which blocks it (#570).
 #   Denied only in a known lane (payload agent_id, $WAAAGH_LANE_ROOT, or an active lanes.tsv row
 #   under the state root); in any other linked worktree, the owner's own session, they ask.
@@ -203,9 +203,20 @@
 #   worktree of the same repository without a cd into it. `rm -r "$VAR"` is judged by VAR's value
 #   when a top-level literal assignment (VAR=..., export VAR=...) that runs unconditionally set it
 #   and VAR appears nowhere else but in data (quotes, a quoted heredoc body or a comment given to a
-#   plain command).
+#   plain command). A write through such a "$VAR" is judged by the value too, a relative value where
+#   it is used (after any cd), a trailing / kept, so VAR=link/ deletes through the link (#490).
 # Output: nothing (allow; the normal permission flow continues) or one hookSpecificOutput JSON
 #   object with permissionDecision deny|ask and the reason. WAAAGH_LANE_SAFETY=off disables it.
+#   Each part of the reason ends with its stable rule id, [ls-...] (#638; the table in
+#   lane-safety.md). A silenced destructive command's ask names the rewrite: drop 2>/dev/null,
+#   >/dev/null or || true so a failure shows.
+# Decision log (#638): WAAAGH_LANE_SAFETY_LOG=on (default) appends one TSV line per judged call to
+#   <state root>/lane-safety/decisions.tsv (ts, decision, rule ids, lane root or outside or - for an
+#   allow that never looked the lane up (#707), sha256 of
+#   the command, the command scrubbed); off writes none; an absolute path writes there. Over
+#   WAAAGH_LANE_SAFETY_LOG_MAX bytes (default 1048576) it rotates to decisions.tsv.1.
+#   WAAAGH_LANE_SAFETY_DUMP=tokens prints, instead, the words, quoting, assignments and command
+#   positions it judged (lane-safety-dump.sh), for dev/lane-safety-ast-diff.sh (#641).
 # Exit: 0 decided (or not a Bash or edit call); 1 cannot run (no jq, unreadable payload; non-blocking);
 #   2 bad usage: any argument but -h (the hook takes none; exit 2 blocks the call, so a mis-wired
 #   hook is loud rather than silently off).
@@ -229,6 +240,141 @@ cwd=$(jq -r '.cwd // empty' <<<"$payload")
 agent=$(jq -r '.agent_id // empty' <<<"$payload")
 [[ -n "$cwd" ]] || cwd=$PWD
 [[ -n "$cmd" ]] || exit 0
+
+# --- decision log (#638) --------------------------------------------------------------------------
+# WAAAGH_LANE_SAFETY_LOG: on (the default), off, or an absolute file path; on (or any other value)
+# writes <state root>/lane-safety/decisions.tsv, made 0600 in a 0700 directory. log_decision DECISION IDS WHERE appends one line:
+#   ts (UTC)  decision (allow|ask|deny)  rule ids (comma list, - for none)  lane root or outside (-:
+#   an allow in a linked worktree, not looked up, #707)
+#   sha256 of the command  the command scrubbed (tokens and secret-named values redacted, tabs and
+#   newlines as spaces, cut to 500 characters)
+# Over WAAAGH_LANE_SAFETY_LOG_MAX bytes (default 1048576) the file moves to decisions.tsv.1 (one old
+# file kept) before the line is written. Logging never changes or fails a decision.
+# Any other value (a relative path, a typo) logs to the default file, so a mistake never turns the
+# log off unseen; only off does.
+log_file=""
+case "${WAAAGH_LANE_SAFETY_LOG:-on}" in
+  off) ;;
+  /*) log_file=$WAAAGH_LANE_SAFETY_LOG ;;
+  *) log_file=${ORCHESTRATE_STATE_DIR:-${HOME:-/nonexistent}/.claude/orchestrate}/lane-safety/decisions.tsv ;;
+esac
+log_max=${WAAAGH_LANE_SAFETY_LOG_MAX:-1048576}
+[[ "$log_max" =~ ^[1-9][0-9]*$ ]] || log_max=1048576
+# A name holding token, secret, passw(or)d, api_key/apikey or access_key, in any case.
+secret_re='([Tt][Oo][Kk][Ee][Nn]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Pp][Aa][Ss][Ss][Ww]([Oo][Rr])?[Dd]|([Aa][Pp][Ii]|[Aa][Cc][Cc][Ee][Ss][Ss])_?[Kk][Ee][Yy])'
+# A credential header's name: Authorization, Proxy-Authorization, Cookie, or one ending -Key, -Token,
+# -Secret or -Auth (X-Api-Key, Private-Token), in any case.
+secret_hdr_re='(([Pp][Rr][Oo][Xx][Yy]-)?[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]|[Cc][Oo][Oo][Kk][Ii][Ee]|[-A-Za-z0-9_]*-([Kk][Ee][Yy]|[Tt][Oo][Kk][Ee][Nn]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Aa][Uu][Tt][Hh]))'
+# scrub_cmd: stdin's command, one line, with GitHub/API tokens, bearer and basic credentials, URL
+# passwords, credential header values (through the closing quote, or the rest of the line when
+# unquoted), the password of -u/--user USER:PASS, the -p value after login, sshpass or mysql/mariadb,
+# and the values of secret-named assignments (NAME=x) and options (--name x, --name=x) redacted.
+scrub_cmd() {
+  tr '\t\n\r' '   ' | sed -E \
+    -e 's/(gh[pousr]_|github_pat_|glpat-|xox[abprs]-|sk-|AKIA)[A-Za-z0-9_-]+/[REDACTED]/g' \
+    -e 's/(^|[^-A-Za-z0-9_])('"$secret_hdr_re"' *: *)[^"'"'"']+/\1\2[REDACTED]/g' \
+    -e 's/((^|[ ;&|(])(-u *|--user[ =] *)["'"'"']?[^ :;&|)"'"'"']*:)("[^"]*"|'"'"'[^'"'"']*'"'"'|[^ ;&|)"'"'"']+)/\1[REDACTED]/g' \
+    -e 's/((^|[ ;&|(/])(login|sshpass|mysql[a-z]*|mariadb[a-z]*)( [^;&|]*)? -p( +|=)?)("[^"]*"|'"'"'[^'"'"']*'"'"'|[^ ;&|)]+)/\1[REDACTED]/g' \
+    -e 's/([Bb]earer|[Bb]asic) +[A-Za-z0-9._~+\/=-]+/\1 [REDACTED]/g' \
+    -e 's#(://[^/:@ ]+:)[^@ ]+@#\1[REDACTED]@#g' \
+    -e 's/((^|[ ;&|(])-?-?[A-Za-z0-9_]*'"$secret_re"'[-A-Za-z0-9_]*=)("[^"]*"|'"'"'[^'"'"']*'"'"'|[^ ;&|)]+)/\1[REDACTED]/g' \
+    -e 's/((^|[ ;&|(])--?[-A-Za-z0-9_]*'"$secret_re"'[-A-Za-z0-9_]* +)("[^"]*"|'"'"'[^'"'"']*'"'"'|[^ ;&|)]+)/\1[REDACTED]/g' |
+    cut -c1-500
+}
+log_decision() {
+  [[ -n "$log_file" ]] || return 0
+  (
+    umask 077
+    local dir=${log_file%/*} sz sha line
+    [[ -n "$dir" ]] || dir=/
+    mkdir -p "$dir"
+    if [[ -f "$log_file" ]]; then
+      sz=$(wc -c <"$log_file")
+      if ((sz >= log_max)); then mv -f "$log_file" "$log_file.1"; fi
+    fi
+    if command -v sha256sum >/dev/null; then sha=$(printf '%s' "$cmd" | sha256sum)
+    else sha=$(printf '%s' "$cmd" | shasum -a 256); fi
+    sha=${sha%% *}
+    line=$(printf '%s' "$cmd" | scrub_cmd)
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "${2:--}" "${3:-outside}" "$sha" "$line" >>"$log_file"
+  ) 2>/dev/null || true
+}
+# rule_ids ID...: the distinct ids, comma-separated, in first-seen order.
+rule_ids() {
+  local i out=","
+  for i in "$@"; do [[ "$out" == *",$i,"* ]] || out+="$i,"; done
+  out=${out#,}; printf '%s' "${out%,}"
+}
+
+# lane_lookup LANE COMMON_DIR STATE_ROOT HOME: LANE, a linked worktree's root, has a live row in a
+# lanes.tsv under STATE_ROOT (the rule is at known_lane in lane_main). Run only when a refusal needs
+# deny or ask, or when the deadline's answer does (#707): a command nothing refuses never pays for
+# it. One awk pass reads every row, normalises its path lexically and matches it as text against
+# LANE and LANE's physical path; a row that matches nothing could still match through a symlink,
+# so one find lists the symlinks among those rows' paths and their parents, and only a row below
+# one is resolved (cd, pwd -P) and matched again. Comparisons are exact (no nocasematch: awk), and
+# an awk that cannot read the rows counts as a known lane (errs toward deny).
+# WAAAGH_LANE_SAFETY_PROBE=FILE (tests only; unset by default, then it costs one test) appends a
+# line to FILE per lookup ("lane_lookup") and per row resolved ("resolve PATH"): xtrace cannot count
+# them under bashcov, which takes the trace for itself.
+# shellcheck disable=SC2016 # the awk programs are single-quoted on purpose
+lane_lookup() {
+  local lane=$1 main_co="" lane_p rows links r l f files=() resolved="" probe=${WAAAGH_LANE_SAFETY_PROBE:-}
+  [[ -z "$probe" ]] || echo lane_lookup >>"$probe"
+  [[ -z "$2" ]] || main_co=$(dirname "$2")
+  for f in "$3/lanes.tsv" "$3"/*/lanes.tsv; do [[ ! -r "$f" ]] || files+=("$f"); done
+  ((${#files[@]})) || return 1
+  lane_p=$(cd "$lane" 2>/dev/null && pwd -P || printf '%s' "$lane")
+  # Prints = when a row matches as text; otherwise each distinct normalised live row path.
+  rows=$(LS_LANE=$lane LS_LANE_P=$lane_p LS_HOME=$4 LS_MAIN=$main_co LC_ALL=C awk '
+    function norm(p,   n, a, i, out) {
+      n = split(p, a, "/"); out = ""
+      for (i = 1; i <= n; i++) {
+        if (a[i] == "" || a[i] == ".") continue
+        if (a[i] == "..") { sub(/\/[^\/]*$/, "", out); continue }
+        out = out "/" a[i]
+      }
+      return out == "" ? "/" : out
+    }
+    function inside(a, b) { return a == b || b == "/" || index(a, b "/") == 1 }
+    BEGIN { lane = ENVIRON["LS_LANE"]; lp = ENVIRON["LS_LANE_P"]; home = ENVIRON["LS_HOME"]; main = ENVIRON["LS_MAIN"] }
+    {
+      r = $0; sub(/\r$/, "", r)
+      if (r == "" || substr(r, 1, 1) == "#" || index(r, "\t") == 0) next
+      wt = substr(r, 1, index(r, "\t") - 1)
+      st = r; sub(/.*\t/, "", st); sub(/[[:space:]]+$/, "", st)
+      if (st == "done" || st == "merged" || st == "closed" || st == "abandoned") next
+      if (substr(wt, 1, 1) == "/") { }
+      else if (wt == "~" || substr(wt, 1, 2) == "~/") wt = home substr(wt, 2)
+      else if (main == "") next
+      else wt = main "/" wt
+      wt = norm(wt)
+      if (inside(lane, wt) || inside(lp, wt) || inside(wt, lane) || inside(wt, lp)) { found = 1; exit }
+      if (!(wt in seen)) { seen[wt] = 1; out[++n] = wt }
+    }
+    END { if (found) print "="; else for (i = 1; i <= n; i++) print out[i] }' "${files[@]}") || return 0
+  [[ "$rows" != "=" ]] || return 0
+  [[ -n "$rows" ]] || return 1
+  # The symlinks among the rows' paths and all their ancestors, each asked once.
+  links=$(printf '%s\n' "$rows" | LC_ALL=C awk '{ p = $0; while (index(p, "/")) { if (!(p in s)) { s[p] = 1; print p }; sub(/\/[^\/]*$/, "", p) } }' |
+    tr '\n' '\000' | xargs -0 sh -c 'find "$@" -prune -type l 2>/dev/null' sh || true)
+  [[ -n "$links" ]] || return 1
+  while IFS= read -r r; do
+    while IFS= read -r l; do
+      [[ "$r" == "$l" || "$r" == "$l"/* ]] || continue
+      [[ -z "$probe" ]] || echo "resolve $r" >>"$probe"
+      resolved+="$(cd "$r" 2>/dev/null && pwd -P || printf '%s' "$r")"$'\n'
+      break
+    done <<<"$links"
+  done <<<"$rows"
+  [[ -n "$resolved" ]] || return 1
+  # The resolved paths, matched as they are (pwd -P prints them normalised).
+  printf '%s' "$resolved" | LS_LANE=$lane LS_LANE_P=$lane_p LC_ALL=C awk '
+    function inside(a, b) { return a == b || b == "/" || index(a, b "/") == 1 }
+    BEGIN { lane = ENVIRON["LS_LANE"]; lp = ENVIRON["LS_LANE_P"] }
+    inside(lane, $0) || inside(lp, $0) || inside($0, lane) || inside($0, lp) { f = 1; exit }
+    END { exit !f }'
+}
 
 # lane_main: every check below, run in a worker process under the deadline at the end of this file.
 lane_main() {
@@ -370,18 +516,21 @@ user_home() {
 # the literal text. globbed WORD: WORD holds a glob character. deep_glob WORD: one sits before a
 # later `/` (a final part's glob is judged by the directory it lists, check_delete). At most
 # glob_max matches (and brace words) are judged in the whole command (each costs a few forks): more
-# is too many. A timed-out hook must not decide (hooks.json gives it 30 seconds and blocks on a timeout), so the
+# is too many. A timed-out hook must not decide (hooks.json gives it 600 seconds and blocks on a timeout), so the
 # expansion is bounded before it runs (#387 review): the literal word is judged first and a word
 # already refused is never expanded; a word with more than glob_parts_max globbed path parts is
 # refused unexpanded (`/System/*/*/*/*/*/*/*/x` walks the disk for minutes); and once the hook has
-# run hook_budget seconds ($SECONDS), what is left to expand or judge is refused.
-glob_max=100 glob_left=100 glob_parts_max=2 hook_budget=3
+# run hook_budget seconds ($SECONDS; half the deadline, at least 3), what is left to expand or judge
+# is refused.
+glob_max=100 glob_left=100 glob_parts_max=2 hook_budget=$((deadline / 2))
+((hook_budget >= 3)) || hook_budget=3
 globbed() { [[ "$1" == *[*?[]* ]]; }
 deep_glob() { local x=${1#*[*?[]}; [[ "$1" != "$x" && "$x" == */* ]]; }
 over_time() { ((SECONDS >= hook_budget)); }
-# glob_refuse LABEL WHY: a word the hook cannot judge path by path: denied in a lane, asked elsewhere.
+# glob_refuse ID LABEL WHY: a word the hook cannot judge path by path: denied in a lane, asked
+# elsewhere. ID is the stable rule id (#638), as for deny and ask.
 glob_refuse() {
-  if [[ -n "$lane" ]]; then lane_deny "$1: $2"; else ask "$1: $2"; fi
+  if [[ -n "$lane" ]]; then lane_deny "$1" "$2: $3"; else ask "$1" "$2: $3"; fi
 }
 # glob_parts WORD: sets gp to the number of WORD's path parts holding a glob character.
 gp=0
@@ -398,9 +547,9 @@ glob_parts() {
 glob_expand() {
   glob_parts "$1"
   if ((gp > glob_parts_max)); then
-    glob_refuse "$3" "glob too deep to check ($gp globbed path parts, over $glob_parts_max); name the paths"; return 1
+    glob_refuse ls-glob-deep "$3" "glob too deep to check ($gp globbed path parts, over $glob_parts_max); name the paths"; return 1
   fi
-  if over_time; then glob_refuse "$3" "glob left unexpanded: the hook ran out of time; name the paths"; return 1; fi
+  if over_time; then glob_refuse ls-out-of-time "$3" "glob left unexpanded: the hook ran out of time; name the paths"; return 1; fi
   glob_words "$1" "$2"
   if ((glob_left < 0)); then too_many "$3"; return 1; fi
   return 0
@@ -535,35 +684,35 @@ dec() { local n=$2 sg=""; [[ "$n" != -* ]] || { sg=-; n=${n#-}; }; printf -v "$1
 pre_words() {
   local w=$1 rc=0 zsh="zsh glob syntax the hook cannot expand faithfully; name the paths" lb=$3 t
   ((${#lb} <= 200)) || lb="${lb:0:200}..."
-  if ((${#w} > word_max)); then glob_refuse "$lb" "word too long to check (over $word_max characters); name the paths"; return 2; fi
+  if ((${#w} > word_max)); then glob_refuse ls-word-long "$lb" "word too long to check (over $word_max characters); name the paths"; return 2; fi
   if [[ "$w" != *'{'*'}'* ]]; then
-    if zsh_glob "$w"; then glob_refuse "$lb" "$zsh"; return 2; fi
+    if zsh_glob "$w"; then glob_refuse ls-zsh-glob "$lb" "$zsh"; return 2; fi
     return 1
   fi
   t=${w//[!\{]/}
-  if ((${#t} > brace_max)); then glob_refuse "$lb" "too many braces to check (over $brace_max in one word); name the paths"; return 2; fi
-  if [[ "$w" == *[$MKB]* ]]; then glob_refuse "$lb" "quoted brace in a brace expansion; name the paths"; return 2; fi
-  if zsh_glob "$w" braces; then glob_refuse "$lb" "$zsh"; return 2; fi
+  if ((${#t} > brace_max)); then glob_refuse ls-brace-many "$lb" "too many braces to check (over $brace_max in one word); name the paths"; return 2; fi
+  if [[ "$w" == *[$MKB]* ]]; then glob_refuse ls-brace-quoted "$lb" "quoted brace in a brace expansion; name the paths"; return 2; fi
+  if zsh_glob "$w" braces; then glob_refuse ls-zsh-glob "$lb" "$zsh"; return 2; fi
   case "$w" in
     *'$'* | *'`'*)
       if subst_word "$w" "$2"; then w=$sw
       else
         brace_words "$w" || rc=$?
         if ((rc == 1)); then
-          if zsh_glob "$w"; then glob_refuse "$lb" "$zsh"; return 2; fi
+          if zsh_glob "$w"; then glob_refuse ls-zsh-glob "$lb" "$zsh"; return 2; fi
           return 1
         fi
-        glob_refuse "$lb" "brace expansion around a variable or command substitution; expand it and name the paths"; return 2
+        glob_refuse ls-brace-var "$lb" "brace expansion around a variable or command substitution; expand it and name the paths"; return 2
       fi ;;
   esac
   brace_words "$w" || rc=$?
   if ((rc == 1)); then
-    if zsh_glob "$1"; then glob_refuse "$lb" "$zsh"; return 2; fi
+    if zsh_glob "$1"; then glob_refuse ls-zsh-glob "$lb" "$zsh"; return 2; fi
     return 1
   fi
-  if ((rc == 3)); then glob_refuse "$lb" "brace expansion left unexpanded: the hook ran out of time; name the paths"; return 2; fi
+  if ((rc == 3)); then glob_refuse ls-out-of-time "$lb" "brace expansion left unexpanded: the hook ran out of time; name the paths"; return 2; fi
   if ((rc == 0)); then glob_left=$((glob_left - ${#bw[@]})); fi
-  if ((rc != 0 || glob_left < 0)); then glob_refuse "$lb" "brace expansion makes too many paths (over $glob_max); name them"; return 2; fi
+  if ((rc != 0 || glob_left < 0)); then glob_refuse ls-glob-many "$lb" "brace expansion makes too many paths (over $glob_max); name them"; return 2; fi
   return 0
 }
 # glob_words WORD BASE: sets gw to the words the shell's own globbing makes of WORD (variables
@@ -591,7 +740,7 @@ glob_list() {
   )
 }
 # too_many LABEL: a glob matched more paths than the hook judges.
-too_many() { glob_refuse "$1" "glob matches too many paths (over $glob_max); name them"; }
+too_many() { glob_refuse ls-glob-many "$1" "glob matches too many paths (over $glob_max); name them"; }
 # cwd_lost: set (to the command, e.g. `popd`, and why: lose) once the hook cannot know the shell's
 # directory for the rest of the command line (popd past the pushes, pushd other than `pushd DIR`,
 # cd -, cd given both -L and -P, and the cases analyze lists, #385); a later `cd ABS` clears it. While set, a relative write, delete or git work tree is denied: the
@@ -759,39 +908,37 @@ enter_worktree() {
 # against the repository's main checkout, where lane-claim.sh runs. Any other linked worktree is the
 # owner's own session (the desktop app runs every session in one): there the same rules ask instead,
 # so the owner approves or declines in the permission prompt.
-known_lane=no
-if [[ -n "$lane" ]]; then
-  if [[ -n "$agent" || -n "${WAAAGH_LANE_ROOT:-}" ]]; then known_lane=yes
-  else
-    lane_p=$(cd "$lane" 2>/dev/null && pwd -P || printf '%s' "$lane")
-    main_co=""
-    [[ -z "${g2:-}" ]] || main_co=$(dirname "$g2")
-    for f in "$state_root/lanes.tsv" "$state_root"/*/lanes.tsv; do
-      [[ -r "$f" ]] || continue
-      while IFS= read -r row || [[ -n "$row" ]]; do
-        row=${row%$'\r'}
-        [[ -n "$row" && "$row" != \#* && "$row" == *$'\t'* ]] || continue
-        wt=${row%%$'\t'*} st=${row##*$'\t'}
-        st=${st%"${st##*[![:space:]]}"}
-        case "$st" in done | merged | closed | abandoned) continue ;; esac
-        case "$wt" in
-          /*) ;;
-          "~" | \~/*) wt="$home${wt#\~}" ;;
-          *) [[ -n "$main_co" ]] || continue; wt="$main_co/$wt" ;;
-        esac
-        wt=$(norm "$wt")
-        wt_p=$(cd "$wt" 2>/dev/null && pwd -P || printf '%s' "$wt")
-        for v in "$wt" "$wt_p"; do
-          if inside "$lane" "$v" || inside "$lane_p" "$v" || inside "$v" "$lane" || inside "$v" "$lane_p"; then
-            known_lane=yes; break 3
-          fi
-        done
-      done <"$f"
-    done
-  fi
+# The lookup (lane_lookup) waits for its first use, is_known (#707): most commands refuse nothing and
+# never need it. known_lane is yes, no, or empty until then. The deadline's fail-closed decision is a
+# deny in a known lane (see the end of this file): $wd/root tells it the lane, so it can look up
+# what the worker did not; $wd/lane (the lane root, for the decision log's line) marks a known lane
+# and $wd/looked a finished lookup, written in that order.
+known_lane=""
+if [[ -z "$lane" ]]; then known_lane=no
+elif [[ -n "$agent" || -n "${WAAAGH_LANE_ROOT:-}" ]]; then known_lane=yes; fi
+if [[ -n "${wd:-}" ]]; then
+  if [[ $known_lane == yes ]]; then printf '%s' "$lane" >"$wd/lane"; : >"$wd/looked"
+  elif [[ -n "$lane" ]]; then printf '%s\n%s\n' "$lane" "${g2:-}" >"$wd/root"; fi
 fi
-# The deadline's fail-closed decision is a deny in a known lane (see the end of this file).
-[[ $known_lane == no || -z "${wd:-}" ]] || : >"$wd/lane"
+# is_known: this session is a known lane; looks it up once, with exact matching and globbing on
+# whatever the caller had set (nocasematch, set -f, IFS).
+is_known() {
+  if [[ -z "$known_lane" ]]; then
+    local nc=no nf=no IFS=$' \t\n'
+    ! shopt -q nocasematch || nc=yes
+    [[ $- != *f* ]] || nf=yes
+    shopt -u nocasematch; set +f
+    known_lane=no
+    if lane_lookup "$lane" "${g2:-}" "$state_root" "$home"; then known_lane=yes; fi
+    [[ $nc == no ]] || shopt -s nocasematch
+    [[ $nf == no ]] || set -f
+    if [[ -n "${wd:-}" ]]; then
+      [[ $known_lane == no ]] || printf '%s' "$lane" >"$wd/lane"
+      : >"$wd/looked"
+    fi
+  fi
+  [[ $known_lane == yes ]]
+}
 
 # Forbidden roots (#218), each also by its physical path (/tmp vs /private/tmp). A lane's own
 # worktree nested below one (.claude/worktrees/<lane>) stays writable: own.
@@ -846,13 +993,15 @@ forbidden() {
 }
 forbid_why() { printf '%s' "$1 is in the orchestrator's checkout $2 ($state_root/lane-forbidden): never edit, check out, pull, commit or build there; work in your own worktree"; }
 
-denies="" asks="" line_bg=no
-deny() { denies="${denies:+$denies; }$1"; }
-ask() { asks="${asks:+$asks; }$1"; }
-# lane_deny MSG: a lane-mode rule; denied in a known lane, asked in the owner's own worktree session.
+# deny ID MSG, ask ID MSG: record a decision. ID is the rule's stable id (#638; the table in
+# lane-safety.md): it ends MSG in the reason as [ID] and goes to the decision log.
+denies="" asks="" line_bg=no deny_ids=() ask_ids=()
+deny() { denies="${denies:+$denies; }$2 [$1]"; deny_ids+=("$1"); }
+ask() { asks="${asks:+$asks; }$2 [$1]"; ask_ids+=("$1"); }
+# lane_deny ID MSG: a lane-mode rule; denied in a known lane, asked in the owner's own worktree session.
 lane_deny() {
-  if [[ $known_lane == yes ]]; then deny "$1"
-  else ask "$1 (this worktree is no registered lane: approve only if you are the owner)"; fi
+  if is_known; then deny "$1" "$2"
+  else ask "$1" "$2 (this worktree is no registered lane: approve only if you are the owner)"; fi
 }
 # claude_memory PATH [HOME]: PATH is inside a Claude project's auto-memory dir
 # (~/.claude/projects/<project>/memory, below HOME, default $HOME), which every session may write.
@@ -909,7 +1058,7 @@ sibling_worktree() {
 # orchestrator driving its lanes' scratch dirs); default ask.
 owner_sibling() {
   local w
-  [[ $known_lane == no && "${WAAAGH_OWNER_SIBLING_WORKTREES:-ask}" == allow ]] || return 1
+  [[ "${WAAAGH_OWNER_SIBLING_WORKTREES:-ask}" == allow ]] && ! is_known || return 1
   w=$(sibling_worktree "$1") && [[ "$1" != "$w" ]]
 }
 # local_props TARGET BASE SRC...: the documented Android worktree setup step in the owner's session,
@@ -918,7 +1067,7 @@ owner_sibling() {
 # android dir (or android/local.properties) of a linked worktree of this repository.
 local_props() {
   local target=$1 base=$2 src t w; shift 2
-  [[ $known_lane == no && -n "$lane" && $# -gt 0 ]] || return 1
+  [[ -n "$lane" && $# -gt 0 ]] && ! is_known || return 1
   ! lost_rel "$target" || return 1
   for src in "$@"; do
     [[ "$src" == android/local.properties || "$src" == */android/local.properties ]] || return 1
@@ -939,8 +1088,12 @@ local_props() {
 # a quoted heredoc body or a -X option word given to a plain command (SAFE in tokenize: not a shell,
 # wrapper, builtin that takes names, or function), and only while every command word in the text is
 # a plain command of a fixed allowlist or a path, with no arithmetic on an expansion (bare_count). A setter of NAME anywhere else, in
-# code this shell runs or in a child shell's script, keeps NAME unknowable.
-var_names=() var_vals=() var_raw=() vars_text="" vars_mask=""
+# code this shell runs or in a child shell's script, keeps NAME unknowable. A setter whose name word
+# the hook cannot spell out (`declare "$n=/"`, `read "$n"`, `printf -v "$n"`, arithmetic on an
+# expansion: the "blind" line of `tokenize ct`, bcheck) may set any variable, so it keeps every one
+# unknowable (vars_blind, #637), and a deletion through ~, $HOME, $PWD or $TMPDIR asks too. The
+# names the shell itself sets or reads specially (RANDOM, _, SECONDS, HOME...) are never recorded.
+var_names=() var_vals=() var_raw=() vars_text="" vars_mask="" vars_blind=no
 # bare_count NAME: occurrences of NAME in vars_text other than $NAME and ${NAME}. In a data span of
 # vars_mask (`tokenize ct`: a comment, or a quoted string, quoted heredoc body or -X option word
 # given to a SAFE command, when nothing in the text can make data code or a name) NAME counts only
@@ -969,7 +1122,7 @@ bare_count() {
 subst_var() {
   local w=$1 name rest k
   # Only the top-level shell holds them: bash -c and eval bodies run where they may be unset.
-  [[ "${depth:-0}" == 0 ]] || return 1
+  [[ "${depth:-0}" == 0 && $vars_blind == no ]] || return 1
   if [[ "$w" =~ ^\$\{([A-Za-z_][A-Za-z0-9_]*)\}(.*)$ || "$w" =~ ^\$([A-Za-z_][A-Za-z0-9_]*)([/.-].*)?$ ]]; then
     name=${BASH_REMATCH[1]} rest=${BASH_REMATCH[2]}
   else return 1; fi
@@ -987,7 +1140,7 @@ subst_var() {
 # environment, so the hook's own (the default) is what the command's shell starts with.
 cmd_lit() {
   local name k
-  [[ "${depth:-0}" == 0 && "$vars_text" != *IFS* && "$IFS" == $' \t\n' ]] || return 1
+  [[ "${depth:-0}" == 0 && $vars_blind == no && "$vars_text" != *IFS* && "$IFS" == $' \t\n' ]] || return 1
   if [[ "$1" =~ ^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$ || "$1" =~ ^\$([A-Za-z_][A-Za-z0-9_]*)$ ]]; then name=${BASH_REMATCH[1]}; else return 1; fi
   for ((k = ${#var_names[@]} - 1; k >= 0; k--)); do
     [[ "${var_names[k]}" == "$name" ]] || continue
@@ -997,6 +1150,9 @@ cmd_lit() {
   return 1
 }
 
+tilde="~"
+var_why="path built from a variable; expand and echo the literal path first"
+blind_why="a setter in the command names a variable the hook cannot read (declare \"\$n=...\", read \"\$n\", printf -v \"\$n\", arithmetic on an expansion), so no variable's value is known"
 # check_delete WORD BASE WHAT [REC]: a deletion target; REC (default yes) is recursive (rm -r, find
 # -delete), no a single entry (rm without -r, unlink, #384). A brace expansion is judged word by
 # word, a zsh glob refused (pre_words). The literal word is judged first; when it passes, a glob
@@ -1004,22 +1160,30 @@ cmd_lit() {
 check_delete() {
   local w=$1 base=$2 what=$3 rec=${4:-yes} s ww m mk rc=0
   line_dw=yes
-  if lost_rel "$w"; then deny "$what $w: $(lost_why)"; return 0; fi
+  if lost_rel "$w"; then deny ls-cwd-lost "$what $w: $(lost_why)"; return 0; fi
   pre_words "$w" "$base" "$what $w" || rc=$?
   if ((rc == 2)); then return 0; fi
   if ((rc == 0)); then
     local bl=("${bw[@]}")
     for m in "${bl[@]}"; do
-      if over_time; then glob_refuse "$what $w" "brace words left unjudged: the hook ran out of time; name the paths"; break; fi
+      if over_time; then glob_refuse ls-out-of-time "$what $w" "brace words left unjudged: the hook ran out of time; name the paths"; break; fi
       [[ -z "$m" ]] || check_delete "$m" "$base" "$what" "$rec"
     done
     return 0
   fi
   if subst_word "$w" "$base"; then ww=$sw
+    # A setter the hook cannot read may have moved HOME, PWD or TMPDIR (#637): still judged as spelled
+    # out above, so a protected path still denies, and asked.
+    unmark "$w"
+    if [[ $vars_blind == yes && $rec == yes && -n "$lane" && ( "$w" == "$tilde" || "$w" == "$tilde"/* || "$um" =~ ^\$\{?(HOME|PWD|TMPDIR)([}/]|$) ) ]]; then
+      lane_deny ls-vars-blind "$what $w: HOME, PWD or TMPDIR may have moved: $blind_why; spell the path out"
+    fi
   elif s=$(subst_var "$w"); then ww=$s
   else
     # A single entry built from a variable is judged like a write (check_write), which cannot see it.
-    [[ $rec == no || -z "$lane" ]] || lane_deny "$what $w: path built from a variable; expand and echo the literal path first"
+    local why=$var_why
+    [[ $vars_blind == no ]] || why="$var_why ($blind_why)"
+    [[ $rec == no || -z "$lane" ]] || lane_deny ls-rm-var "$what $w: $why"
     return 0
   fi
   mk="${#denies}.${#asks}"
@@ -1027,7 +1191,7 @@ check_delete() {
   [[ "${#denies}.${#asks}" == "$mk" ]] || return 0
   if deep_glob "$ww" && glob_expand "$ww" "$base" "$what $w"; then
     for m in ${gw[@]+"${gw[@]}"}; do
-      if over_time; then glob_refuse "$what $w" "glob matches left unjudged: the hook ran out of time; name the paths"; break; fi
+      if over_time; then glob_refuse ls-out-of-time "$what $w" "glob matches left unjudged: the hook ran out of time; name the paths"; break; fi
       judge_delete "$m" "$base" "$what $w (glob match $m)" "$rec"
     done
   fi
@@ -1098,7 +1262,7 @@ judge_delete() {
   local w=$1 base=$2 what=$3 rec=$4 t glob=no prefix="" r
   t=$(expand "$w" "$base") || return 0
   # A path read from xargs's input (xargs_sh, #580).
-  if [[ "$t" == "$xin"* ]]; then glob_refuse "$what" "it deletes the paths read from xargs's input, which the hook cannot see; list them and delete literal paths"; return 0; fi
+  if [[ "$t" == "$xin"* ]]; then glob_refuse ls-xargs-delete "$what" "it deletes the paths read from xargs's input, which the hook cannot see; list them and delete literal paths"; return 0; fi
   # A glob is judged by the directory it lists (t) and the literal start of the globbed name
   # (prefix): "dir/*" empties dir, "dir/x*" reaches only the entries starting with x.
   case "${5:-}:$t" in
@@ -1118,31 +1282,31 @@ judge_delete() {
   local pg=$glob
   [[ $rec == yes ]] || pg=self
   if [[ $rec == yes || $glob == no ]]; then
-    if r=$(protected "$t" "$pg" "$prefix"); then deny "$what: protected path $r"; return 0; fi
+    if r=$(protected "$t" "$pg" "$prefix"); then deny ls-protected "$what: protected path $r"; return 0; fi
     [[ "$rt" == "$t" ]] || phys_roots
     if [[ "$rt" != "$t" ]] && r=$(protected "$rt" "$pg" "$prefix" phys); then
-      deny "$what: protected path $r (through a symlink: $rt)"; return 0
+      deny ls-protected "$what: protected path $r (through a symlink: $rt)"; return 0
     fi
   fi
-  if r=$(forbidden "$t"); then deny "$what: $(forbid_why "$t" "$r")"; return 0; fi
-  if [[ "$rt" != "$t" ]] && r=$(forbidden "$rt"); then deny "$what: $(forbid_why "$rt" "$r")"; return 0; fi
+  if r=$(forbidden "$t"); then deny ls-forbidden "$what: $(forbid_why "$t" "$r")"; return 0; fi
+  if [[ "$rt" != "$t" ]] && r=$(forbidden "$rt"); then deny ls-forbidden "$what: $(forbid_why "$rt" "$r")"; return 0; fi
   if [[ $rec == yes ]]; then
     for r in "${forbid[@]:-}"; do
       fold_on
-      if [[ -n "$r" ]] && reaches "$t" "$r" "$glob" "$prefix"; then fold_off; deny "$what: $(forbid_why "$t" "$r")"; return 0; fi
+      if [[ -n "$r" ]] && reaches "$t" "$r" "$glob" "$prefix"; then fold_off; deny ls-forbidden "$what: $(forbid_why "$t" "$r")"; return 0; fi
       fold_off
     done
   fi
   [[ -n "$lane" ]] || return 0
-  if [[ $rec == yes && $glob == no && "$t" == "$lane" ]]; then lane_deny "$what: that is the lane worktree itself; use git worktree remove"; return 0; fi
+  if [[ $rec == yes && $glob == no && "$t" == "$lane" ]]; then lane_deny ls-rm-lane-root "$what: that is the lane worktree itself; use git worktree remove"; return 0; fi
   # A single entry is in bounds at or below an allowed root, as a write is (and in Claude memory).
   local g=$glob
   [[ $rec == yes ]] || g=yes
   if { del_ok "$t" "$g" || { [[ $rec == no ]] && claude_memory "$t"; }; } &&
     { [[ "$rt" == "$t" ]] || del_ok "$rt" "$g" || { [[ $rec == no ]] && claude_memory_p "$rt"; }; }; then return 0; fi
   if [[ "$rt" != "$t" ]] && { del_ok "$t" "$g" || { [[ $rec == no ]] && claude_memory "$t"; }; }; then
-    lane_deny "$what: outside the lane worktree $lane and temp dirs (through a symlink: $rt)"
-  else lane_deny "$what: outside the lane worktree $lane and temp dirs"; fi
+    lane_deny ls-delete-outside "$what: outside the lane worktree $lane and temp dirs (through a symlink: $rt)"
+  else lane_deny ls-delete-outside "$what: outside the lane worktree $lane and temp dirs"; fi
 }
 # protected T GLOB PREFIX [phys]: prints the protected root a deletion of T (GLOB, PREFIX: as in
 # check_delete; GLOB self: a single entry, which takes only a root it is itself) would take; with
@@ -1200,25 +1364,29 @@ check_write() {
   [[ -n "$lane" || ${#forbid[@]} -gt 0 ]] || return 0
   local w=$1 base=$2 what=$3 m mk rc=0
   case "$w" in /dev/null | /dev/stdout | /dev/stderr | /dev/tty | /dev/fd/* | "") return 0 ;; esac
-  if lost_rel "$w"; then deny "$what $w: $(lost_why)"; return 0; fi
+  if lost_rel "$w"; then deny ls-cwd-lost "$what $w: $(lost_why)"; return 0; fi
   pre_words "$w" "$base" "$what $w" || rc=$?
   if ((rc == 2)); then return 0; fi
   if ((rc == 0)); then
     local bl=("${bw[@]}")
     for m in "${bl[@]}"; do
-      if over_time; then glob_refuse "$what $w" "brace words left unjudged: the hook ran out of time; name the paths"; break; fi
+      if over_time; then glob_refuse ls-out-of-time "$what $w" "brace words left unjudged: the hook ran out of time; name the paths"; break; fi
       check_write "$m" "$base" "$what"
     done
     return 0
   fi
-  subst_word "$w" "$base" || return 0
-  local ww=$sw
+  # A variable the hook cannot spell out is no path it can judge; one a literal assignment set is
+  # judged by its value, as check_delete judges it (`X=../x; echo y > "$X"`, #490).
+  local ww s
+  if subst_word "$w" "$base"; then ww=$sw
+  elif s=$(subst_var "$w"); then ww=$s
+  else return 0; fi
   mk="${#denies}.${#asks}"
   judge_write "$ww" "$base" "$what $w"
   [[ "${#denies}.${#asks}" == "$mk" ]] || return 0
   if globbed "$ww" && glob_expand "$ww" "$base" "$what $w"; then
     for m in ${gw[@]+"${gw[@]}"}; do
-      if over_time; then glob_refuse "$what $w" "glob matches left unjudged: the hook ran out of time; name the paths"; break; fi
+      if over_time; then glob_refuse ls-out-of-time "$what $w" "glob matches left unjudged: the hook ran out of time; name the paths"; break; fi
       judge_write "$m" "$base" "$what $w (glob match $m)"
     done
   fi
@@ -1232,21 +1400,29 @@ judge_write() {
   local t f rt why=${4:-"writes outside the lane worktree $lane; enter the worktree (EnterWorktree) and use the edit tools"}
   t=$(expand "$1" "$2") || return 0
   # A path read from xargs's input (xargs_sh, #580): in a lane, refused, as `xargs tee` is.
-  if [[ "$t" == "$xin"* ]]; then [[ -z "$lane" ]] || lane_deny "$3: it writes the paths read from xargs's input, which the hook cannot see; name literal paths"; return 0; fi
-  if f=$(forbidden "$t"); then deny "$3: $(forbid_why "$t" "$f")"; return 0; fi
+  if [[ "$t" == "$xin"* ]]; then [[ -z "$lane" ]] || lane_deny ls-xargs-write "$3: it writes the paths read from xargs's input, which the hook cannot see; name literal paths"; return 0; fi
+  if f=$(forbidden "$t"); then deny ls-forbidden "$3: $(forbid_why "$t" "$f")"; return 0; fi
   [[ -n "$lane" ]] || return 0
-  if ! { in_allowed "$t" || claude_memory "$t" || owner_sibling "$t" || { [[ $known_lane != yes ]] && claude_user_dir "$t"; }; }; then lane_deny "$3: $why"; return 0; fi
+  if ! { in_allowed "$t" || claude_memory "$t" || owner_sibling "$t" || { claude_user_dir "$t" && ! is_known; }; }; then lane_deny ls-write-outside "$3: $why"; return 0; fi
   rt=$(real "$t")
   [[ "$rt" != "$t" ]] || return 0
   case "$rt" in /dev | /dev/*) return 0 ;; esac
-  real_ok "$rt" || lane_deny "$3: $why (through a symlink: $rt)"
+  real_ok "$rt" || lane_deny ls-write-outside "$3: $why (through a symlink: $rt)"
 }
 # real_ok PATH: PATH, a physical path a write reaches through a symlink, is in bounds.
 real_ok() {
   local a
   ! in_allowed "$1" || return 0
   for a in ${allowed_p[@]+"${allowed_p[@]}"}; do ! inside "$1" "$a" || return 0; done
-  claude_memory_p "$1" || owner_sibling "$1" || { [[ $known_lane != yes ]] && claude_user_dir_p "$1"; }
+  claude_memory_p "$1" || owner_sibling "$1" || { claude_user_dir_p "$1" && ! is_known; }
+}
+# lname SRC: the name a link to SRC gets in a directory, SRC's last part; a literal variable's value
+# (`X=up/README; ln -s "$X" ../d` makes ../d/README, #490).
+lname() {
+  local t=$1 v
+  if v=$(subst_var "$t"); then t=$v; fi
+  t=${t%/}
+  printf '%s' "${t##*/}"
 }
 # check_ln BASE ARG...: ln (#384). Each link is a write at the link path; its target (a relative
 # symlink target resolves against the link's directory, a hard link's or ln -r's against BASE) is
@@ -1336,13 +1512,13 @@ check_ln() {
   ((${#words[@]})) || return 0
   if [[ -n "$tdir" ]]; then
     srcs=("${words[@]}")
-    for t in "${srcs[@]}"; do t=${t%/}; links+=("$tdir/${t##*/}"); done
+    for t in "${srcs[@]}"; do links+=("$tdir/$(lname "$t")"); done
   elif ((${#words[@]} == 1)); then
-    t=${words[0]%/}; srcs=("${words[0]}") links=("${t##*/}")
+    srcs=("${words[0]}") links=("$(lname "${words[0]}")")
   else
     L=${words[${#words[@]} - 1]} srcs=("${words[@]:0:${#words[@]}-1}")
     if [[ $notdir == no ]] && t=$(expand "$L" "$base") && [[ -d "$t" ]]; then
-      for t in "${srcs[@]}"; do t=${t%/}; links+=("$L/${t##*/}"); done
+      for t in "${srcs[@]}"; do links+=("$L/$(lname "$t")"); done
     else
       for t in "${srcs[@]}"; do links+=("$L"); done
     fi
@@ -1368,7 +1544,7 @@ check_ln() {
 # xargs_refuse TOOL: `xargs rm` (without -r) or `xargs unlink` deletes the paths it reads from its
 # input, which the hook cannot see (#389): denied in a lane, asked elsewhere.
 xargs_refuse() {
-  glob_refuse "xargs $1" "it deletes the paths read from its input, which the hook cannot see; list them and $1 literal paths"
+  glob_refuse ls-xargs-delete "xargs $1" "it deletes the paths read from its input, which the hook cannot see; list them and $1 literal paths"
 }
 # xin_holds WORD: WORD comes from xargs's input (#609): it holds the -I replace string under xargs,
 # or xin (an xargs sh -c script's input, xargs_sh). Dynamic scope: via_xargs xrepl.
@@ -1464,7 +1640,7 @@ check_git() {
       sub="worktree remove/move" ;;
     *) return 0 ;;
   esac
-  if [[ $lost == yes ]]; then deny "git $sub: $(lost_why)"; return 0; fi
+  if [[ $lost == yes ]]; then deny ls-cwd-lost "git $sub: $(lost_why)"; return 0; fi
   dirs=("$dir")
   # Without --work-tree: the core.worktree of the git dir git finds itself (a gitfile followed), and
   # each -c core.worktree, a relative one read from that git dir (#609).
@@ -1479,7 +1655,7 @@ check_git() {
   fi
   for v in "${dirs[@]}"; do
     t=$(expand "$v" "$dir") || continue
-    if f=$(forbidden "$t"); then deny "git $sub: $(forbid_why "$t" "$f")"; return 0; fi
+    if f=$(forbidden "$t"); then deny ls-forbidden "git $sub: $(forbid_why "$t" "$f")"; return 0; fi
   done
 }
 # git_clean BASE ARG...: git clean deletes the untracked files below its directory (BASE, -C DIR,
@@ -1540,7 +1716,7 @@ git_clean() {
   # its extensions.worktreeConfig and core.worktree, from another directory (#580 review).
   # A work tree given outright still decides (--work-tree, GIT_WORK_TREE for the command).
   v=${gcom:-$env_gcom}
-  if [[ -n "$v" && $wt == no && -z "${gwt:-}" ]]; then glob_refuse "git clean ($v)" "GIT_COMMON_DIR moves the config that names the work tree git cleans; unset it, or give --work-tree a literal path"; return 0; fi
+  if [[ -n "$v" && $wt == no && -z "${gwt:-}" ]]; then glob_refuse ls-git-common-dir "git clean ($v)" "GIT_COMMON_DIR moves the config that names the work tree git cleans; unset it, or give --work-tree a literal path"; return 0; fi
   # The work wts it may clean: --work-tree; else GIT_WORK_TREE for the command; else each earlier
   # GIT_WORK_TREE on the line and the git dir's (each git dir: for the command, or each earlier one
   # and none). A relative work tree is read after -C, as git does.
@@ -1562,7 +1738,7 @@ git_clean() {
       for t in ${gc_dirs[@]+"${gc_dirs[@]}"}; do wts+=("$t/$v"); done
     done
   fi
-  if [[ -n "$gbad" ]]; then glob_refuse "git clean ($gbad)" "$why, so it cannot tell which work tree git cleans; give --work-tree a literal path"; return 0; fi
+  if [[ -n "$gbad" ]]; then glob_refuse ls-git-clean-tree "git clean ($gbad)" "$why, so it cannot tell which work tree git cleans; give --work-tree a literal path"; return 0; fi
   for v in "${wts[@]}"; do
     t=${v:-.}
     check_delete "${t%/}/*" "$base" "git clean"
@@ -1703,7 +1879,7 @@ git_env_note() {
 # name, an arithmetic expression or code in this shell; shells and wrappers (sh -c, env, xargs, find,
 # ssh, nohup...) are left out, so their scripts stay code.
 tokenize() {
-  LC_ALL=C awk -v US="$US" -v OP="$OP" -v NL=$'\035' -v MK="$MK" -v RG="$RG" -v CT="${1:-}" '
+  LC_ALL=C awk -v US="$US" -v OP="$OP" -v NL=$'\035' -v MK="$MK" -v RG="$RG" -v CT="${1:-}" -v QF="${2:-}" '
   BEGIN {
     split("printf echo grep egrep fgrep rg sed awk gawk jq yq cat head tail cut tr sort uniq wc git gh python3 python node perl ruby mkdir touch cp mv rm ln ls diff tee date basename dirname realpath readlink shellcheck actionlint bats curl tar base64 shasum sha256sum xxd od paste comm nl fold column seq sleep mktemp chmod du df file true false :", w, " ")
     for (k in w) SAFE[w[k]] = 1
@@ -1724,7 +1900,10 @@ tokenize() {
     # Builtins that take a variable name, perhaps from an expansion (`export "$(<f)=/"`, review P1).
     split("export typeset declare local readonly unset integer float private let getopts zparseopts print", w, " ")
     for (k in w) NW[w[k]] = 1
-    G = 0; nd = 0; psn = 0; top = 0
+    # Builtins whose words name the variables they set (bcheck, #637).
+    split("export typeset declare local readonly unset integer float private let getopts zparseopts read mapfile readarray getln vared sysread select coproc", w, " ")
+    for (k in w) SET[w[k]] = 1
+    G = 0; B = 0; nd = 0; psn = 0; top = 0
   }
   # mk(c): c quoted or escaped, marked when the shell would expand it unquoted (MK above).
   function mk(c,   k) { k = index("{},()#^~*", c); return k ? substr(MK, k, 1) : c }
@@ -1801,6 +1980,52 @@ tokenize() {
     return !((t == "test" || t == "[" || t == "[[") && ex == 3)
   }
   function or1(x, b) { return (int(x / b) % 2) ? x : x + b }
+  # bcheck(a, n): sets B when the command (tokens a[1..n]) may set a variable whose name the hook
+  # cannot spell out (#637): a setter (SET) or a command named by an expansion given a word whose
+  # name part (before its first =) holds an expansion (`declare "$n=/"`, `read "$n"`); a nameref
+  # (declare/typeset/local -n) or a let with any expansion; a printf/print -v or print -A name
+  # that holds one; a printf or print -f format with a conversion other than %s, %b and %q (a
+  # number is read as arithmetic) or one the hook cannot read, given an expansion; an arithmetic
+  # test (-eq...) on an expansion. The target of a redirection is not a name.
+  function bcheck(a, n,   k, j, t, c, x, nmx, nr, f, fk, ref) {
+    for (k = 1; k <= n; k++) {
+      t = a[k]
+      if (isasg(t)) continue
+      if (substr(t, 1, 1) == OP) { k++; continue }
+      if ((t in TK) || (t in PM)) continue
+      break
+    }
+    if (k > n) return
+    c = a[k]; x = 0; nmx = 0; nr = 0; fk = 0; ref = 0
+    for (j = k + 1; j <= n; j++) {
+      t = a[j]
+      if (substr(t, 1, 1) == OP) { j++; continue }
+      if (substr(xf, j, 1) != "1") {
+        if (t ~ /^-[A-Za-z]*n/) nr = 1
+        if ((c == "printf" || c == "print") && t ~ /^-[A-Za-z]*[vA]/) { ref = j }
+        if (c == "print" && t ~ /^-[A-Za-z]*f$/) fk = j + 1
+        if (c == "printf" && !fk && t !~ /^-/ && j != ref + 1) fk = j
+        continue
+      }
+      x = 1
+      f = t; if (index(f, "=")) f = substr(f, 1, index(f, "=") - 1)
+      if (f ~ /[$`]/) nmx = 1
+      if ((c == "printf" || c == "print") && (j == ref + 1 && ref || t ~ /^-[A-Za-z]*[vA]/)) B = 1
+      if (c == "printf" && !fk && t !~ /^-/ && j != ref + 1) fk = j
+    }
+    if (!x) return
+    if ((c in SET) || substr(xf, k, 1) == "1") {
+      if (nmx || c == "let" || (nr && (c == "declare" || c == "typeset" || c == "local"))) B = 1
+    }
+    if ((c == "printf" || c == "print") && fk && fk <= n) {
+      if (substr(xf, fk, 1) == "1") { if (fk < n) B = 1 }
+      else {
+        f = unmk(a[fk]); gsub(/%%/, "", f); gsub(/%[-+ #0]*[0-9]*(\.[0-9]*)?[sbq]/, "", f)
+        if (index(f, "%")) for (j = fk + 1; j <= n; j++) if (substr(xf, j, 1) == "1") B = 1
+      }
+    }
+    if ((c == "test" || c == "[" || c == "[[") && !cmdok(a, n)) B = 1
+  }
   # cmdsafe(a, n): the command word (a[CWI]) is in SAFE, spelled out; printf with a literal format
   # of %s, %b and %q conversions only.
   function cmdsafe(a, n,   k, t, f) {
@@ -1820,7 +2045,7 @@ tokenize() {
   function emit(term,   a, n, k, sf, t) {
     flush()
     if (CT) {
-      n = split(toks, a, US); gcheck(a, n)
+      n = split(toks, a, US); gcheck(a, n); bcheck(a, n)
       if (n && !cmdok(a, n)) G = 1
       if (top) {
         sf = cmdsafe(a, n)
@@ -1829,7 +2054,8 @@ tokenize() {
       }
       psn = 0
     }
-    if (ntok) put(term "\036" toks "\036" cmdsubs "\036" xf)
+    # QF (the dump, #641): a fifth field, one character per token, 1 when any of it is quoted.
+    if (ntok) put(term "\036" toks "\036" cmdsubs "\036" xf (QF ? "\036" qf : ""))
     else if (term ~ /^(&&|\|\||\||&|;|nl)$/) put("op\036" term "\036\036")
     toks = ""; ntok = 0; cmdsubs = ""; last = ""; xf = ""; qf = ""
   }
@@ -2034,8 +2260,16 @@ tokenize() {
     if (buf ~ /\$\[[^]]*[$`]/ || buf ~ /\$\{[^}]*\[[^]]*[$`]/ || buf ~ /\$[A-Za-z_][A-Za-z0-9_]*\[[^]]*[$`]/ || buf ~ /\$\{[A-Za-z_][A-Za-z0-9_]*:([$`]|[^-=+?}$`][^}]*[$`])/) G = 1
     # An arithmetic body ((( )) or $(( ))) holding an expansion may assign a name it reads from data.
     for (r = buf; (p = index(r, "((")); r = substr(r, p + 2)) { e = index(substr(r, p + 2), "))"); if (!e || substr(r, p + 2, e - 1) ~ /[$`]/) G = 1 }
+    # B (#637): arithmetic may set a name it reads from data: the forms above, a subscript holding an
+    # expansion (`[[ -v X[$N] ]]`, `unset X[$N]`), a zsh flag holding one or naming indirectly
+    # (`${(l:$N:)x}`, `${(P)n::=/}`), `${!n:=...}`, and an arithmetic body ((( )), $(( )), $[ ]) that
+    # names any variable, whose value bash and zsh evaluate as an expression in turn (`$((N))`).
+    if (buf ~ /\$\[[^]]*[$`]/ || buf ~ /\$\{[^}]*\[[^]]*[$`]/ || buf ~ /\$[A-Za-z_][A-Za-z0-9_]*\[[^]]*[$`]/ || buf ~ /\$\{[A-Za-z_][A-Za-z0-9_]*:([$`]|[^-=+?}$`][^}]*[$`])/) B = 1
+    if (buf ~ /[A-Za-z_][A-Za-z0-9_]*\[[^]]*[$`]/ || buf ~ /\$\{\([^)]*([$`]|P)/ || buf ~ /\$\{![^}]*=/ || buf ~ /\$\[[^]]*[A-Za-z_]/) B = 1
+    for (r = buf; (p = index(r, "((")); r = substr(r, p + 2)) { e = index(substr(r, p + 2), "))"); if (!e || substr(r, p + 2, e - 1) ~ /[$`A-Za-z_]/) B = 1 }
     print G
     for (k = 1; k <= nd; k++) print dlo[k] " " dhi[k]
+    if (B) print "blind"
   }'
 }
 
@@ -2094,7 +2328,7 @@ analyze() {
   # (eval_sub; #594).
   local tok_x="" pipe_at=-1 in_pipe=no ev_subs=() sub_pipe=()
   # A script nested deeper than the hook follows is one it cannot see: refused (#594).
-  if ((depth >= 4)); then glob_refuse "a script nested $depth deep" "the hook follows nested shells, eval and find -exec scripts 3 levels deep; run the inner commands directly"; return 0; fi
+  if ((depth >= 4)); then glob_refuse ls-nest-deep "a script nested $depth deep" "the hook follows nested shells, eval and find -exec scripts 3 levels deep; run the inner commands directly"; return 0; fi
   # A bash -c or eval body arrives with its quoted characters marked: the shell reads it afresh.
   # A newline in it arrives as \035 (tokenize): a newline again, which ends a command as `;`
   # does (#588); one quoted inside the script is \035 once more when it is tokenized here.
@@ -2102,15 +2336,16 @@ analyze() {
   [[ "$text" != *$'\035'* ]] || text=${text//$'\035'/$'\n'}
   if ((depth == 0)); then
     vars_text=$text var_names=() var_vals=() var_raw=() env_gwt=() env_gdir=() env_gbad="" env_gcom=""
-    vars_mask=$(tokenize ct <<<"$text") straight=yes
+    vars_mask=$(tokenize ct <<<"$text") straight=yes vars_blind=no
+    [[ "$vars_mask" != *$'\n'blind ]] || vars_blind=yes
   fi
   while IFS= read -r line; do
     term=${line%%$'\036'*} rest=${line#*$'\036'}
     tok_x=${rest##*$'\036'} rest=${rest%$'\036'*}
     cmd_subs=${rest##*$'\036'} rest=${rest%$'\036'*}
     # An ANSI-C string the hook cannot decode as the shells do (tokenize, #594).
-    if [[ "$term" == bad ]]; then glob_refuse "\$'...'" "$rest; spell the characters out"; continue; fi
-    if [[ "$term" == baddq ]]; then glob_refuse "\$\"...\"" "$rest; use a plain double-quoted string"; continue; fi
+    if [[ "$term" == bad ]]; then glob_refuse ls-ansi-c "\$'...'" "$rest; spell the characters out"; continue; fi
+    if [[ "$term" == baddq ]]; then glob_refuse ls-dollar-quote "\$\"...\"" "$rest; use a plain double-quoted string"; continue; fi
     if [[ "$term" == subid ]]; then
       cursub=$rest pipe_at=-1
       [[ "${sub_pipe[cursub]:-no}" == no ]] || pipe_at=${#sv_cur[@]}
@@ -2185,7 +2420,7 @@ analyze() {
   for q in ${quiet_kills[@]+"${quiet_kills[@]}"}; do quiet_kill "${q%%$'\036'*}" "${q#*$'\036'}"; done
   for q in ${ev_subs[@]+"${ev_subs[@]}"}; do eval_sub "$q"; done
   if [[ $saw_kill == yes && $saw_pidsrc == yes ]]; then
-    deny "kill fed by a process search (pgrep/pidof/lsof/ps): kill only PIDs you recorded at start"
+    deny ls-kill-search "kill fed by a process search (pgrep/pidof/lsof/ps): kill only PIDs you recorded at start"
   fi
 }
 # made_ok DIR: an earlier mkdir in this text makes DIR (it is DIR, or with -p below DIR), and can:
@@ -2260,6 +2495,9 @@ scope_pop() {
 # one redirection is 2>/dev/null, it is not piped, and only resolved `cd DIR` commands, other quiet
 # kills and read-only commands precede it in the text (nothing that could write the pidfile or move
 # the cwd).
+# quiet_fix: the rewrite a silenced destructive command's ask names (#638; owner decision 2026-12-10:
+# the ask stays, its reason says how to let a failure show).
+quiet_fix="drop 2>/dev/null, >/dev/null or || true so a failure shows"
 quiet_kill() {
   local base=$1 ids=$2 id st f path why=""
   for id in ${ids//,/ }; do
@@ -2268,14 +2506,14 @@ quiet_kill() {
     if ((${#st[@]} == 4)) && [[ "${st[2]}" == "${OP}2>" && "${st[3]}" == /dev/null ]]; then st=("${st[0]}" "${st[1]}"); fi
     f=""
     if ((${#st[@]} == 2)) && [[ "${st[0]}" == cat || "${st[0]}" == "$OP<" ]] && [[ "${st[1]}" != -* ]]; then f=${st[1]}; fi
-    if [[ -z "$f" ]] || ! path=$(expand "$f" "$base"); then why="let its output show"; break; fi
-    if [[ ! -f "$path" || ! -r "$path" ]]; then why="pidfile $f not found ($path): fix the path, or let kill's output show"; break; fi
+    if [[ -z "$f" ]] || ! path=$(expand "$f" "$base"); then why=$quiet_fix; break; fi
+    if [[ ! -f "$path" || ! -r "$path" ]]; then why="pidfile $f not found ($path): fix the path, or $quiet_fix"; break; fi
     if ! awk '{ for (i = 1; i <= NF; i++) { n++; if ($i !~ /^[0-9]+$/ || $i + 0 < 2) bad = 1 } }
       END { exit (n && !bad) ? 0 : 1 }' "$path"; then
-      why="pidfile $f ($path) does not hold only PIDs above 1: let kill's output show"; break
+      why="pidfile $f ($path) does not hold only PIDs above 1: $quiet_fix"; break
     fi
   done
-  [[ -z "$why" ]] || ask "silenced destructive command (kill ... >/dev/null): $why"
+  [[ -z "$why" ]] || ask ls-silenced "silenced destructive command (kill ... >/dev/null): $why"
 }
 
 # record_vars TERM DEPTH NREDIR WORD...: record NAME=VALUE words whose value the hook can expand,
@@ -2286,6 +2524,9 @@ quiet_kill() {
 # subshell, brace group and function, runs unconditionally too: recorded when nothing in the text
 # can make data code (the G line of vars_mask is 0) and its value names no directory the cwd decides:
 # an absolute path, ~ or $HOME (HOME never assigned), or a recorded $NAME.
+# re_special: names bash or zsh sets, reads specially or keeps apart from an assignment's value
+# (`RANDOM=/x; rm -rf $RANDOM` removes a number), never recorded (#637).
+re_special='(RANDOM|SRANDOM|SECONDS|EPOCHSECONDS|EPOCHREALTIME|LINENO|BASHPID|PPID|UID|EUID|GROUPS|HISTCMD|SHLVL|BASH_[A-Z0-9_]*|FUNCNAME|DIRSTACK|PIPESTATUS|_|HOME|PWD|OLDPWD|IFS|TMPDIR|ERRNO|TTYIDLE|argv|status|pipestatus|path|cdpath|fpath|manpath|psvar|mailpath)'
 record_vars() {
   local term=$1 d=$2 nr=$3 w v mode=straight; shift 3
   [[ $d == 0 && $cursub == 0 && $nr == 0 && "$term" =~ ^(\;|nl|\&\&|end)$ ]] || return 0
@@ -2299,7 +2540,7 @@ record_vars() {
   for w in "$@"; do
     [[ "$w" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]
     local name=${BASH_REMATCH[1]} val=${BASH_REMATCH[2]}
-    [[ -n "$val" ]] || continue
+    [[ -n "$val" && ! "$name" =~ ^$re_special$ ]] || continue
     if [[ $mode == loose ]]; then
       # shellcheck disable=SC2088 # the word's own text: an unquoted ~ (a quoted one is marked)
       case "$val" in
@@ -2309,11 +2550,18 @@ record_vars() {
         *) continue ;;
       esac
     fi
-    if v=$(expand "$val" "$cur") || { v=$(subst_var "$val") && v=$(expand "$v" "$cur"); }; then
-      # The value as written too, for a command word that names it (cmd_lit, #609).
-      unmark "$val"
-      var_names+=("$name") var_vals+=("$v") var_raw+=("$um")
+    # A relative value stays relative: the shell resolves it where it is used, after any cd
+    # (`X=../../m; cd sub && echo y > "$X"`). A trailing / stays too: `rm -r "$X"` with X=link/
+    # deletes what the link leads to, not the link (#490).
+    if subst_word "$val" "$cur"; then v=$sw
+    elif v=$(subst_var "$val"); then :
+    else continue; fi
+    if [[ "$v" == /* ]]; then
+      if [[ "$v" == */ ]]; then v=$(resolve "$v"); v=${v%/}/; else v=$(resolve "$v"); fi
     fi
+    # The value as written too, for a command word that names it (cmd_lit, #609).
+    unmark "$val"
+    var_names+=("$name") var_vals+=("$v") var_raw+=("$um")
   done
 }
 
@@ -2404,7 +2652,7 @@ xargs_sh() {
   [[ "$t" == *'$'* || ( -n "$xrepl" && "$t" == *"$xrepl"* ) ]] || return 1
   if [[ -n "$xrepl" && "$t" == *"$xrepl"* ]]; then
     if [[ ! "$xrepl" =~ ^[A-Z0-9{}%@+:,./_]+$ ]]; then
-      glob_refuse "xargs -I $xrepl sh -c" "the hook cannot tell the replace string from the script's own words; use -I {}"; return 0
+      glob_refuse ls-xargs-repl "xargs -I $xrepl sh -c" "the hook cannot tell the replace string from the script's own words; use -I {}"; return 0
     fi
     t=${t//"$xrepl"/$xin}
   fi
@@ -2414,12 +2662,12 @@ xargs_sh() {
   local mw=no
   if xin_mayw "$1"; then mw=yes; fi
   if [[ $mw == yes ]] && xin_inword "$t"; then
-    glob_refuse "xargs sh -c" "its script holds xargs's input inside a longer word (out/\"\$0\", src/{}, an escaped \\\$0, a nested string) and may delete or write, a path the hook cannot spell out; pass the input as a whole word"; return 0
+    glob_refuse ls-xargs-sh-inword "xargs sh -c" "its script holds xargs's input inside a longer word (out/\"\$0\", src/{}, an escaped \\\$0, a nested string) and may delete or write, a path the hook cannot spell out; pass the input as a whole word"; return 0
   fi
   v=$t
   for k in '$HOME' '${HOME}' '$PWD' '${PWD}' '$TMPDIR' '${TMPDIR}' '$#' '${#}' '$?' '$$' '$!' '$-'; do v=${v//"$k"/}; done
   if [[ $mw == yes ]] && [[ "$v" == *'$'* || "$v" == *'`'* ]]; then
-    glob_refuse "xargs sh -c" "its script passes xargs's input on through an expansion the hook cannot follow (a for loop's variable, \${1%...}, \$(...)); list the paths and name them"; return 0
+    glob_refuse ls-xargs-sh-pass "xargs sh -c" "its script passes xargs's input on through an expansion the hook cannot follow (a for loop's variable, \${1%...}, \$(...)); list the paths and name them"; return 0
   fi
   analyze "$t" "$base" $((depth + 1))
 }
@@ -2484,10 +2732,10 @@ stdin_script() {
     $'\001'HL*)
       analyze "${sin:3}" "$base" $((depth + 1))
       [[ $2 == no ]] || ((cd_count == cds)) || { lose "$1" "a cd inside it"; cd_moved=$1; } ;;
-    $'\001'HX*) glob_refuse "$1 <<" "its script comes from a heredoc or here-string holding an expansion the hook cannot spell out (\$NAME, \$(...), a backquote or backslash); quote the delimiter (<<'E') or run the commands directly" ;;
-    psub) glob_refuse "$1 <(...)" "it runs a script made by a process substitution, which the hook cannot see; write it to a file and read it first" ;;
+    $'\001'HX*) glob_refuse ls-stdin-expansion "$1 <<" "its script comes from a heredoc or here-string holding an expansion the hook cannot spell out (\$NAME, \$(...), a backquote or backslash); quote the delimiter (<<'E') or run the commands directly" ;;
+    psub) glob_refuse ls-stdin-procsub "$1 <(...)" "it runs a script made by a process substitution, which the hook cannot see; write it to a file and read it first" ;;
     file) ;;
-    *) [[ $in_pipe == no ]] || glob_refuse "| $1" "it reads its script from a pipe, which the hook cannot see; write the script to a file and read it first, or run the commands directly" ;;
+    *) [[ $in_pipe == no ]] || glob_refuse ls-stdin-pipe "| $1" "it reads its script from a pipe, which the hook cannot see; write the script to a file and read it first, or run the commands directly" ;;
   esac
 }
 # xargs_script LABEL SCRIPT: a shell's script under xargs or parallel (dynamic scope: xrepl base
@@ -2498,7 +2746,7 @@ xargs_script() {
   unmark "$xrepl"; xrepl=$um
   unmark "$2"
   if [[ "$um" =~ $re_take ]] && [[ "$um" == *'$'* || ( -n "$xrepl" && "$um" == *"$xrepl"* ) ]]; then
-    glob_refuse "$1" "its script deletes or moves the paths read from xargs's input, which the hook cannot see; list them and delete literal paths"
+    glob_refuse ls-xargs-delete "$1" "its script deletes or moves the paths read from xargs's input, which the hook cannot see; list them and delete literal paths"
   fi
   xargs_sh "$um" || analyze "$2" "$base" $((depth + 1))
 }
@@ -2556,7 +2804,7 @@ eval_sub() {
   case "$w" in
     ssh-agent | gpg-agent | keychain | brew | direnv | pyenv | rbenv | nodenv | goenv | jenv | plenv | fnm | mise | rtx | zoxide | starship | opam | conda | dircolors | gdircolors | luarocks | path_helper)
       unseen_ev+=("eval \"\$($w ...)\"") ;;
-    *) glob_refuse "eval \"\$(${w:-...} ...)\"" "eval runs the output of a command, code the hook cannot see; run the commands directly" ;;
+    *) glob_refuse ls-eval-subst "eval \"\$(${w:-...} ...)\"" "eval runs the output of a command, code the hook cannot see; run the commands directly" ;;
   esac
 }
 # watch_opts WORD...: watch's options (procps-ng): sets wch_i to the index of its command, wch_x to
@@ -2613,7 +2861,7 @@ parallel_cmd() {
       --joblog=* | --results=* | --res=*) check_write "${w#*=}" "$base" "parallel ${w%%=*}" ;;
       --wd | --workdir | --wd=* | --workdir=*)
         v=${w#*=}; [[ "$v" != "$w" ]] || { v=${a[k+1]:-}; k=$((k + 1)); }
-        [[ "$v" == . ]] || { glob_refuse "parallel $w" "it runs the commands in another directory, which the hook cannot follow; cd there first"; return 0; } ;;
+        [[ "$v" == . ]] || { glob_refuse ls-parallel-dir "parallel $w" "it runs the commands in another directory, which the hook cannot follow; cd there first"; return 0; } ;;
       -I) irep=${a[k+1]:-}; k=$((k + 1)) ;;
       -I?*) irep=${w#-I} ;;
       -a | --arg-file) src=yes; k=$((k + 1)) ;;
@@ -2621,7 +2869,7 @@ parallel_cmd() {
       -[jPnNLsdCE] | --jobs | --max-procs | --max-args | --max-replace-args | --max-lines | --max-chars | --delimiter | --colsep | --arg-sep | --arg-file-sep | --tmpdir | --tempdir | --timeout | --delay | --halt | --halt-on-error | --retries | --memfree | --load | --nice | --tagstring | --tag-string | --block | --block-size | --recstart | --recend | --eof | --env | --termseq | --limit | --header | --sshlogin | --sshloginfile | --slf | -S) k=$((k + 1)) ;;
       -[jPnNLsdCES]?* | --jobs=* | --max-procs=* | --max-args=* | --max-replace-args=* | --max-lines=* | --max-chars=* | --delimiter=* | --colsep=* | --arg-sep=* | --arg-file-sep=* | --tmpdir=* | --tempdir=* | --timeout=* | --delay=* | --halt=* | --halt-on-error=* | --retries=* | --memfree=* | --load=* | --nice=* | --tagstring=* | --tag-string=* | --block=* | --block-size=* | --recstart=* | --recend=* | --eof=* | --env=* | --termseq=* | --limit=* | --header=* | --sshlogin=* | --sshloginfile=*) : ;;
       -[kvq0Xmutr] | --keep-order | --verbose | --quote | --null | --xargs | --ungroup | --group | --line-buffer | --lb | --tag | --dry-run | --dryrun | --bar | --eta | --progress | --pipe | --spreadstdin | --pipepart | --pipe-part | --no-run-if-empty | --will-cite | --shuf | --nonall | --onall | --tty | --fg | --bg | --keep-going | --no-notice | --silent | --linebuffer | --color | --colour | --ctag | --round-robin | --round | --cat | --fifo | --files | --files0 | --resume | --resume-failed | --retry-failed | --compress) : ;;
-      *) [[ "$w" != -?* ]] || { glob_refuse "parallel $w" "an option the hook does not know, which may change what runs or where; run the commands directly"; return 0; }
+      *) [[ "$w" != -?* ]] || { glob_refuse ls-parallel-opt "parallel $w" "an option the hook does not know, which may change what runs or where; run the commands directly"; return 0; }
         break ;;
     esac
     k=$((k + 1))
@@ -2640,16 +2888,16 @@ parallel_cmd() {
     esac
   done
   if ((cn == 0)); then
-    if [[ $src == yes ]]; then glob_refuse "parallel" "it runs commands read from its input, which the hook cannot see; run them directly"; return 0; fi
+    if [[ $src == yes ]]; then glob_refuse ls-parallel-stdin "parallel" "it runs commands read from its input, which the hook cannot see; run them directly"; return 0; fi
     for ((k = 0; k < ${#lits[@]}; k++)); do
-      if [[ ${litx[k]} == 1 ]]; then glob_refuse "parallel" "a command holds an expansion the hook cannot spell out, which the shell runs as code; run the commands directly"
+      if [[ ${litx[k]} == 1 ]]; then glob_refuse ls-unspelled "parallel" "a command holds an expansion the hook cannot spell out, which the shell runs as code; run the commands directly"
       else analyze "${lits[k]}" "$base" $((depth + 1)); fi
     done
     return 0
   fi
-  if [[ " ${ax[*]:ci:cn} " == *" 1 "* ]]; then glob_refuse "parallel" "its command holds an expansion the hook cannot spell out, which the shell runs as code; put the commands in the script itself"; return 0; fi
+  if [[ " ${ax[*]:ci:cn} " == *" 1 "* ]]; then glob_refuse ls-unspelled "parallel" "its command holds an expansion the hook cannot spell out, which the shell runs as code; put the commands in the script itself"; return 0; fi
   unmark "${a[*]:ci:cn}"; s=$um
-  if [[ "$s" == *'{='* ]]; then glob_refuse "parallel" "a perl replacement string ({= ... =}) makes paths the hook cannot spell out; name them"; return 0; fi
+  if [[ "$s" == *'{='* ]]; then glob_refuse ls-parallel-perl "parallel" "a perl replacement string ({= ... =}) makes paths the hook cannot spell out; name them"; return 0; fi
   [[ -z "$irep" ]] || s=${s//"$irep"/'{}'}
   for v in . / // /. '#' %; do s=${s//"{$v}"/'{}'}; done
   while [[ "$s" =~ \{[0-9]+(\.|/|//|/\.)?\} ]]; do s=${s//"${BASH_REMATCH[0]}"/'{}'}; done
@@ -2703,7 +2951,7 @@ git_alias() {
   for w in ${gpre[@]+"${gpre[@]}"}; do
     case "$w" in
       GIT_CONFIG_KEY_*=[Aa][Ll][Ii][Aa][Ss].* | GIT_CONFIG_PARAMETERS=*[Aa][Ll][Ii][Aa][Ss].*)
-        glob_refuse "git (${w%%=*})" "an alias set in the environment runs a command the hook cannot follow; use git -c alias.NAME=VALUE"; return 0 ;;
+        glob_refuse ls-git-alias-env "git (${w%%=*})" "an alias set in the environment runs a command the hook cannot follow; use git -c alias.NAME=VALUE"; return 0 ;;
     esac
   done
   while ((k < n)); do
@@ -2715,7 +2963,7 @@ git_alias() {
         k=$((k + 1)) ;;
       --config-env | --config-env=*)
         v=${w#*=}; [[ "$v" != "$w" ]] || { v=${a[k+1]:-}; k=$((k + 1)); }
-        [[ "$v" != [Aa][Ll][Ii][Aa][Ss].* ]] || { glob_refuse "git --config-env $v" "an alias set from the environment runs a command the hook cannot follow; use git -c alias.NAME=VALUE"; return 0; }
+        [[ "$v" != [Aa][Ll][Ii][Aa][Ss].* ]] || { glob_refuse ls-git-alias-env "git --config-env $v" "an alias set from the environment runs a command the hook cannot follow; use git -c alias.NAME=VALUE"; return 0; }
         pre+=("--config-env=$v") ;;
       -C | --git-dir | --work-tree | --namespace | --super-prefix) pre+=("$w" "${a[k+1]:-}"); k=$((k + 1)) ;;
       -*) pre+=("$w") ;;
@@ -2733,9 +2981,9 @@ git_alias() {
     val=${al[j]#*=} vx=${alx[j]}
   done
   [[ -n "$val" ]] || return 0
-  if [[ $vx == 1 ]]; then glob_refuse "git alias $sub" "its value holds an expansion the hook cannot spell out, which git runs as code; run the command directly"; return 0; fi
+  if [[ $vx == 1 ]]; then glob_refuse ls-unspelled "git alias $sub" "its value holds an expansion the hook cannot spell out, which git runs as code; run the command directly"; return 0; fi
   if [[ "$val" == '!'* ]]; then
-    if ! alias_dirs; then glob_refuse "git alias $sub ($adwhy)" "the hook cannot tell which directory git runs it in; run the command directly"; return 0; fi
+    if ! alias_dirs; then glob_refuse ls-git-alias-dir "git alias $sub ($adwhy)" "the hook cannot tell which directory git runs it in; run the command directly"; return 0; fi
     for top in "${ads[@]}"; do analyze "${val#!} ${a[*]:k}" "$top" $((depth + 1)); done
   else
     analyze "git ${pre[*]:-} $val ${a[*]:k}" "$base" $((depth + 1))
@@ -2870,12 +3118,12 @@ find_sh() {
     fish_cidx "${hw[@]}"
     local fok=no
     if ((${#fsc[@]} == 1 && shc >= 0 && shc < ${#hw[@]})) && [[ "${fsc[0]}" == "${hw[shc]}" ]]; then fok=yes; fi
-    if [[ $fok == no && ${#fsc[@]} -gt 0 ]]; then ask "find ${a[j]} fish: options the hook does not follow under find; use fish -c SCRIPT alone"; return 0; fi
+    if [[ $fok == no && ${#fsc[@]} -gt 0 ]]; then ask ls-find-fish "find ${a[j]} fish: options the hook does not follow under find; use fish -c SCRIPT alone"; return 0; fi
   fi
   ((shc >= 0 && shc < ${#hw[@]})) || return 0
   # A script holding an expansion the hook cannot see runs code it cannot judge (#594).
   if [[ "${ax[$1 + 1 + shc]:-0}" == 1 ]]; then
-    glob_refuse "find ${a[j]} $hxw -c" "its script holds an expansion the hook cannot spell out (\$NAME, \$(...), a backquote), which the shell runs as code; put the commands in the script itself"
+    glob_refuse ls-unspelled "find ${a[j]} $hxw -c" "its script holds an expansion the hook cannot spell out (\$NAME, \$(...), a backquote), which the shell runs as code; put the commands in the script itself"
     return 0
   fi
   # A newline in the script (\035, tokenize) ends a command, for sh_whole and the count (#588).
@@ -2889,9 +3137,9 @@ find_sh() {
     ((k == 0)) || anym=yes
     ht="/${hp[k]%/}/"
     if [[ "$ht" == */../* ]]; then
-      glob_refuse "find ${a[j]} $hxw ${hp[k]}" "a {} word with a .. part leads from each match to where the hook cannot know; name the path"
+      glob_refuse ls-find-dotdot "find ${a[j]} $hxw ${hp[k]}" "a {} word with a .. part leads from each match to where the hook cannot know; name the path"
     elif [[ "${a[j]}" == -execdir || "${a[j]}" == -okdir ]] && [[ "${hp[k]}" != '{}'* && "${hp[k]}" != './{}'* ]]; then
-      glob_refuse "find ${a[j]} $hxw ${hp[k]}" "{} not at the start of the word means different paths to different finds; use {} or ./{}"
+      glob_refuse ls-find-brace-pos "find ${a[j]} $hxw ${hp[k]}" "{} not at the start of the word means different paths to different finds; use {} or ./{}"
     fi
   done
   if [[ $matchy == yes ]]; then
@@ -2982,7 +3230,7 @@ find_sh() {
   fi
   cwd_lost=$hlost
   if [[ $hcdo == yes && $hrel == yes && -z "$why" ]]; then why="a cd in the script leads each relative match where the hook cannot judge everything below it"; fi
-  [[ -z "$why" ]] || ask "find ${a[j]} $hxw -c: $why; name the paths, or run the command on each match yourself"
+  [[ -z "$why" ]] || ask ls-find-sh "find ${a[j]} $hxw -c: $why; name the paths, or run the command on each match yourself"
 }
 # sh_whole REFS TEXT: prints TEXT with each word that is one of REFS (US-separated) and a whole
 # operand of rm, rmdir, mv or unlink (the command word first in its list, after then, do, else, {,
@@ -3070,7 +3318,7 @@ find_plain() {
       if [[ " ${xa[*]:1} " == *" clean "* ]]; then
         pw=yes
         case "${a[j]}" in
-          -execdir | -okdir) glob_refuse "find ${a[j]} git clean" "it cleans each match's directory, which the hook cannot know; use git -C with an absolute path"; return 0 ;;
+          -execdir | -okdir) glob_refuse ls-find-git-clean "find ${a[j]} git clean" "it cleans each match's directory, which the hook cannot know; use git -C with an absolute path"; return 0 ;;
         esac
       fi ;;
   esac
@@ -3078,7 +3326,7 @@ find_plain() {
   # directory (xpr, collected above as for rm or cp); a read-only one's is no concern.
   if [[ $pw == yes ]]; then
     for pm in ${xpr[@]+"${xpr[@]}"}; do
-      glob_refuse "find ${a[j]} $xw $pm" "it runs in each match's directory, which the hook cannot know; use an absolute path"
+      glob_refuse ls-find-execdir-rel "find ${a[j]} $xw $pm" "it runs in each match's directory, which the hook cannot know; use an absolute path"
     done
   fi
   for pm in "${xa[@]:1}"; do [[ "$pm" != *'{}'* ]] || px=yes; done
@@ -3089,7 +3337,7 @@ find_plain() {
     for pm in "${pms[@]}"; do find_plain_run "$pm" no; done
   done
   [[ $pw == yes ]] || return 0
-  if ! find_links; then ask "find ${a[j]} $xc: $fl_why; name the paths, or run the command on each match yourself"; return 0; fi
+  if ! find_links; then ask ls-find-links "find ${a[j]} $xc: $fl_why; name the paths, or run the command on each match yourself"; return 0; fi
   for ((pk = 0; pk < ${#fls[@]}; pk++)); do
     pm=${fls[pk]}
     case "${a[j]}" in -execdir | -okdir) pm=${fla[pk]} ;; esac
@@ -3359,8 +3607,8 @@ analyze_simple() {
         while :; do
           wrc=0
           wrap_opts "$t" "${args[@]:i+1}" || wrc=$?
-          if ((wrc == 2)); then glob_refuse "env $wbad" "the hook cannot judge the command env runs from a string or in another directory; run it directly"; return 0; fi
-          if ((wrc == 1)); then glob_refuse "$t $wbad" "an option the hook does not know, whose value could be read as the command; run the command directly"; return 0; fi
+          if ((wrc == 2)); then glob_refuse ls-env-string "env $wbad" "the hook cannot judge the command env runs from a string or in another directory; run it directly"; return 0; fi
+          if ((wrc == 1)); then glob_refuse ls-wrap-opt "$t $wbad" "an option the hook does not know, whose value could be read as the command; run the command directly"; return 0; fi
           # --help / --version: it runs nothing (#580).
           if ((wrc == 3)); then return 0; fi
           for v in ${wout[@]+"${wout[@]}"}; do check_write "$v" "$base" "time -o"; done
@@ -3372,7 +3620,7 @@ analyze_simple() {
             case "${args[i]}" in
               GIT_WORK_TREE=*) gwt=${args[i]#*=} ;;
               GIT_DIR=*) gdir=${args[i]#*=} ;;
-              GIT_WORK_TREE+=* | GIT_DIR+=*) glob_refuse "env ${args[i]}" "it appends to a GIT_WORK_TREE or GIT_DIR the hook cannot see, so it cannot tell which work tree git uses; set it with ="; return 0 ;;
+              GIT_WORK_TREE+=* | GIT_DIR+=*) glob_refuse ls-git-env-append "env ${args[i]}" "it appends to a GIT_WORK_TREE or GIT_DIR the hook cannot see, so it cannot tell which work tree git uses; set it with ="; return 0 ;;
               GIT_COMMON_DIR=* | GIT_COMMON_DIR+=*) gcom=${args[i]} ;;
             esac
             ((i += 1))
@@ -3391,11 +3639,11 @@ analyze_simple() {
       # and a word ending in / are only a directory; a WORD the hook cannot spell out is refused.
       direnv)
         [[ "${args[i+1]:-}" == exec ]] || break
-        if ((i + 2 >= ${#args[@]})); then glob_refuse "direnv exec" "it names no directory or command; run the command directly"; return 0; fi
-        if [[ "${argx[i+2]:-0}" == 1 ]]; then glob_refuse "direnv exec ${args[i+2]}" "direnv runs this word as the command when it is no directory, and the hook cannot spell it out; run the command directly"; return 0; fi
+        if ((i + 2 >= ${#args[@]})); then glob_refuse ls-direnv "direnv exec" "it names no directory or command; run the command directly"; return 0; fi
+        if [[ "${argx[i+2]:-0}" == 1 ]]; then glob_refuse ls-direnv "direnv exec ${args[i+2]}" "direnv runs this word as the command when it is no directory, and the hook cannot spell it out; run the command directly"; return 0; fi
         unmark "${args[i+2]}"
         case "$um" in
-          . | .. | '~' | */) if ((i + 3 >= ${#args[@]})); then glob_refuse "direnv exec $um" "it names no command; run the command directly"; return 0; fi; ((i += 3)) ;;
+          . | .. | '~' | */) if ((i + 3 >= ${#args[@]})); then glob_refuse ls-direnv "direnv exec $um" "it names no command; run the command directly"; return 0; fi; ((i += 3)) ;;
           *) local dk ridx=(); for ((dk = 0; dk < i; dk++)); do ridx+=("$dk"); done; for ((dk = i + 3; dk < ${#args[@]}; dk++)); do ridx+=("$dk"); done; ((i + 3 >= ${#args[@]})) || rejudge "$term" "$base" "$depth" "${ridx[@]}"; ((i += 2)) ;;
         esac ;;
       mise | rtx)
@@ -3403,13 +3651,13 @@ analyze_simple() {
         mise_pre "${args[@]:i+1}" || wrc=$?
         ((wrc != 5)) || break
         if ((wrc == 3)); then return 0; fi
-        if ((wrc == 1)); then glob_refuse "$t $wbad" "a global option the hook does not know, one missing its value or a run in another directory (-C/--cd); run the command directly"; return 0; fi
+        if ((wrc == 1)); then glob_refuse ls-mise-opt "$t $wbad" "a global option the hook does not know, one missing its value or a run in another directory (-C/--cd); run the command directly"; return 0; fi
         local mi=$((i + 1 + wn))
         mise_opts "${args[@]:mi+1}" || wrc=$?
         if ((wrc == 3)); then return 0; fi
-        if ((wrc == 1)); then glob_refuse "$t exec $wbad" "an option the hook does not know or a run in another directory (--cd), or no -- before the command; run the command directly"; return 0; fi
+        if ((wrc == 1)); then glob_refuse ls-mise-opt "$t exec $wbad" "an option the hook does not know or a run in another directory (--cd), or no -- before the command; run the command directly"; return 0; fi
         if ((wrc == 4)); then
-          if [[ "${argx[mi+1+wn]:-0}" == 1 ]]; then glob_refuse "$t exec -c" "its command holds an expansion the hook cannot spell out, which the shell runs as code; run the commands directly"; else analyze "${args[mi+1+wn]:-}" "$base" $((depth + 1)); fi
+          if [[ "${argx[mi+1+wn]:-0}" == 1 ]]; then glob_refuse ls-unspelled "$t exec -c" "its command holds an expansion the hook cannot spell out, which the shell runs as code; run the commands directly"; else analyze "${args[mi+1+wn]:-}" "$base" $((depth + 1)); fi
           return 0
         fi
         i=$((mi + 1 + wn)) ;;
@@ -3433,9 +3681,9 @@ analyze_simple() {
   done
   # A wrapper that skipped past the last word (`timeout`, `xargs -I`: a value or the command it
   # runs is missing) is malformed: refused, not a crash under set -u (#609 review).
-  if ((i > ${#args[@]})); then glob_refuse "${args[*]}" "a wrapper is missing an option's value or the command it runs, so the hook cannot tell what runs; run the command directly"; return 0; fi
+  if ((i > ${#args[@]})); then glob_refuse ls-wrap-short "${args[*]}" "a wrapper is missing an option's value or the command it runs, so the hook cannot tell what runs; run the command directly"; return 0; fi
   if [[ -n "$gplus" ]] && ((i < ${#args[@]})); then
-    glob_refuse "$gplus" "it appends to a GIT_WORK_TREE or GIT_DIR the hook cannot see, so it cannot tell which work tree git uses; set it with ="; return 0
+    glob_refuse ls-git-env-append "$gplus" "it appends to a GIT_WORK_TREE or GIT_DIR the hook cannot see, so it cannot tell which work tree git uses; set it with ="; return 0
   fi
   if ((i == ${#args[@]})); then
     # Assignments only: record the literal ones (subst_var). They change no file (#385).
@@ -3466,7 +3714,7 @@ analyze_simple() {
   if [[ "${argx[i]:-0}" == 1 || "$um" == *'$'[~=^]* ]]; then
     local cw=$um lit lw=() k
     if [[ "${cw##*/}" == *['$`}']* ]]; then
-      if ! lit=$(cmd_lit "$cw"); then glob_refuse "$cw" "the command is named by an expansion the hook cannot spell out, so it cannot tell what runs; name the command"; return 0; fi
+      if ! lit=$(cmd_lit "$cw"); then glob_refuse ls-cmd-expansion "$cw" "the command is named by an expansion the hook cannot spell out, so it cannot tell what runs; name the command"; return 0; fi
       read -r -a lw <<<"$lit"
       local tok_x=""
       for ((k = 0; k < i; k++)); do tok_x+=${argx[k]:-0}; done
@@ -3599,21 +3847,21 @@ analyze_simple() {
     gradle | gradlew)
       # --stop stops every compatible daemon on the host, other lanes' running builds included (#318).
       if [[ -n "$lane" && " ${a[*]:-} " == *" --stop "* ]]; then
-        lane_deny "$c --stop stops every lane's Gradle daemons: let an idle daemon time out"
+        lane_deny ls-gradle-stop "$c --stop stops every lane's Gradle daemons: let an idle daemon time out"
       fi ;;
     pkill | killall)
-      deny "$c kills by name or pattern: kill only PIDs you recorded at start"
+      deny ls-kill-name "$c kills by name or pattern: kill only PIDs you recorded at start"
       # The Simulator reason is added for the application's own name only (#452), not for any
       # argument that merely contains "simulator"; killall stays denied either way.
       if [[ "$c" == killall ]]; then
         for t in "${a[@]:-}"; do
           low=$(tr '[:upper:]' '[:lower:]' <<<"$t")
-          [[ "$low" != simulator ]] || deny "never quit Simulator.app: it shuts down every booted simulator"
+          [[ "$low" != simulator ]] || deny ls-sim-quit "never quit Simulator.app: it shuts down every booted simulator"
         done
       fi ;;
     kill)
-      [[ $via_xargs == no ]] || deny "xargs kill kills whatever a search matched: kill only PIDs you recorded at start"
-      for t in "${a[@]:-}"; do [[ "$t" != -1 ]] || deny "kill -1 signals every process you own"; done
+      [[ $via_xargs == no ]] || deny ls-xargs-kill "xargs kill kills whatever a search matched: kill only PIDs you recorded at start"
+      for t in "${a[@]:-}"; do [[ "$t" != -1 ]] || deny ls-kill-all "kill -1 signals every process you own"; done
       # Signal 0 (kill -0, -s 0, -n 0) and kill -l only probe or list: nothing is signalled. A kill
       # whose every PID is a literal number above 1 was not fed by a search in this command, and
       # silencing it hides only "no such process".
@@ -3673,7 +3921,7 @@ analyze_simple() {
         else files+=("$t"); fi
       done
       if [[ $rec == yes ]]; then
-        [[ $via_xargs == no ]] || deny "xargs rm -r deletes paths the hook cannot see; list and delete literal paths"
+        [[ $via_xargs == no ]] || deny ls-xargs-rm-r "xargs rm -r deletes paths the hook cannot see; list and delete literal paths"
         for t in "${files[@]:-}"; do [[ -z "$t" ]] || check_delete "$t" "$base" "rm -r"; done
       else
         [[ $via_xargs == no ]] || xargs_refuse rm
@@ -3844,7 +4092,7 @@ analyze_simple() {
               for xv in ${wout[@]+"${wout[@]}"}; do
                 xv=${xv//$'\021\022'/'{}'}
                 if [[ "$xv" == *'{}'* ]] || { [[ "${a[j]}" == -execdir || "${a[j]}" == -okdir ]] && [[ "$xv" != /* ]]; }; then
-                  glob_refuse "find ${a[j]} time -o $xv" "it writes a file named from each match, or in its directory; name an absolute literal path"
+                  glob_refuse ls-find-time-o "find ${a[j]} time -o $xv" "it writes a file named from each match, or in its directory; name an absolute literal path"
                 else check_write "$xv" "$base" "find ${a[j]} time -o"; fi
               done
               xi=$((xi + 1 + wn))
@@ -3860,13 +4108,13 @@ analyze_simple() {
           xw=${a[xi]:-} xw=${xw##*/}
         done
         if ((wrc == 2)); then
-          ask "find ${a[j]} env $wbad: the hook cannot judge the command env runs from a string or another directory; run it directly"
+          ask ls-env-string "find ${a[j]} env $wbad: the hook cannot judge the command env runs from a string or another directory; run it directly"
           continue
         fi
         # --help / --version: the wrapper runs nothing (#580).
         ((wrc != 3)) || continue
         if ((wrc == 1)); then
-          glob_refuse "find ${a[j]} $xw $wbad" "an option the hook does not know, whose value could be read as the command; run the command directly"
+          glob_refuse ls-wrap-opt "find ${a[j]} $xw $wbad" "an option the hook does not know, whose value could be read as the command; run the command directly"
           continue
         fi
         case "$xw" in
@@ -3963,10 +4211,10 @@ analyze_simple() {
             [[ "$t" == '{}' || "$t" == './{}' ]] || xsf=yes
             xp="/${t%/}/"
             if [[ "$xp" == */../* ]]; then
-              glob_refuse "find ${a[j]} $xw $t" "a {} word with a .. part leads from each match to where the hook cannot know; name the path"
+              glob_refuse ls-find-dotdot "find ${a[j]} $xw $t" "a {} word with a .. part leads from each match to where the hook cannot know; name the path"
             elif [[ "${a[j]}" == -execdir || "${a[j]}" == -okdir ]] && [[ "$t" != '{}'* && "$t" != './{}'* ]]; then
               # GNU find makes {} ./NAME under -execdir, so `.{}` is ../NAME; other finds pass NAME.
-              glob_refuse "find ${a[j]} $xw $t" "{} not at the start of the word means different paths to different finds; use {} or ./{}"
+              glob_refuse ls-find-brace-pos "find ${a[j]} $xw $t" "{} not at the start of the word means different paths to different finds; use {} or ./{}"
             fi
             continue
           fi
@@ -3993,7 +4241,7 @@ analyze_simple() {
             # find_plain refuses these only for a command that writes or deletes (#566).
             if lost_rel "$xv" && [[ $xk == plain ]]; then xpr+=("$t")
             elif lost_rel "$xv"; then
-              glob_refuse "find ${a[j]} $xw $t" "it runs in each match's directory, which the hook cannot know; use an absolute path"
+              glob_refuse ls-find-execdir-rel "find ${a[j]} $xw $t" "it runs in each match's directory, which the hook cannot know; use an absolute path"
             fi
             cwd_lost=$xlost
           fi
@@ -4014,7 +4262,7 @@ analyze_simple() {
           # that is each match's directory, which the hook cannot know.
           if [[ $xc == ln && -z "$xt" ]] && ((xno == 1)); then
             case "${a[j]}" in
-              -execdir | -okdir) glob_refuse "find ${a[j]} $xw" "ln with one operand links into each match's directory, which the hook cannot know; name the link path" ;;
+              -execdir | -okdir) glob_refuse ls-find-ln-one "find ${a[j]} $xw" "ln with one operand links into each match's directory, which the hook cannot know; name the link path" ;;
             esac
           fi
           # install -d: the -D/-S/-T value is a directory too, relative to each match's under -execdir.
@@ -4024,7 +4272,7 @@ analyze_simple() {
                 xlost=$cwd_lost cwd_lost="find ${a[j]}"
                 for t in ${xam[@]+"${xam[@]}"}; do
                   [[ "$t" == *'{}'* || "$t" == -* ]] || ! lost_rel "$t" ||
-                    glob_refuse "find ${a[j]} $xw $t" "it runs in each match's directory, which the hook cannot know; use an absolute path"
+                    glob_refuse ls-find-execdir-rel "find ${a[j]} $xw $t" "it runs in each match's directory, which the hook cannot know; use an absolute path"
                 done
                 cwd_lost=$xlost ;;
             esac
@@ -4087,14 +4335,14 @@ analyze_simple() {
                 analyze_simple ";" "$base" "$depth" "${xb[@]}"
               done
             done
-          else ask "find ${a[j]} $xw: $fl_why; name the paths, or run the command on each match yourself"; fi
+          else ask ls-find-links "find ${a[j]} $xw: $fl_why; name the paths, or run the command on each match yourself"; fi
         fi
       done
       # find -L -delete deletes below each symlink's target: each one judged as rm -r LINK/* (#541).
       if [[ $del == yes && $fl == yes ]]; then
         if find_links; then
           for t in ${fls[@]+"${fls[@]}"}; do check_delete "$t/*" "$base" "find -L -delete"; done
-        else ask "find -L -delete: $fl_why; name the paths"; fi
+        else ask ls-find-links "find -L -delete: $fl_why; name the paths"; fi
       fi
       # A start that is a symlink and that find follows (-H, or spelled `s2/`, `s2/.`) has its
       # target's contents deleted: judged as rm -r START/* (#541).
@@ -4147,7 +4395,7 @@ analyze_simple() {
       if [[ "$low" == *quit* || "$low" == *kill* || "$low" == *close* ]] &&
         [[ "$low" =~ (^|[^[:alnum:]/_.-])simulator($|[^[:alnum:]/_-]) || "$low" == *com.apple.iphonesimulator* ||
           "$low" == */simulator.app* ]]; then
-        deny "never quit Simulator.app: it shuts down every booted simulator; use xcrun simctl on your own device"
+        deny ls-sim-quit "never quit Simulator.app: it shuts down every booted simulator; use xcrun simctl on your own device"
       fi ;;
     open)
       # Match the application (#452), not the word: any path component of an operand (or of the -a
@@ -4178,15 +4426,15 @@ analyze_simple() {
           ol=$(tr '[:upper:]' '[:lower:]' <<<"$ow")
           IFS=/ read -ra ocs <<<"$ol"
           for oc in "${ocs[@]:-}"; do
-            [[ "$oc" != simulator.app ]] || deny "never open Simulator.app; boot your own device with xcrun simctl boot <udid>"
+            [[ "$oc" != simulator.app ]] || deny ls-sim-open "never open Simulator.app; boot your own device with xcrun simctl boot <udid>"
           done
           if [[ -n "$want" ]]; then
             if [[ "$want" == b ]]; then
-              [[ "$ol" != com.apple.iphonesimulator ]] || deny "never open Simulator.app; boot your own device with xcrun simctl boot <udid>"
+              [[ "$ol" != com.apple.iphonesimulator ]] || deny ls-sim-open "never open Simulator.app; boot your own device with xcrun simctl boot <udid>"
             else
               while [[ "$ol" == */ ]]; do ol=${ol%/}; done
               oname=${ol##*/}; oname=${oname%.app}
-              [[ "$oname" != simulator ]] || deny "never open Simulator.app; boot your own device with xcrun simctl boot <udid>"
+              [[ "$oname" != simulator ]] || deny ls-sim-open "never open Simulator.app; boot your own device with xcrun simctl boot <udid>"
             fi
           fi
         done
@@ -4197,11 +4445,11 @@ analyze_simple() {
           if [[ -z "${BASH_REMATCH[2]}" ]]; then want=${BASH_REMATCH[1]}; continue; fi
           oname=${BASH_REMATCH[2]}
           if [[ "${BASH_REMATCH[1]}" == b ]]; then
-            [[ "$oname" != com.apple.iphonesimulator ]] || deny "never open Simulator.app; boot your own device with xcrun simctl boot <udid>"
+            [[ "$oname" != com.apple.iphonesimulator ]] || deny ls-sim-open "never open Simulator.app; boot your own device with xcrun simctl boot <udid>"
           else
             while [[ "$oname" == */ ]]; do oname=${oname%/}; done
             oname=${oname##*/}; oname=${oname%.app}
-            [[ "$oname" != simulator ]] || deny "never open Simulator.app; boot your own device with xcrun simctl boot <udid>"
+            [[ "$oname" != simulator ]] || deny ls-sim-open "never open Simulator.app; boot your own device with xcrun simctl boot <udid>"
           fi
         fi
       done ;;
@@ -4211,7 +4459,7 @@ analyze_simple() {
       case "${s[0]:-}" in
         shutdown | erase | delete)
           destructive=yes
-          for t in "${s[@]:1}"; do [[ "$t" != all ]] || deny "simctl ${s[0]} all touches every simulator: name your own UDID"; done
+          for t in "${s[@]:1}"; do [[ "$t" != all ]] || deny ls-simctl-all "simctl ${s[0]} all touches every simulator: name your own UDID"; done
           # Shutting one named device down loses nothing; silence hides only "already shut down".
           if [[ "${s[0]}" == shutdown && ${#s[@]} == 2 && "${s[1]}" != all && "${s[1]}" != booted && "${s[1]}" != -* ]]; then stop_named=yes; fi ;;
       esac ;;
@@ -4222,10 +4470,10 @@ analyze_simple() {
         hasdev=yes
       done
       [[ -z "${ANDROID_SERIAL:-}" ]] || hasdev=yes
-      [[ " ${a[*]:-} " != *" kill-server "* ]] || deny "adb kill-server drops every lane's devices"
+      [[ " ${a[*]:-} " != *" kill-server "* ]] || deny ls-adb-kill-server "adb kill-server drops every lane's devices"
       if [[ " ${a[*]:-} " == *" emu kill "* ]]; then
         destructive=yes
-        [[ $hasdev == yes ]] || deny "adb emu kill without -s <serial> may stop another lane's emulator"
+        [[ $hasdev == yes ]] || deny ls-adb-emu-kill "adb emu kill without -s <serial> may stop another lane's emulator"
         # Stopping one named emulator loses nothing; silence hides only "OK" or "no such device".
         [[ $hasdev == no ]] || stop_named=yes
       fi ;;
@@ -4235,7 +4483,7 @@ analyze_simple() {
       # git_clean reads gwt / gdir, GIT_WORK_TREE / GIT_DIR set for the command (#566).
       ((n == 0)) || { git_alias; check_git "$base" "${a[@]}"; git_clean "$base" "${a[@]}"; }
       # Its work tree or git dir from xargs's input, for a subcommand that rewrites a tree (#609).
-      if [[ -n "$lane" ]] && ((n > 0)) && xin_git "${a[@]}"; then lane_deny "xargs git $xg_sub: it runs in the work tree read from its input (-C, --work-tree, --git-dir, GIT_WORK_TREE), which the hook cannot see; name literal paths"; fi ;;
+      if [[ -n "$lane" ]] && ((n > 0)) && xin_git "${a[@]}"; then lane_deny ls-xargs-git "xargs git $xg_sub: it runs in the work tree read from its input (-C, --work-tree, --git-dir, GIT_WORK_TREE), which the hook cannot see; name literal paths"; fi ;;
     bash | sh | zsh | dash | ksh | fish)
       # The scripts after the shell's options, `--` included (sh_cidx, #515; fish_cidx, #594).
       local scs=() scx=() k
@@ -4246,7 +4494,7 @@ analyze_simple() {
       for ((k = 0; k < ${#scs[@]}; k++)); do
         # A script holding an expansion the hook cannot see runs code it cannot judge (#594).
         if [[ ${scx[k]} == 1 ]]; then
-          glob_refuse "$c -c" "its script holds an expansion the hook cannot spell out (\$NAME, \$(...), a backquote), which the shell runs as code; put the commands in the script itself"
+          glob_refuse ls-unspelled "$c -c" "its script holds an expansion the hook cannot spell out (\$NAME, \$(...), a backquote), which the shell runs as code; put the commands in the script itself"
           continue
         fi
         # Under xargs: xargs_script (#566, #580).
@@ -4260,21 +4508,21 @@ analyze_simple() {
       # judged there, not as a command named by an expansion (#609).
       if [[ " ${ax[*]:-} " == *" 1 "* ]]; then
         if ((n == 1)) && [[ "${a[0]}" == '$(...)' && "$cmd_subs" =~ ^[0-9]+$ ]]; then ev_subs+=("$cmd_subs"); return 0
-        else glob_refuse "eval" "its words hold an expansion the hook cannot spell out (\$NAME, \$(...), a backquote), which eval runs as code; run the commands directly"; fi
+        else glob_refuse ls-unspelled "eval" "its words hold an expansion the hook cannot spell out (\$NAME, \$(...), a backquote), which eval runs as code; run the commands directly"; fi
       fi
       analyze "${a[*]:-}" "$base" $((depth + 1))
       ((cd_count == cds)) || { lose eval "a cd inside it"; cd_moved="eval"; } ;;
     watch)
       # watch runs its words joined, as sh -c does, or with -x as a command (#594).
       watch_opts ${a[@]+"${a[@]}"}
-      if ((wrc == 1)); then glob_refuse "watch $wbad" "an option the hook does not know, whose value could be read as the command; run the command directly"
+      if ((wrc == 1)); then glob_refuse ls-wrap-opt "watch $wbad" "an option the hook does not know, whose value could be read as the command; run the command directly"
       elif ((wrc == 0 && wch_i < n)); then
         if [[ $wch_x == yes ]]; then
           local tok_x="" k
           for ((k = wch_i; k < n; k++)); do tok_x+=${ax[k]:-0}; done
           analyze_simple "$term" "$base" "$depth" "${a[@]:wch_i}"
         elif [[ " ${ax[*]:wch_i} " == *" 1 "* ]]; then
-          glob_refuse "watch" "its words hold an expansion the hook cannot spell out, which sh -c runs as code; run the commands directly"
+          glob_refuse ls-unspelled "watch" "its words hold an expansion the hook cannot spell out, which sh -c runs as code; run the commands directly"
         else analyze "${a[*]:wch_i}" "$base" $((depth + 1)); fi
       fi ;;
     parallel)
@@ -4282,7 +4530,7 @@ analyze_simple() {
       parallel_cmd ;;
     tee | truncate | dd)
       # Under xargs the files come from its input, which the hook cannot see: in a lane, refused (#566).
-      [[ $via_xargs == no || -z "$lane" ]] || lane_deny "xargs $c: it writes the paths read from its input, which the hook cannot see; name literal paths"
+      [[ $via_xargs == no || -z "$lane" ]] || lane_deny ls-xargs-write "xargs $c: it writes the paths read from its input, which the hook cannot see; name literal paths"
       if [[ $c == dd ]]; then
         for t in "${a[@]:-}"; do [[ "$t" != of=* ]] || check_write "${t#of=}" "$base" "dd"; done
       else
@@ -4291,10 +4539,10 @@ analyze_simple() {
     chmod | chown | chgrp | chflags)
       # -R under xargs, or on its input in an xargs sh -c script, changes every tree that input names,
       # which the hook cannot see: in a lane, refused, as xargs tee is (#609).
-      if [[ -n "$lane" ]] && xin_rec "${a[@]:-}"; then lane_deny "xargs $c -R: it changes the trees read from its input, which the hook cannot see; name literal paths"; fi ;;
+      if [[ -n "$lane" ]] && xin_rec "${a[@]:-}"; then lane_deny ls-xargs-recursive "xargs $c -R: it changes the trees read from its input, which the hook cannot see; name literal paths"; fi ;;
     tar | bsdtar | gtar)
       # -C (--directory) from xargs's input extracts or writes where that input names (#609).
-      if [[ -n "$lane" ]] && xin_tar "${a[@]:-}"; then lane_deny "xargs $c -C: it writes in the directory read from its input, which the hook cannot see; name literal paths"; fi ;;
+      if [[ -n "$lane" ]] && xin_tar "${a[@]:-}"; then lane_deny ls-xargs-tar "xargs $c -C: it writes in the directory read from its input, which the hook cannot see; name literal paths"; fi ;;
     touch)
       for t in "${a[@]:-}"; do [[ "$t" == -* ]] || check_write "$t" "$base" "$c"; done ;;
     cp | mv | install | rsync)
@@ -4371,6 +4619,9 @@ analyze_simple() {
         # mv takes its sources away (#465), and so does rsync --remove-source-files (#467; a remote
         # host:path source is not this machine's): each is judged by take_source.
         if [[ $c == mv ]]; then
+          # Under xargs the input becomes sources (appended, or the -I replace string) or the
+          # destination, which the hook cannot see: `echo ~/f | xargs -I{} mv {} x` takes ~/f (#490).
+          [[ $via_xargs == no ]] || glob_refuse ls-xargs-move "xargs mv" "it moves the paths read from its input, which the hook cannot see; list them and mv literal paths"
           for t in ${srcs[@]+"${srcs[@]}"}; do take_source "$t" "$base" "mv source"; done
         elif [[ $c == rsync && $rsrm == yes ]]; then
           for t in ${srcs[@]+"${srcs[@]}"}; do
@@ -4418,18 +4669,18 @@ analyze_simple() {
     esac
   fi
   if [[ "$c" =~ ^(rm|unlink|kill|avdmanager|git|xcrun|simctl|adb|find)$ && $destructive == yes ]]; then
-    if [[ "$term" == "&" ]]; then ask "backgrounded destructive command ($c ...): run it in the foreground and read its output"
+    if [[ "$term" == "&" ]]; then ask ls-backgrounded "backgrounded destructive command ($c ...): run it in the foreground and read its output"
     elif [[ $silenced == yes && $kill_literal == yes ]]; then :
     elif [[ $silenced == yes && $kill_quiet == yes ]]; then quiet_kills+=("$base"$'\036'"$cmd_subs")
     elif [[ $silenced == yes && $stop_named == yes ]]; then :
     elif [[ $silenced == yes && $rm_quiet == yes ]]; then :
-    elif [[ $silenced == yes ]]; then ask "silenced destructive command ($c ... >/dev/null): let its output show"; fi
+    elif [[ $silenced == yes ]]; then ask ls-silenced "silenced destructive command ($c ... >/dev/null): $quiet_fix"; fi
   fi
   destructive=no
 }
 
 # Test hook: stall the checks this many seconds (since the hook started) to exercise the deadline.
-if [[ "${WAAAGH_LANE_SAFETY_TEST_STALL:-}" =~ ^[0-9]$ ]]; then
+if [[ "${WAAAGH_LANE_SAFETY_TEST_STALL:-}" =~ ^[0-9]{1,2}$ ]]; then
   while ((SECONDS < WAAAGH_LANE_SAFETY_TEST_STALL)); do :; done
 fi
 # The tokenizer marks quoted characters with the bytes \021-\031 (and a zsh range with \032), a
@@ -4439,7 +4690,7 @@ fi
 # command needs them: refuse it.
 mark_re=$'[\001\002\021-\032\035-\037]'
 if [[ "$tool" == Bash && "$cmd" =~ $mark_re ]]; then
-  deny "the command holds control characters (\\001, \\002, \\021-\\032, \\035-\\037) the check cannot judge; remove them"
+  deny ls-control-chars "the command holds control characters (\\001, \\002, \\021-\\032, \\035-\\037) the check cannot judge; remove them"
 elif [[ "$tool" == Bash ]]; then
   # CDPATH set in the environment, or set anywhere in the command (CDPATH=, export, zsh cdpath=( )).
   [[ -z "${CDPATH:-}" ]] || cdpath=yes
@@ -4448,11 +4699,14 @@ elif [[ "$tool" == Bash ]]; then
   t=${cmd//&&/} t=${t//>&/} t=${t//&>/} t=${t//<&/} t=${t//|&/}
   if [[ "$t" == *'&'* ]]; then line_bg=yes; fi
   analyze "$cmd" "$cwd"
+  # WAAAGH_LANE_SAFETY_DUMP=tokens: print what the hook judged instead of a decision (#641).
+  # shellcheck source=lane-safety-dump.sh
+  if [[ "${WAAAGH_LANE_SAFETY_DUMP:-}" == tokens ]]; then . "$(dirname "${BASH_SOURCE[0]}")/lane-safety-dump.sh"; dump_tokens "$cmd"; exit 0; fi
   if ((${#unseen_ev[@]})) && [[ $line_dw == yes ]]; then
-    glob_refuse "${unseen_ev[0]}" "it runs code the hook cannot see, and the line also writes or deletes, whose paths that code can change (cd, variables, functions); keep the setup apart from writes and deletions"
+    glob_refuse ls-unseen-setup "${unseen_ev[0]}" "it runs code the hook cannot see, and the line also writes or deletes, whose paths that code can change (cd, variables, functions); keep the setup apart from writes and deletions"
   fi
 elif t=$(expand "$cmd" "$cwd") && f=$(forbidden "$t"); then
-  deny "$tool $cmd: $(forbid_why "$t" "$f")"
+  deny ls-forbidden "$tool $cmd: $(forbid_why "$t" "$f")"
 fi
 
 decision="" reason=""
@@ -4461,6 +4715,14 @@ decision="" reason=""
 if [[ -n "$denies" ]]; then decision=deny reason="lane safety (lane-safety.md): $denies"
 elif [[ -n "$asks" && -n "$agent" && "${WAAAGH_SUBAGENT_ASK:-deny}" != ask ]]; then decision=deny reason="lane safety (lane-safety.md; a subagent has no one to ask, so this is denied): $asks"
 elif [[ -n "$asks" ]]; then decision=ask reason="lane safety (lane-safety.md): $asks"; fi
+if [[ -n "$denies" ]]; then ids=$(rule_ids "${deny_ids[@]}")
+elif [[ -n "$asks" ]]; then ids=$(rule_ids "${ask_ids[@]}")
+else ids=""; fi
+# The log's lane column: an ask or deny looks the lane up; an allow in a linked worktree that had no
+# reason to look it up logs - (#707).
+if [[ -n "$decision" ]]; then is_known || true; fi
+case "$known_lane" in yes) where=$lane ;; no) where=outside ;; *) where=- ;; esac
+log_decision "${decision:-allow}" "$ids" "$where"
 [[ -n "$decision" ]] || exit 0
 unmark "$reason"
 jq -cn --arg d "$decision" --arg r "$um" \
@@ -4468,17 +4730,19 @@ jq -cn --arg d "$decision" --arg r "$um" \
 }
 
 # --- deadline (#387 review, #388) ---------------------------------------------------------------
-# Claude Code gives the hook 30 seconds (hooks.json, #570) and blocks a call whose hook times out,
+# Claude Code gives the hook 600 seconds (hooks.json, #702) and blocks a call whose hook times out,
 # but an older Claude Code without onFailure lets it through. So the checks run in a worker process
-# (lane_main, its output to a file) while a watchdog, which spawns nothing, waits deadline seconds (default 6) and then signals this process,
+# (lane_main, its output to a file) while a watchdog, which spawns nothing, waits deadline seconds (default 120) and then signals this process,
 # its recorded parent ($$, never a pattern). On that signal this process kills the worker (its own
 # recorded PID) and prints the fail-closed decision: deny when the call is a subagent's or the
-# session a known lane (lane_main marks it in the temp dir), ask otherwise. Exactly one decision is
+# session a known lane (lane_main marks it in the temp dir; a lane it had not looked up is looked up
+# here, with 1 second to answer, and no answer is a deny), ask otherwise. Exactly one decision is
 # printed, and only by this process: the normal path ignores the signal before it prints the
 # worker's decision. Without a temp dir or a FIFO there is no watchdog, and the checks run inline.
-# WAAAGH_LANE_SAFETY_DEADLINE (1-6) shortens the deadline for tests.
-deadline=${WAAAGH_LANE_SAFETY_DEADLINE:-24}
-[[ "$deadline" =~ ^[1-6]$ ]] || deadline=6
+# WAAAGH_LANE_SAFETY_DEADLINE (1-530) changes it; anything else is 120. It is long because a check
+# that needs 0.1 s of processor time can wait 25 s for it on a busy Mac (#702).
+deadline=${WAAAGH_LANE_SAFETY_DEADLINE:-120}
+[[ "$deadline" =~ ^[1-9][0-9]{0,2}$ ]] && ((deadline <= 530)) || deadline=120
 wd=""
 # An unwritable TMPDIR falls back to /tmp, so the deadline still holds.
 if ! { wd=$(mktemp -d "${TMPDIR:-/tmp}/lane-safety.XXXXXX" 2>/dev/null) || wd=$(mktemp -d /tmp/lane-safety.XXXXXX 2>/dev/null); } ||
@@ -4504,10 +4768,39 @@ trap 'kill "$wdog" 2>/dev/null || true; rm -rf "$wd"' EXIT
 timed_out() {
   trap '' TERM
   kill "$worker" 2>/dev/null || true
-  local d=ask
-  if [[ -n "$agent" || -n "${WAAAGH_LANE_ROOT:-}" || -e "$wd/lane" ]]; then d=deny; fi
+  local d=ask w="" r=() h=${HOME:-/nonexistent} got="" lk
+  # The worker's lookup if it finished ($wd/looked, then $wd/lane), else this process's own (#707):
+  # the worker may never have needed it. Without $wd/root the worker had not found its lane yet.
+  # The wrapper (lane-safety-hook.sh) gives this handler 2 seconds before it kills it and asks, so
+  # the lookup runs in the background with 1 second to answer; no answer (a slow lookup, a loaded
+  # host, a partial $wd/root) is a deny, as in a known lane. Only an answered "no" asks.
+  if [[ -e "$wd/looked" ]]; then
+    [[ ! -e "$wd/lane" ]] || d=deny
+  elif [[ -z "$agent" && -z "${WAAAGH_LANE_ROOT:-}" && -e "$wd/root" ]]; then
+    while IFS= read -r w; do r+=("$w"); done <"$wd/root" 2>/dev/null || true
+    d=deny w=${r[0]:-}
+    if ((${#r[@]} == 2)) && mkfifo "$wd/k" 2>/dev/null; then
+      (
+        if lane_lookup "${r[0]}" "${r[1]}" "${ORCHESTRATE_STATE_DIR:-$h/.claude/orchestrate}" "$h"; then echo yes; else echo no; fi
+      ) >"$wd/k" </dev/null 2>/dev/null &
+      # The redirect is on the whole subshell: a child the KILL below misses (awk, find, bash 3.2's
+      # command substitution) holds the fifo, never the hook's stdout.
+      lk=$!
+      # Disowned, so its kill below prints no "Killed" job line on the hook's stderr.
+      disown "$lk" 2>/dev/null || true
+      # Read-write, so the open never waits for the writer; only the timeout or its line ends it.
+      read -r -t 1 got <>"$wd/k" || true
+      # KILL: this handler ignores TERM, and so does the lookup it started.
+      kill -KILL "$lk" 2>/dev/null || true
+      if [[ "$got" == no ]]; then d=ask w=""; fi
+    fi
+  fi
+  if [[ -n "$agent" || -n "${WAAAGH_LANE_ROOT:-}" ]]; then d=deny; fi
+  [[ -n "$w" ]] || IFS= read -r w 2>/dev/null <"$wd/lane" || true
+  [[ -n "$w" ]] || w=${WAAAGH_LANE_ROOT:-outside}
+  log_decision "$d" ls-deadline "$w"
   printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"%s","permissionDecisionReason":"%s"}}\n' \
-    "$d" "lane safety: the check took too long; split the command or name the paths"
+    "$d" "lane safety: the check took too long; split the command or name the paths [ls-deadline]"
   exit 0
 }
 trap timed_out TERM

@@ -39,7 +39,7 @@ updated with it.
 |---|---|---|
 | `main-sync.sh` | `<lock>` (flock) | `mkdir-lock/` |
 | `approval-refresh.sh` | `approval-refresh.flock` | `approval-refresh-lock/` |
-| `device-lock.sh` | `<path>.flock`, `<path>.guard` | `device-lock/` |
+| `device-lock.sh` | `<host path>.flock` (`<state root>/host-claim.lock.flock`, or `<path>.flock` in a dir outside the state root), `<path>.guard` | `device-lock/`: one lock file, one flock and one guard; the split layout (#626) is not modelled |
 | `lane-claim.sh` | `.lanes.flock` (flock), then `.lanes.lock` (mkdir, owner pid and start) | `lane-claim-lock/` |
 | `hold.sh` | `holds.flock` (flock), then `holds.lock` (mkdir, owner pid and start) | `hold-lock/` |
 | `shared-build.sh` | `<key>.flock` (flock), then `<key>.lock` (mkdir, owner pid and start) | `shared-build-lock/` |
@@ -79,6 +79,17 @@ models, `approval-refresh-lock/` and `device-lock/` (below).
 | `mkdir-lock/FlockLock.tla` | the kernel flock that replaces it; `Inherit` gives children the fd |
 | `mkdir-lock/mkdir_lock.qnt` | the Quint twin (no PID reuse, no 1 min lock age) |
 
+### Pause points (#489)
+
+Counterexamples replay as bats tests through `orch_pause` points named after the model's actions
+(the procedure: [`docs/controlled-interleavings.md`](../docs/controlled-interleavings.md), "From a
+counterexample to a test"). When a model action moves, move its point too.
+
+| Point | Script | Model action | Replayed in |
+|---|---|---|---|
+| `main-sync.locked` | `main-sync.sh`, right after the lock is taken | `FlockLock` `Try(p)` into `cs`; `kill -9` here is `Die(p)` in `cs` | `main-sync.bats`: SESSEE (`MkdirLock.cfg`), and its dead-holder variant |
+| `main-sync.busy` | `main-sync.sh`, after a failed try, once per pass of the wait loop | `FlockLock` `Try(p)` not enabled (the lock is held); in `MkdirLock` the waiter's `ChkDir` to `ChkLive` | `main-sync.bats`: SESSEE |
+
 ### Running TLC
 
 Needs Java 11 or later and `tla2tools.jar` v1.8.0 or later (the `ALIAS` trace view needs 1.8).
@@ -88,7 +99,7 @@ rolling pre-release whose jar changes; locally, any 1.8.0 or later jar works:
 
 ```sh
 mkdir -p .tools/tla-1.8.0
-gh release download toolchain-tla2tools-1.8.0-20261206 --repo kaeawc/waaagh --pattern tla2tools.jar --dir .tools/tla-1.8.0
+gh release download toolchain-tla2tools-1.8.0-20261206 --repo tinkworks/waaagh --pattern tla2tools.jar --dir .tools/tla-1.8.0
 models/mkdir-lock/check.sh MkdirLock.cfg      # or TLA2TOOLS=/path/to/tla2tools.jar
 ```
 

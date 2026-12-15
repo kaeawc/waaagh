@@ -6,7 +6,7 @@
 #                    [--method squash|merge|rebase] [--main-fix]
 #                    [--admin --except-check NAME... --evidence TEXT] [--ignore-check NAME]...
 #                    [--advisory-file]
-#                    [--worktree DIR --merge-check CMD]
+#                    [--worktree DIR --merge-check CMD] [--route-red [--classifier CMD]]
 #   --head      the head SHA (any prefix >= 7) that pr-ready.sh judged; a moved head refuses
 #   --admin     bypass branch protection. Allowed only in the fast path: more open PRs than
 #               ORCHESTRATE_FAST_PATH_OVER (default 20), or ORCHESTRATE_ADMIN_MERGE=1 when the
@@ -21,6 +21,31 @@
 #               direct mode the same holds when one is pending or required but missing, or the
 #               head's checks cannot be read as passing (#428).
 #   --advisory-file  add the names in <state dir>/advisory-checks as --ignore-check (#412)
+#   --route-red  for a per-PR merge loop (#666): a fresh row that is red with nothing pending (BLOCK
+#               with fail:, no pending: and no conflict), on a head the latest review-ledger.sh
+#               verdict covers as a ship (pinned to this head, or orch_review_covers), is routed
+#               instead of refused with exit 7; with no such ship it stays exit 7, so a red PR
+#               nobody reviewed is never recorded as reviewed.
+#               Each failing check's log is read (job-log.sh --pr N --check C), classified with
+#               --classifier CMD (else ORCHESTRATE_CLASSIFIER_CMD; run as `CMD --repo R --run ID`,
+#               first word of its first line; none: unknown) and judged by failure-triage.sh decide.
+#               A check whose job is running again (job-log.sh exit 10) counts as pending: exit 7.
+#               Every check `rerun` or `rerun-full` there: each workflow run is re-run once
+#               (failure-triage.sh rerun, --full when any of its checks needs it; refused a second
+#               time on the same head), the run's other checks are logged to pr-reruns.tsv as re-run
+#               with it, and the exit is 17; keep polling.
+#               Anything else (a second failure on the head, a failure the classifier placed, no
+#               domain, a refused rerun): the PR goes to repair, nothing is re-run, and the exit is
+#               16. Repair is the shepherd's: a fix-first verdict for this head is recorded
+#               (review-ledger.sh record --note `red: <check>: <decide line>; ...`), which holds the
+#               PR (exit 14 from then on) and makes the next `shepherd.sh pass` print `hold` or
+#               `repair engine:<e>` (roles/pr-shepherd.md). A check whose log can never
+#               be read (job-log.sh exit 12 expired, 13 forbidden, 15 no Actions run, such as a
+#               third-party status) goes to repair too, `red: <check>: <why>`, nothing re-run (#734).
+#               A log not available yet (exit 11, 14), a failed log read, a head that moved before the
+#               verdict is written, or a read or write that fails: exit 9 (`unverified: ...`, nothing recorded), so the next poll
+#               tries again. Without --route-red such a row is exit 7.
+#               A loop: 0 merged, 16 stop (repair owns it), 17 and 7 poll again, 14 stop (held).
 # Without --admin the same fresh row must be READY for this exact head, or the merge is refused
 # with exit 7 (the row's verdict and reasons are printed), so the merge never depends on the
 # server's branch protection. Ungated merging is a deliberate mode: ORCHESTRATE_DIRECT_MERGE=1,
@@ -75,6 +100,8 @@
 #       already merged or closed, or the branch is gone (#410): merging would strand the PR's
 #       changes off the default branch. The message gives `gh pr edit N --base <the base PR's own base>`; retarget
 #       first. Checked in every mode, after the hold check. An open base PR does not refuse.
+#       | 16 red, handed to repair (--route-red only): a fix-first verdict was recorded for the head
+#       | 17 red, every failing check re-run once as a flake (--route-red only): poll again
 # Holds: a PR in <state dir>/holds, or whose latest review-ledger.sh verdict is fix-first, rethink,
 # fixing, repairing or repaired (#212), is never merged, in any mode (--admin and
 # ORCHESTRATE_DIRECT_MERGE included); a hold file or review ledger that cannot be read refuses
@@ -108,7 +135,7 @@ source "$here/_lib.sh"
 orch_gh_priority high
 
 repo="" pr="" head="" method=squash admin=no evidence="" mwt="" mcheck=""
-authors=() excepts=() ignores=() advisory=no
+authors=() excepts=() ignores=() advisory=no route_red=no classifier=${ORCHESTRATE_CLASSIFIER_CMD:-}
 while (($#)); do
   case "$1" in
     --repo) repo=$2; shift 2 ;;
@@ -124,6 +151,8 @@ while (($#)); do
     --main-fix) shift ;; # no-op since forward-fix.md: MAIN_RED stops nothing
     --worktree) mwt=$2; shift 2 ;;
     --merge-check) mcheck=$2; shift 2 ;;
+    --route-red) route_red=yes; shift ;;
+    --classifier) classifier=$2; shift 2 ;;
     -h | --help) orch_usage; exit 0 ;;
     *) echo "pr-merge.sh: unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -328,6 +357,136 @@ if [[ -n "$pbase" ]]; then
   fi
 fi
 
+# ship_covers: is the PR's latest review-ledger.sh verdict a ship that covers $full? 0 yes, 1 no (no
+# verdict, another verdict, a ship with no head, or one orch_review_covers rejects); an unreadable
+# ledger exits 9. --route-red routes only then: its fix-first must never stand in for a review.
+ship_covers() {
+  local row rc=0 t p v h base
+  row=$(orch_run review-ledger.sh latest --repo "$repo" --pr "$pr" 2>/dev/null) || rc=$?
+  ((rc != 3)) || return 1
+  if ((rc != 0)); then
+    log "refused: review ledger unreadable"
+    echo "unverified: the review ledger could not be read (review-ledger.sh latest); nothing was attempted"; exit 9
+  fi
+  IFS=$'\t' read -r t p v h _ <<<"$row"
+  [[ "$v" == ship && -n "$h" && "$h" != - ]] || return 1
+  [[ "$full" != "$h"* ]] || return 0
+  base=${pbase:-}
+  [[ -n "$base" ]] || base=$(orch_default_branch "$repo" 2>/dev/null) || base=""
+  orch_review_covers "${ORCHESTRATE_GIT_DIR:-.}" "$p" "$h" "$full" "$base" >/dev/null
+}
+
+# route_red DETAIL (--route-red, #666): returns when the BLOCK row is not red with nothing pending,
+# when no ship covers the head, or when a failing check's job runs again; otherwise re-runs its
+# flakes once per workflow run (exit 17) or records the repair (exit 16); see the header.
+route_red() {
+  local t fails="" c jl jrc lw lp run v d dl reasons="" out rrc i j lead rfull live mode
+  local -a fl=() rc_checks=() rc_runs=() rc_full=() runs=() fx=()
+  for t in $1; do
+    case "$t" in
+      fail:*) fails+=",${t#fail:}" ;;
+      pending:* | conflict) return 0 ;;
+    esac
+  done
+  [[ -n "$fails" ]] || return 0
+  if ! ship_covers; then
+    log "red: not routed: no ship verdict covers ${full:0:9}"
+    return 0
+  fi
+  IFS=, read -r -a fl <<<"${fails#,}"
+  for c in "${fl[@]}"; do
+    jrc=0; jl=$(orch_run job-log.sh --repo "$repo" --pr "$pr" --check "$c" 2>/dev/null | awk 'NR == 1') || jrc=$?
+    lp="" run="" v=""
+    case "$jrc" in
+      0) read -r _ lp _ <<<"$jl"; run=${lp%/*/*}; run=${run##*/}; [[ "$run" =~ ^[0-9]+$ ]] || run="" ;;
+      10) log "red: $c is running again; pending"
+        return 0 ;;
+      11 | 14) log "red: log of $c not available yet"
+        echo "unverified: PR $pr is red ($c) and its log is not available yet; nothing was attempted"; exit 9 ;;
+      12 | 13 | 15) # an expired or forbidden log, or no Actions run (a status context or third-party
+        # check): it never clears, so it goes to repair with the reason, not to exit 9 forever (#734).
+        case "$jrc" in 12) lw="its log expired" ;; 13) lw="its log is forbidden" ;; *) lw="no Actions run to read" ;; esac
+        log "red: log of $c unreadable (job-log.sh exit $jrc)"
+        reasons+="; $c: $lw (job-log.sh exit $jrc)"
+        continue ;;
+      *) # a failed read: nothing says the log is gone for good, so poll again.
+        log "red: log of $c unreadable (job-log.sh exit $jrc: ${jl:-none})"
+        echo "unverified: PR $pr is red ($c) and its log cannot be read (job-log.sh exit $jrc: ${jl:-none}); nothing was attempted"; exit 9 ;;
+    esac
+    if [[ -n "$run" && -n "$classifier" ]]; then
+      v=$(bash -c "$classifier"' "$@"' _ --repo "$repo" --run "$run" 2>/dev/null </dev/null | awk 'NR == 1 { print $1 }') || v=""
+    fi
+    dl=(--repo "$repo" --pr "$pr" --head "$full" --check "$c" --verdict "$v")
+    [[ -z "$lp" || ! -r "$lp" ]] || dl+=(--log "$lp")
+    d=$(orch_run failure-triage.sh decide "${dl[@]}" 2>/dev/null | awk 'NR == 1') || d=""
+    case "${d%% *}" in
+      rerun | rerun-full)
+        if [[ -n "$run" ]]; then
+          rc_checks+=("$c") rc_runs+=("$run") rc_full+=("${d%% *}")
+        else reasons+="; $c: $d (no run to re-run)"; fi ;;
+      "" | unverified)
+        log "red: failure-triage.sh decide gave no answer for $c: ${d:-none}"
+        echo "unverified: PR $pr is red ($c) and failure-triage.sh decide gave no answer; nothing was attempted"; exit 9 ;;
+      *) reasons+="; $c: $d" ;;
+    esac
+  done
+  if [[ -z "$reasons" ]]; then
+    # One rerun per workflow run: GitHub refuses a second rerun of a run that is in progress, so two
+    # flaky checks of one run (a matrix) share it. --full when any of them needs it.
+    for i in ${rc_checks[@]+"${!rc_checks[@]}"}; do
+      [[ " ${runs[*]-} " != *" ${rc_runs[$i]} "* ]] || continue
+      runs+=("${rc_runs[$i]}")
+      lead=$i rfull=no
+      for j in "${!rc_checks[@]}"; do
+        [[ "${rc_runs[$j]}" == "${rc_runs[$i]}" && "${rc_full[$j]}" == rerun-full ]] || continue
+        lead=$j rfull=yes; break
+      done
+      fx=(); [[ "$rfull" == no ]] || fx=(--full)
+      rrc=0; out=$(orch_run failure-triage.sh rerun --repo "$repo" --pr "$pr" --head "$full" --check "${rc_checks[$lead]}" \
+        --run "${rc_runs[$lead]}" --reason "pr-merge.sh --route-red" ${fx[@]+"${fx[@]}"} 2>&1) || rrc=$?
+      case "$rrc" in
+        0) ;;
+        4) log "refused: head moved during --route-red"; echo "${out:-stale: PR $pr head moved}"; exit 3 ;;
+        9) echo "unverified: ${out#unverified: }; PR $pr is red"; exit 9 ;;
+        *) reasons+="; ${rc_checks[$lead]}: ${out:-failure-triage.sh rerun exit $rrc}"; continue ;;
+      esac
+      # The run's other checks were re-run with it: log them as failure-triage.sh does, so the next
+      # red of any of them on this head is a second failure, not another rerun.
+      mode=""; [[ "$rfull" == no ]] || mode=full-
+      for j in "${!rc_checks[@]}"; do
+        [[ "$j" != "$lead" && "${rc_runs[$j]}" == "${rc_runs[$lead]}" ]] || continue
+        printf '%s\tpr=%s\thead=%s\tcheck=%s\trun=%s\t%s\n' "$(orch_iso "$(orch_now)")" "$pr" "$full" "${rc_checks[$j]}" \
+          "${rc_runs[$j]}" "${mode}rerun-requested with ${rc_checks[$lead]} (pr-merge.sh --route-red)" >>"$state/pr-reruns.tsv" || {
+          echo "unverified: run ${rc_runs[$j]} of PR $pr was re-run but pr-reruns.tsv could not be written for ${rc_checks[$j]}"; exit 9; }
+      done
+    done
+  fi
+  if [[ -z "$reasons" ]]; then
+    log "red: re-run once: ${rc_checks[*]} (runs ${runs[*]})"
+    echo "rerun: PR $pr is red with nothing pending; re-ran ${rc_checks[*]} once (failure-triage.sh); poll again"
+    exit 17
+  fi
+  reasons=${reasons#; }
+  # The head as it is now: a push while the checks were judged voids the verdict.
+  if ! pr_view headRefOid; then
+    echo "unverified: PR $pr is red ($reasons) and its head could not be read again; nothing was recorded"; exit 9
+  fi
+  live=$(jq -r '.headRefOid // empty' <<<"$got" 2>/dev/null) || live=""
+  if [[ "$live" != "$full" ]]; then
+    log "red: head moved to ${live:0:9} before the repair was recorded"
+    echo "unverified: PR $pr head moved from ${full:0:9} to ${live:0:9} while it was judged red; nothing was recorded"; exit 9
+  fi
+  rrc=0; out=$(orch_run review-ledger.sh record --repo "$repo" --pr "$pr" --verdict fix-first --head "$full" \
+    --note "red: $reasons" 2>&1) || rrc=$?
+  if ((rrc != 0)); then
+    log "red: repair not recorded (review-ledger.sh exit $rrc)"
+    echo "unverified: PR $pr is red ($reasons) and its repair could not be recorded (review-ledger.sh exit $rrc: ${out:0:200})"; exit 9
+  fi
+  log "red: to repair: $reasons"
+  echo "red: PR $pr is red with nothing pending ($reasons); fix-first recorded for ${full:0:9}: shepherd.sh pass routes the repair"
+  exit 16
+}
+
 if [[ "$admin" == yes || "${ORCHESTRATE_DIRECT_MERGE:-0}" != 1 ]]; then
   # A fresh readiness row for this exact head. The admin exception covers the named checks only;
   # every other dimension must be clear.
@@ -342,6 +501,7 @@ if [[ "$admin" == yes || "${ORCHESTRATE_DIRECT_MERGE:-0}" != 1 ]]; then
   elif [[ "$admin" == no ]]; then
     if [[ "$verdict" != READY ]]; then
       log "refused not ready: $verdict $detail"
+      [[ "$route_red" == no || "$verdict" != BLOCK ]] || route_red "$detail"
       echo "not ready: $verdict $detail"
       exit 7
     fi

@@ -1,0 +1,10 @@
+1 need input · 1 failed · 4 running · 2 idle
+[NEEDS INPUT] one #12: which config wins? — session-1790510001000-aa0001 — o/one@goal-1790510001000-aa0001 — 3m ago
+  questionId: q-1 · "Which config file wins when both exist?"
+[FAILED] two #7: flaky gate — session-1790510002000-aa0002 — o/two@goal-1790510002000-aa0002 — 9m ago
+[RUNNING] one #14: parser — limits — session-1790510003000-aa0003 — o/one@goal-1790510003000-aa0003 — just now
+[RUNNING] one #15: docs — session-1790510004000-aa0004 — O/One@work/15-docs — 1m ago
+[RUNNING] two #9: lint — session-1790510005000-aa0005 — o/two@goal-1790510005000-aa0005 — 2m ago
+[RUNNING] other: snapshot probe — session-1790510006000-aa0006 — o/other@goal-1790510006000-aa0006 — 5m ago
+[IDLE] two #3: done — session-1790510007000-aa0007 — o/two@goal-1790510007000-aa0007 — 2h ago
+[IDLE] one #1: done — session-1790510008000-aa0008 — o/one@goal-1790510008000-aa0008 — 1d ago

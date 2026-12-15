@@ -116,9 +116,13 @@ for ((i = 0; i <= wait_s * 10; i++)); do
     ((frc == 1)) || flocked=yes
   fi
   if [[ "$flocked" == yes ]] && ! olddir_busy; then got=yes; break; fi
+  # Test-only (#489): the model's failed Try; a test holds a waiter here to replay a trace.
+  orch_pause main-sync.busy
   ((i == wait_s * 10)) || sleep 0.1
 done
 [[ "$got" == yes ]] || { echo "main-sync: another main-sync holds the lock (waited ${wait_s}s); not synced"; exit 4; }
+# Test-only (#489): the model's Try into "cs"; the lock is held here (kill -9 here is Die).
+orch_pause main-sync.locked
 
 cur=$(exec 9>&-; g symbolic-ref --quiet --short HEAD 2>/dev/null || true)
 [[ -n "$cur" ]] || { echo "main-sync: skipped, $dir has a detached HEAD"; exit 0; }
