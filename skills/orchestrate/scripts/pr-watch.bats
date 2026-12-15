@@ -1,9 +1,12 @@
 #!/usr/bin/env bats
 # pr-watch.sh (#636): a local orchestrator wakes on PR events (`gh event listen --follow`) instead
-# of polling ticks. gh is stubbed: each stream is a script that changes the PR's fixtures, emits an
-# event line and waits until the watch has re-read the PR, so every event is judged against the
-# state it announced. Covers the change lines, repeated events, the --cap and missing-gh fallbacks,
-# a dropped stream, one watch per repo, and the mode report.
+# of polling ticks. gh is stubbed: `event listen` takes only the flags gh 2.107's help lists and
+# refuses any other as real gh does (`unknown flag: --repo`, usage on stderr, exit 1). Each stream is
+# a script that changes the PR's fixtures, prints an attach status line on stderr (`attached`) or an
+# event through the caller's --jq (`ev TYPE`), and waits until the watch has re-read the PR, so
+# every event is judged against the state it announced. Covers the change lines, repeated events,
+# re-reads on attach and reconnect, statuses, the --cap, missing-gh, refused-flag, auth and timeout
+# fallbacks, a dropped stream, one watch per repo, and the mode report.
 bats_require_minimum_version 1.5.0
 
 setup() {
@@ -18,15 +21,35 @@ setup() {
     gh_route "api repos/o/r/pulls/$n/reviews*" "reviews-$n.json"
   done
   checks pending
-  gh_route "api repos/o/r/commits/*/check-runs*" checks.json
+  status none
+  gh_route "api repos/o/r/commits/*/check-runs?per_page=100" checks.json
+  gh_route "api repos/o/r/commits/*/status?per_page=100" status.json
   gh_routes <<'R'
 case "$a" in
   "event listen --help") [ -f "$FX/no-event" ] && exit 1; exit 0 ;;
-  "event listen --repo o/r --pr "*" --follow")
-    n=${a#*--pr }; n=${n%% *}
+  "event listen "*)
+    [ ! -f "$FX/no-listen" ] || { printf 'unknown command "listen" for "gh event"\n\nUsage:  gh event <command> [flags]\n' >&2; exit 1; }
+    shift 2
+    url="" jqx=. follow=no
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --follow) follow=yes; shift ;;
+        --count | --event | --jq | -q | --resource | --subscription | --template | -t | --timeout)
+          [ $# -ge 2 ] || { echo "flag needs an argument: $1" >&2; exit 1; }
+          [ "$1" != --resource ] || url=$2
+          [ "$1" != --jq ] || jqx=$2
+          shift 2 ;;
+        *) printf 'unknown flag: %s\n\nUsage:  gh event listen [flags]\n\nFlags:\n  --resource string\n' "$1" >&2; exit 1 ;;
+      esac
+    done
+    [ "$follow" = yes ] || exit 7
+    n=${url#https://github.com/o/r/pull/}
+    [ "$n" != "$url" ] || exit 7
     # reads K: wait until the watch has read PR n's reviews K times (the last read of a reading).
     reads() { local i=0; until [ "$(grep -c "pulls/$n/reviews" "$FX/calls")" -ge "$1" ]; do
       i=$((i + 1)); [ "$i" -lt 400 ] || exit 7; sleep 0.05; done; }
+    attached() { echo "Listening for events on $url" >&2; }
+    ev() { printf '{"type":"com.github.pull_request.%s.v1","data":{}}\n' "$1" | jq -r "$jqx"; }
     [ -f "$FX/stream-$n.sh" ] && . "$FX/stream-$n.sh"
     exit 0 ;;
 esac
@@ -56,21 +79,28 @@ checks() {
     fail) echo '{"check_runs":[{"name":"unit tests","status":"completed","conclusion":"failure"},{"name":"lint","status":"completed","conclusion":"success"}]}' ;;
   esac >"$FX/checks.json"
 }
+# status STATE: one commit status, context ci/legacy, in STATE; none: no status
+status() {
+  case "$1" in
+    none) echo '{"state":"pending","statuses":[]}' ;;
+    *) printf '{"state":"%s","statuses":[{"context":"ci/legacy","state":"%s"}]}\n' "$1" "$1" ;;
+  esac >"$FX/status.json"
+}
 # stream N <<'S' ... S: the event stream of PR N; inside it, fixtures change, `reads K` waits.
 stream() { cat >"$FX/stream-$1.sh"; }
 
 @test "each event re-reads the PR and prints only what changed; a repeated event prints nothing" {
   stream 5 <<'S'
-reads 1
-. "$FX/helpers"; checks pass; echo '{"event":"check_suite.status.changed"}'; reads 2
-echo '{"event":"check_suite.status.changed"}'; reads 3
-echo '[{"state":"COMMENTED"}]' >"$FX/reviews-5.json"; echo '{"event":"review.submitted"}'; reads 4
-pr 5 open bbbbbbbbbb clean; checks pending; echo '{"event":"head.changed"}'; reads 5
-checks fail; echo '{"event":"check_suite.status.changed"}'; reads 6
-pr 5 open bbbbbbbbbb dirty; echo '{"event":"merge_conflict"}'; reads 7
-pr 5 closed bbbbbbbbbb dirty true; echo '{"event":"state.changed"}'
+attached; reads 2
+. "$FX/helpers"; checks pass; ev check_suite.status.changed; reads 3
+ev check_suite.status.changed; reads 4
+echo '[{"state":"COMMENTED"}]' >"$FX/reviews-5.json"; ev review.submitted; reads 5
+pr 5 open bbbbbbbbbb clean; checks pending; ev head.changed; reads 6
+checks fail; ev check_suite.status.changed; reads 7
+pr 5 open bbbbbbbbbb dirty; ev merge_conflict; reads 8
+pr 5 closed bbbbbbbbbb dirty true; ev state.changed
 S
-  declare -f pr checks >"$FX/helpers"
+  declare -f pr checks status >"$FX/helpers"
   run --separate-stderr "$SCRIPTS/pr-watch.sh" watch --repo o/r --prs 5
   [ "$status" -eq 0 ]
   [ "$output" = "o/r#5 checks-done pass
@@ -84,22 +114,68 @@ o/r#5 merged" ]
   [ ! -e "$BATS_TEST_TMPDIR/pr-ready-calls" ]
 }
 
-@test "two PRs: one stream each, each ends when its PR leaves the open state" {
-  declare -f pr checks >"$FX/helpers"
+@test "the stream is gh's real call: --resource URL, --follow, the five event types, a 24h --timeout" {
+  declare -f pr checks status >"$FX/helpers"
+  stream 6 <<'S'
+attached; reads 2
+. "$FX/helpers"; pr 6 closed aaaaaaaa clean; ev state.changed
+S
+  run --separate-stderr "$SCRIPTS/pr-watch.sh" watch --repo o/r --prs 6
+  [ "$status" -eq 0 ]
+  [ "$output" = "o/r#6 closed" ]
+  want='event listen --resource https://github.com/o/r/pull/6 --follow --event com.github.pull_request.check_suite.status.changed.v1,com.github.pull_request.state.changed.v1,com.github.pull_request.review.submitted.v1,com.github.pull_request.head.changed.v1,com.github.pull_request.merge_conflict.v1 --timeout 24h --jq "pr-watch-event " + (.type // "-")'
+  [ "$(grep -c -F -x "$want" "$FX/calls")" -eq 1 ]
+}
+
+@test "the attach message and every reconnect re-read the PR: a change while detached is not lost" {
   stream 5 <<'S'
-reads 1
-. "$FX/helpers"; pr 5 closed aaaaaaaa clean true; echo merged-event
+. "$FX/helpers"; checks pass; attached; reads 2
+pr 5 open bbbbbbbbbb clean; checks fail; attached; reads 3
+pr 5 closed bbbbbbbbbb clean true; ev state.changed
+S
+  declare -f pr checks status >"$FX/helpers"
+  run --separate-stderr "$SCRIPTS/pr-watch.sh" watch --repo o/r --prs 5
+  [ "$status" -eq 0 ]
+  [ "$output" = "o/r#5 checks-done pass
+o/r#5 pushed head=bbbbbbb
+o/r#5 checks-done fail:unit_tests
+o/r#5 merged" ]
+  [ -z "$stderr" ]
+}
+
+@test "commit statuses count with check runs: pending holds checks-done, a failed status fails it" {
+  checks pass
+  status pending
+  stream 5 <<'S'
+attached; reads 2
+. "$FX/helpers"; status failure; ev check_suite.status.changed; reads 3
+status success; ev check_suite.status.changed; reads 4
+pr 5 closed aaaaaaaa clean true; ev state.changed
+S
+  declare -f pr checks status >"$FX/helpers"
+  run --separate-stderr "$SCRIPTS/pr-watch.sh" watch --repo o/r --prs 5
+  [ "$status" -eq 0 ]
+  [ "$output" = "o/r#5 checks-done fail:ci/legacy
+o/r#5 checks-done pass
+o/r#5 merged" ]
+}
+
+@test "two PRs: one stream each, each ends when its PR leaves the open state" {
+  declare -f pr checks status >"$FX/helpers"
+  stream 5 <<'S'
+attached; reads 2
+. "$FX/helpers"; pr 5 closed aaaaaaaa clean true; ev state.changed
 S
   stream 6 <<'S'
-reads 1
-. "$FX/helpers"; pr 6 closed aaaaaaaa clean; echo closed-event
+attached; reads 2
+. "$FX/helpers"; pr 6 closed aaaaaaaa clean; ev state.changed
 S
   run --separate-stderr "$SCRIPTS/pr-watch.sh" watch --repo o/r --prs 5,6
   [ "$status" -eq 0 ]
   [[ "$output" == *"o/r#5 merged"* ]]
   [[ "$output" == *"o/r#6 closed"* ]]
   [ "${#lines[@]}" -eq 2 ]
-  [ "$(grep -c '^event listen --repo o/r --pr' "$FX/calls")" -eq 2 ]
+  [ "$(grep -c '^event listen --resource https://github.com/o/r/pull/' "$FX/calls")" -eq 2 ]
 }
 
 @test "a PR already merged at the start ends its stream with no subscription" {
@@ -107,23 +183,49 @@ S
   run --separate-stderr "$SCRIPTS/pr-watch.sh" watch --repo o/r --prs 5
   [ "$status" -eq 0 ]
   [ "$output" = "o/r#5 merged" ]
-  ! grep -q '^event listen --repo' "$FX/calls"
+  ! grep -q '^event listen --resource' "$FX/calls"
 }
 
 @test "a stream that drops while the PR is open falls back to the bounded pr-ready.sh --delta poll" {
   stream 5 <<'S'
-reads 1
-echo '{"event":"check_suite.status.changed"}'; reads 2
+attached; reads 2
+ev check_suite.status.changed; reads 3
 S
   run --separate-stderr "$SCRIPTS/pr-watch.sh" watch --repo o/r --prs 5 --poll 30 --polls 2
   [ "$status" -eq 0 ]
-  [[ "$stderr" == *"pr-watch: fallback=poll reason=stream-dropped pr=5 last-event={\"event\":\"check_suite.status.changed\"}"* ]]
+  [[ "$stderr" == *"pr-watch: fallback=poll reason=stream-dropped pr=5 exit=0 stderr=Listening for events on https://github.com/o/r/pull/5 last-event=com.github.pull_request.check_suite.status.changed.v1"* ]]
   [[ "$stderr" == *"pr-watch: wait 30"* ]]
   [[ "$stderr" == *"bound reached (2 passes)"* ]]
   [ "$output" = "o/r#5 poll READY -
 o/r#5 poll READY -" ]
   [ "$(cat "$BATS_TEST_TMPDIR/pr-ready-calls")" = "pr-ready --repo o/r --delta
 pr-ready --repo o/r --delta" ]
+}
+
+@test "gh's exit status names the fallback: 8 is the --timeout, 4 is auth; the poll runs once" {
+  stream 5 <<'S'
+attached; reads 2
+exit 8
+S
+  stream 6 <<'S'
+echo "To get started with GitHub CLI, please run:  gh auth login" >&2
+exit 4
+S
+  run --separate-stderr "$SCRIPTS/pr-watch.sh" watch --repo o/r --prs 5,6 --polls 1
+  [ "$status" -eq 0 ]
+  [[ "$stderr" == *"pr-watch: fallback=poll reason=timeout pr=5 exit=8 stderr=Listening for events on https://github.com/o/r/pull/5"* ]]
+  [[ "$stderr" == *"pr-watch: fallback=poll reason=auth pr=6 exit=4 stderr=To get started with GitHub CLI, please run:  gh auth login"* ]]
+  [ "$(cat "$BATS_TEST_TMPDIR/pr-ready-calls")" = "pr-ready --repo o/r --delta" ]
+}
+
+@test "a gh that refuses 'event listen' falls back to the poll, says so once with gh's error, and stops reading" {
+  touch "$FX/no-listen"
+  run --separate-stderr "$SCRIPTS/pr-watch.sh" watch --repo o/r --prs 5,6 --polls 1
+  [ "$status" -eq 0 ]
+  [ "$(grep -c 'fallback=poll reason=no-gh-event' <<<"$stderr")" -eq 1 ]
+  [[ "$stderr" == *"exit=1 stderr=unknown command \"listen\" for \"gh event\""* ]]
+  [ "$output" = "o/r#5 poll READY -" ]
+  [ "$(grep -c 'pulls/5/reviews' "$FX/calls")" -eq 1 ]
 }
 
 @test "gh with no 'event listen' falls back to the poll and says so" {
@@ -133,14 +235,14 @@ pr-ready --repo o/r --delta" ]
   [[ "$stderr" == *"pr-watch: fallback=poll reason=no-gh-event"* ]]
   [[ "$stderr" != *"pr-watch: wait"* ]]
   [ "$output" = "o/r#5 poll READY -" ]
-  ! grep -q '^event listen --repo' "$FX/calls"
+  ! grep -q '^event listen --resource' "$FX/calls"
 }
 
 @test "more open PRs than --cap: no subscription, the poll instead" {
   run --separate-stderr "$SCRIPTS/pr-watch.sh" watch --repo o/r --prs 5,6,7 --cap 2 --polls 1
   [ "$status" -eq 0 ]
   [[ "$stderr" == *"pr-watch: fallback=poll reason=cap (3 PRs > --cap 2)"* ]]
-  ! grep -q '^event listen --repo' "$FX/calls"
+  ! grep -q '^event listen --resource' "$FX/calls"
 }
 
 @test "--mine watches the open PRs of ORCHESTRATE_AUTHOR only" {

@@ -14,17 +14,24 @@
 #            review count=<n>                 a review was submitted
 #            conflict                         GitHub reports the PR's merge state dirty
 #            pushed head=<sha7>               the head changed
-#          Each event only wakes the watch: it re-reads the PR (pulls/<n>, the head's check runs,
-#          the review count) and prints what differs from the last reading, so an event GitHub
-#          repeats, or one that changes nothing above, prints nothing. The first reading is the
-#          baseline and prints nothing.
+#          Each stream is `gh event listen --resource <PR URL> --follow --event <the five PR
+#          types> --timeout 24h` (a subscription's lifetime, so a watch killed with no cleanup
+#          leaves no gh behind for longer), its events tagged by --jq and its stderr merged in.
+#          Each event only wakes the watch: it re-reads the PR (pulls/<n>, the head's check runs
+#          and commit statuses, the review count) and prints what differs from the last reading,
+#          so an event GitHub repeats, or one that changes nothing above, prints nothing. Every
+#          status line gh prints (it prints one each time the stream attaches or reattaches, and
+#          events are not replayed across a reconnect) re-reads it the same way. The reading
+#          before the stream starts is the baseline and prints nothing.
 #          Falls back to the bounded `pr-ready.sh --repo R --delta` poll (every --poll seconds,
 #          default 600, at most --polls passes, default 6; each changed row printed as
 #          `<repo>#<n> poll <VERDICT> <detail>`) and says so on stderr with
-#          `pr-watch: fallback=poll reason=<no-gh-event|cap|stream-dropped> ...` when `gh event
-#          listen` is missing, more PRs are open than --cap (default 8; accounts have a limited
-#          number of subscriptions), or a PR's stream ends while the PR is still open (a
-#          disconnect: missed events are not replayed). Other streams keep running.
+#          `pr-watch: fallback=poll reason=<reason> ...` where reason is no-gh-event (no `gh event
+#          listen`, or a gh that refuses its flags: said once), cap (more PRs open than --cap,
+#          default 8; accounts have a limited number of subscriptions), auth (gh exit 4),
+#          timeout (gh exit 8, the 24 h bound) or stream-dropped (the stream ended while the PR
+#          is still open). A stream's line carries `pr=<n> exit=<gh's status>` and gh's own
+#          last stderr line (`stderr=...`). Other streams keep running.
 #          --mine: the open PRs authored by ORCHESTRATE_AUTHOR (else the gh user).
 #          While it runs, <state dir>/pr-watch.armed holds `pid= host= since= mode=events|poll
 #          prs= [reason=]`; it is removed on exit.
@@ -193,15 +200,20 @@ fi
 # pr_state N: one line "state head mergeable checks reviews": state open|closed|merged; checks
 # none|pending|pass|fail:<names> (for an open PR, else -); reviews the count submitted.
 pr_state() {
-  local n=$1 pr st head ms checks="-" reviews
+  local n=$1 pr st head ms checks="-" reviews runs sts
   pr=$(gh api "repos/$repo/pulls/$n") || return 1
   read -r st head ms < <(jq -r '"\(if .merged then "merged" else .state end) \(.head.sha) \(.mergeable_state // "unknown")"' <<<"$pr") || return 1
   if [[ "$st" == open ]]; then
-    checks=$(gh api "repos/$repo/commits/$head/check-runs?per_page=100" | jq -r '
-      [.check_runs[]] as $r
+    # Check runs and commit statuses (CI that reports through the status API), first 100 each.
+    runs=$(gh api "repos/$repo/commits/$head/check-runs?per_page=100") || return 1
+    sts=$(gh api "repos/$repo/commits/$head/status?per_page=100") || return 1
+    checks=$(printf '%s\n%s\n' "$runs" "$sts" | jq -rs '
+      [.[0].check_runs[] | {name, done: (.status == "completed"), bad: (.conclusion as $c | ["failure", "timed_out", "cancelled", "action_required", "startup_failure"] | index($c) != null)}]
+      + [.[1].statuses[] | {name: .context, done: (.state != "pending"), bad: (.state == "failure" or .state == "error")}]
+      | . as $r
       | if ($r | length) == 0 then "none"
-        elif any($r[]; .status != "completed") then "pending"
-        else ([$r[] | select(.conclusion as $c | ["failure", "timed_out", "cancelled", "action_required", "startup_failure"] | index($c)) | .name | gsub("[[:space:],]"; "_")] | unique) as $f
+        elif any($r[]; .done | not) then "pending"
+        else ([$r[] | select(.bad) | .name | gsub("[[:space:],]"; "_")] | unique) as $f
           | if ($f | length) > 0 then "fail:" + ($f | join(",")) else "pass" end
         end') || return 1
   fi
@@ -226,31 +238,54 @@ report() {
   ((nr <= orv)) || echo "$tag review count=$nr"
 }
 
-# follow N: one event stream; each event line re-reads the PR. Ends when the PR leaves the open
-# state; a stream that ends while it is open starts the poll fallback.
+# The event types the watch needs; `gh event listen --help` lists them.
+events=com.github.pull_request.check_suite.status.changed.v1,com.github.pull_request.state.changed.v1,com.github.pull_request.review.submitted.v1,com.github.pull_request.head.changed.v1,com.github.pull_request.merge_conflict.v1
+# --jq tags each event so gh's status and error lines, merged into the same pipe, are told apart.
+evtag="pr-watch-event"
+# follow N: one event stream. Each event line, and each status line gh prints (the attach message,
+# first and after every reconnect), re-reads the PR. Ends when the PR leaves the open state; a
+# stream that ends while it is open starts the poll fallback, with gh's exit status and message.
 follow() {
-  local n=$1 last now line ev="" gp fifo="$work/stream-$1"
+  local n=$1 last now line ev="" msg="" bad="" gp rc=0 reason fifo="$work/stream-$1"
   last=$(pr_state "$n") || last=""
   case "${last%% *}" in merged | closed) echo "$repo#$n ${last%% *}"; return 0 ;; esac
   mkfifo "$fifo"
-  gh event listen --repo "$repo" --pr "$n" --follow >"$fifo" 2>>"$work/stream-$n.err" &
+  gh event listen --resource "https://github.com/$repo/pull/$n" --follow --event "$events" \
+    --timeout 24h --jq "\"$evtag \" + (.type // \"-\")" >"$fifo" 2>&1 &
   gp=$!
   # Stopped by the watch's cleanup: take the stream down too.
   trap 'kill "$gp" 2>/dev/null; exit 143' TERM
   while IFS= read -r line; do
-    ev=$line
+    case "$line" in
+      "$evtag "*) ev=${line#"$evtag "} ;;
+      "") continue ;;
+      *)
+        # A gh that refuses the flags prints its usage after the error: keep the error, read no more.
+        [[ -z "$bad" ]] || continue
+        msg=$line
+        case "$line" in "unknown flag"* | "unknown shorthand flag"* | "unknown command"*) bad=yes; continue ;; esac
+        ;;
+    esac
     now=$(pr_state "$n") || continue
     report "$n" "$last" "$now"
     last=$now
     case "${now%% *}" in merged | closed) break ;; esac
   done <"$fifo"
-  kill "$gp" 2>/dev/null || true
-  wait "$gp" 2>/dev/null || true
+  case "${last%% *}" in merged | closed) kill "$gp" 2>/dev/null || true; wait "$gp" 2>/dev/null || true; return 0 ;; esac
+  wait "$gp" 2>/dev/null || rc=$?
+  if [[ -z "$bad" ]] && now=$(pr_state "$n"); then report "$n" "$last" "$now"; last=$now; fi
   case "${last%% *}" in merged | closed) return 0 ;; esac
-  if now=$(pr_state "$n"); then report "$n" "$last" "$now"; last=$now; fi
-  case "${last%% *}" in merged | closed) return 0 ;; esac
-  echo "pr-watch: fallback=poll reason=stream-dropped pr=$n${ev:+ last-event=${ev:0:80}}" >&2
-  poll_loop stream-dropped
+  case "$bad:$rc" in
+    yes:*) reason=no-gh-event ;;
+    *:4) reason=auth ;;
+    *:8) reason="timeout" ;;
+    *) reason=stream-dropped ;;
+  esac
+  # A gh without these flags fails every stream the same way: say it once.
+  if [[ "$reason" != no-gh-event ]] || mkdir "$work/said-no-gh-event" 2>/dev/null; then
+    echo "pr-watch: fallback=poll reason=$reason pr=$n exit=$rc${msg:+ stderr=${msg:0:120}}${ev:+ last-event=${ev:0:80}}" >&2
+  fi
+  poll_loop "$reason"
 }
 
 arm events
