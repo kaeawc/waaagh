@@ -97,8 +97,8 @@ to Opus or split the task, as a stated decision.
   accumulated context, and that context dominates the bill. Resume a lane
   only to ask about the work it just returned. Pass paths and excerpts, never transcripts or full
   diffs. Ask for replies of about 15 lines (the report format, no narration). No babysitting
-  loops: a PR gets one event watch (the host's PR monitor or one bounded `pr-ready.sh --delta`
-  check per tick), not an agent that keeps polling it.
+  loops: a PR gets one event watch (the host's PR monitor, `pr-watch.sh`, or one bounded
+  `pr-ready.sh --delta` check per tick), not an agent that keeps polling it.
 - Launch independent lanes in one message. Agents that poll in the background stall: every role
   is single-pass, and you relaunch it when its inputs change.
 - Every lane brief names its worktree as an absolute path, and the lane works only there (the
@@ -422,6 +422,18 @@ event, run `"$SCRIPTS/wt-root.sh" migrate --dir <main checkout>/.claude/worktree
 `--apply` makes `.claude/worktrees.noindex` with a link at the old path, #406). Then repeat this tick
 whenever an agent reports or a PR changes. Do not tick on a timer unless the owner asked for one
 (then see "Tick file").
+
+**Wake on PR events, not ticks** (#636). A local orchestrator arms one PR watch per session under
+the host's `Monitor`: `"$SCRIPTS/pr-watch.sh" watch --repo <repo> --mine` (or `--prs N,M`). It
+follows each open PR with `gh event listen --follow` (gh 2.106+; a subscription lasts 24 h and
+missed events are not replayed) and prints one line per change, `<repo>#<n>
+checks-done|merged|closed|review|conflict|pushed`: each line is a tick. A repeated event prints
+nothing, since the watch re-reads the PR. When `gh event listen` is missing, more PRs are open than
+`--cap`, or a stream drops, it says `pr-watch: fallback=poll reason=...` and runs the bounded
+`pr-ready.sh --delta` poll instead; re-arm it when it exits. Keep any timed tick only as a long
+heartbeat (30 minutes or more). `"$SCRIPTS/pr-watch.sh" mode` tells, per repository with state,
+which mode drives it: `traveling` (ci-tick, broker and the webhook routine; `traveling-mode.md`),
+`local-event` (a live pr-watch) or `polling`; report it with the startup status.
 
 1. **Stop check.** `paused=yes` (an open issue labelled `orchestrate-pause` or `fleet-pause`):
    launch nothing new, let running agents finish, report. **Wrap-up** (`wrap_up=on`, set with
