@@ -4,109 +4,91 @@
 # skips its steps still reports success, so required checks stay green.
 #
 #   EVENT=pull_request scripts/ci/changes.sh   # PR checkout (fetch-depth: 2): diffs HEAD^1..HEAD
-#   scripts/ci/changes.sh --stdin < paths      # classify a list of paths (tests)
+#   scripts/ci/changes.sh --stdin < paths      # classify a list of paths (tests, prepush.sh)
 #
 # Prints and appends to $GITHUB_OUTPUT:
-#   rust=true|false   the Rust jobs' steps
-#   tla=true|false    TLC on the TLA+ safety configs (docs/verification.md)
-#   loom=true|false   the loom model tests
-#   kani=<crates>     the crates whose Kani harnesses to run (space-separated; empty: none)
-# Anything but a pull request (push to main, dispatch) runs everything. Kani is the exception: a PR
-# never names a crate, a push names those its last commit changed, and no workflow runs it.
+#   rust=true|false     the Rust jobs' steps (ci.yml's `check`)
+#   scripts=true|false  the plugin's suites (test.yml's `scripts`)
+#   tla=true|false      TLC on the TLA+ safety configs (docs/verification.md)
+#   loom=true|false     the loom model tests
+#   kani=<crates>       the crates whose Kani harnesses to run (space-separated; empty: none)
+# The first four come from ci-verdict.toml, through scripts/ci/verdict.sh: a pull request runs what
+# its files need, anything else (push to main, dispatch) everything, and so does a file no rule
+# covers. Fails safe: if the plan can't be made (no binary, no download, a bad config, no base
+# commit), everything runs, with a warning.
+# Kani is the exception, read from the sources here: a PR never names a crate, a push names those its
+# last commit changed, a dispatch every crate with harnesses, and no workflow runs it.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-# A path that can't affect the Rust steps (lint, test). Everything else can: when unsure, a path is
-# Rust. Tests read README.md, CONTRIBUTING.md, docs/hosting.md, every Cargo.toml (e2e's license
-# test) and the workflows (`waaagh-classify audit` lists what tests read;
-# crates/waaagh-classify/src/rules.rs has the same rules).
-not_rust() {
-  case "$1" in
-    docs/hosting.md | README.md | AGENTS.md | CONTRIBUTING.md) return 1 ;;
-    Cargo.toml | */Cargo.toml) return 1 ;;
-    docs/* | .claude/*) return 0 ;;
-    # The plugin and its shell engine, tested by test.yml.
-    skills/* | models/* | dev/* | hooks/* | actions/* | .claude-plugin/* | .local/*) return 0 ;;
-    .mcp.json | .simplecov) return 0 ;;
-    .github/dependabot.yml) return 0 ;;
-    .bazel* | buildbuddy.yaml | bazel/*) return 0 ;;
-    scripts/template/*) return 0 ;;
-    _typos.toml | .editorconfig) return 0 ;;
-    .github/*.md | LICENSE* | *.md) [[ "$1" != */* || "$1" == .github/* ]] ;;
-    *) return 1 ;;
-  esac
-}
+checks=(rust scripts tla loom)
+# Outside target/, which the Rust jobs' cache saves.
+export PINNED_DIR=${PINNED_DIR:-${RUNNER_TEMP:+$RUNNER_TEMP/tools}}
 
-# The formal checks run only when their own files change (docs/verification.md): a spec or its
-# configs for TLC, a file with `cfg(loom)` tests (dependency-free by rule) for loom, any source of
-# a crate with `cfg(kani)` harnesses for that crate's Kani. Their runner and the CI wiring rerun
-# the cheap two; dependency bumps rerun loom.
-# Every crate with Kani harnesses: what a change to the tool or its runner must re-check.
+# Every crate with Kani harnesses: what a dispatch re-checks.
 kani_crates() {
   local dir
   for dir in crates/*/src apps/*/src; do
-    if grep -rqsE 'cfg\(.*\bkani\b' "$dir"; then dir=${dir%/src}; echo "kani:${dir##*/}"; fi
+    if grep -rqsE 'cfg\(.*\bkani\b' "$dir"; then dir=${dir%/src}; echo "${dir##*/}"; fi
   done
 }
 
-formal() {
-  case "$1" in
-    scripts/verify.sh | .github/workflows/ci.yml | ci/tools.txt) echo tla loom; kani_crates ;;
-    docs/verification/* | ci/tools.sha256) echo tla ;;
-    Cargo.toml | Cargo.lock) echo loom ;;
-  esac
-  if [[ "$1" == *.rs ]] && grep -qsE 'cfg\(.*\bloom\b' "$1"; then echo loom; fi
-  # The loom dev-dependency, not the workspace-wide `check-cfg` line a crate may repeat.
-  if [[ "$1" == */Cargo.toml ]] && grep -qsE "^\[target\.'cfg\(loom\)'\.dev-dependencies\]" "$1"; then echo loom; fi
-  if [[ "$1" =~ ^(crates|apps)/([^/]+)/src/ ]] && grep -rqsE 'cfg\(.*\bkani\b' "${1%%/src/*}/src"; then
-    echo "kani:${BASH_REMATCH[2]}"
-  fi
-  return 0
-}
-
-classify() {
-  local rust=false tla=false loom=false kani="" path f
+# The crates with Kani harnesses whose sources the paths on stdin change, space-separated.
+kani_of() {
+  local path kani=""
   while IFS= read -r path; do
-    [[ -n "$path" ]] || continue
-    if ! not_rust "$path"; then rust=true; fi
-    for f in $(formal "$path"); do
-      case "$f" in
-        tla) tla=true ;;
-        loom) loom=true ;;
-        kani:*) [[ " $kani " == *" ${f#kani:} "* ]] || kani="${kani:+$kani }${f#kani:}" ;;
-      esac
-    done
+    if [[ "$path" =~ ^(crates|apps)/([^/]+)/src/ ]] && grep -rqsE 'cfg\(.*\bkani\b' "${path%%/src/*}/src"; then
+      [[ " $kani " == *" ${BASH_REMATCH[2]} "* ]] || kani="${kani:+$kani }${BASH_REMATCH[2]}"
+    fi
   done
-  printf 'rust=%s\ntla=%s\nloom=%s\nkani=%s\n' "$rust" "$tla" "$loom" "$kani"
+  echo "$kani"
 }
+
+# The plan's lines, one per check in order, or every check true when ci-verdict can't answer. Its
+# own GITHUB_OUTPUT is off: this script writes the answer once, kani included.
+plan() {
+  local out want="" c args=()
+  for c in "${checks[@]}"; do
+    args+=(--check "$c")
+    want+="$c=(true|false)"$'\n'
+  done
+  if out=$(GITHUB_OUTPUT='' scripts/ci/verdict.sh plan "$@" "${args[@]}") && [[ "$out"$'\n' =~ ^${want}$ ]]; then
+    echo "$out"
+  else
+    echo "::warning title=plan failed::ci-verdict couldn't plan this change, so every check runs" >&2
+    for c in "${checks[@]}"; do echo "$c=true"; done
+  fi
+}
+
+# --no-renames: a rename is listed at its old path too (ci-verdict diffs the same way).
+changed() { git -c core.quotePath=false diff --name-only --no-renames HEAD^1 HEAD; }
 
 if [[ "${1:-}" == --stdin ]]; then
-  classify
+  paths=$(grep -v '^$' || true)
+  # No paths, nothing to plan (scripts/prepush.sh with nothing changed). In CI an empty change runs
+  # everything: ci-verdict decides that.
+  if [[ -z "$paths" ]]; then
+    printf '%s=false\n' "${checks[@]}"
+    echo kani=
+    exit
+  fi
+  printf '%s\nkani=%s\n' "$(plan --paths - <<<"$paths")" "$(kani_of <<<"$paths")"
   exit
 fi
 
-# --no-renames: a rename is listed at its old path too. Without it, code moved to docs/ looks like a
-# change to docs/ alone, and the Rust jobs skip.
-changed() { git -c core.quotePath=false diff --name-only --no-renames HEAD^1 HEAD; }
-
-if [[ "${EVENT:-}" == pull_request ]]; then
-  # A PR checkout is the merge commit; its first parent is the base branch tip.
-  out=$(changed | classify | sed 's/^kani=.*/kani=/')
-else
-  case "${EVENT:-}" in
-    push)
-      # A new repository's first commit has no parent: everything in it is new.
-      if git rev-parse -q --verify HEAD^1 >/dev/null; then
-        paths=$(changed)
-      else
-        paths=$(git ls-files)
-      fi
-      kani=$(classify <<<"$paths" | sed -n 's/^kani=//p')
-      ;;
-    *_dispatch) kani=$(kani_crates | sed 's/^kani://' | paste -sd' ' -) ;;
-    *) kani= ;;
-  esac
-  out=$(printf 'rust=true\ntla=true\nloom=true\nkani=%s\n' "$kani")
-fi
+case "${EVENT:-}" in
+  pull_request) kani= ;;
+  push)
+    # A new repository's first commit has no parent: everything in it is new.
+    if git rev-parse -q --verify HEAD^1 >/dev/null; then
+      kani=$(changed | kani_of) || kani=$(kani_crates | paste -sd' ' -)
+    else
+      kani=$(git ls-files | kani_of)
+    fi
+    ;;
+  *_dispatch) kani=$(kani_crates | paste -sd' ' -) ;;
+  *) kani= ;;
+esac
+out=$(printf '%s\nkani=%s\n' "$(plan)" "$kani")
 echo "$out"
 [[ -z "${GITHUB_OUTPUT:-}" ]] || echo "$out" >>"$GITHUB_OUTPUT"

@@ -1,0 +1,116 @@
+# Which CI checks a change needs (ci-verdict, https://github.com/tinkworks/ci-verdict). A pull
+# request runs the checks its files need; a push to main and a dispatch run them all (`--all`).
+# scripts/ci/changes.sh asks it as the first step of every job (ci.yml's `check` and `policy`,
+# test.yml's `scripts`), through scripts/ci/verdict.sh, and runs everything when it can't.
+#
+# A pattern adds a check and never takes one away. In a glob, `*` stops at `/` and `**` doesn't.
+# A changed file that no pattern covers runs every check, and so does a change to this file.
+# `waaagh-classify` reads the same file (crates/waaagh-classify), and its tests fail when a tracked
+# file has no rule.
+
+# Prose no job reads. A path both here and in a check's `paths` runs that check.
+nothing = [
+    "*.md",
+    ".bazel*",
+    ".editorconfig",
+    ".github/**/*.md",
+    ".github/dependabot.yml",
+    ".simplecov",
+    "LICENSE*",
+    "_typos.toml",
+    "bazel/**",
+    "buildbuddy.yaml",
+    "docs/**",
+    "scripts/template/**",
+]
+
+# The job `check` of ci.yml: fmt, clippy, docs and every test. Tests read files outside the
+# crates too: `waaagh-classify audit` finds such reads, and fails when a change to one would skip
+# its reader.
+[check.rust]
+paths = [
+    "**/Cargo.toml",
+    ".cargo/**",
+    ".config/**",
+    ".dockerignore",
+    ".gitattributes",
+    ".githooks/**",
+    ".github/actions/**",
+    ".github/workflows/*.yml",
+    ".gitignore",
+    ".template.toml",
+    "AGENTS.md",
+    "BUILD.bazel",
+    "CONTRIBUTING.md",
+    "Cargo.lock",
+    "MODULE.bazel",
+    "Makefile",
+    "README.md",
+    "apps/**",
+    "bacon.toml",
+    "ci/**",
+    "clippy.toml",
+    "crates/**",
+    "deny.toml",
+    "docker-compose.yml",
+    "docs/hosting.md",
+    "fly.toml",
+    "repo-rules.toml",
+    "rust-toolchain.toml",
+    "rustfmt.toml",
+    "scripts/*",
+    "scripts/ci/**",
+    "testdata/**",
+]
+
+# The job `scripts` of test.yml: the plugin's bats suites, ShellCheck, the manifests and the spectra
+# contract. Besides the plugin's own files, the suites read README.md, two docs, the settings,
+# .mcp.json, the plugin manifests, .gitattributes and every workflow (lint-workflow.bats checks the
+# pins of each); its first step runs the planner.
+[check.scripts]
+paths = [
+    ".claude-plugin/**",
+    ".claude/**",
+    ".gitattributes",
+    ".github/workflows/*.yml",
+    ".local/**",
+    ".mcp.json",
+    "README.md",
+    "actions/**",
+    "ci/tools.sha256",
+    "ci/tools.txt",
+    "dev/**",
+    "docs/formal-verification-prior-art.md",
+    "docs/formal-verification.md",
+    "hooks/**",
+    "models/**",
+    "scripts/ci/changes.sh",
+    "scripts/ci/pinned-binary.sh",
+    "scripts/ci/tools.sh",
+    "scripts/ci/verdict.sh",
+    "skills/**",
+    "testdata/**",
+]
+
+# TLC on the TLA+ safety configs, a step of `policy` (docs/verification.md).
+[check.tla]
+paths = [
+    ".github/workflows/ci.yml",
+    "ci/tools.sha256",
+    "ci/tools.txt",
+    "docs/verification/**",
+    "scripts/verify.sh",
+]
+
+# The loom model tests, a step of `check`. A path names each file with `cfg(loom)` tests and its
+# crate's manifest: a new one needs its own line here (docs/verification.md).
+[check.loom]
+paths = [
+    ".github/workflows/ci.yml",
+    "Cargo.lock",
+    "Cargo.toml",
+    "ci/tools.txt",
+    "crates/waaagh-core/Cargo.toml",
+    "crates/waaagh-core/src/quota.rs",
+    "scripts/verify.sh",
+]
