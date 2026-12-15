@@ -177,6 +177,28 @@ allowed() { [ "$status" -eq 0 ] && [ -z "$output" ]; }
   allowed
 }
 
+@test "only known commands may run before the git command: any other turns resolution off (#700)" {
+  L=$T/home/worktrees.noindex/widget
+  E=$T/elsewhere/x
+  for c in "{ eval \"\$N=$E\"; }" "! eval \"\$N=$E\"" "time eval \"\$N=$E\"" "if true; then eval \"\$N=$E\"; fi" \
+    "while true; do eval \"\$N=$E\"; break; done" ">/dev/null eval \"\$N=$E\"" "</dev/null printf -v \"\$N\" %s $E" \
+    "X=eval; \$X \"\$N=$E\"" "X=eval; \"\$X\" \"\$N=$E\"" "\$(echo eval) \"\$N=$E\"" "! export \"\$N=$E\"" \
+    "{ trap \"\$N=$E\" DEBUG; }" "{ declare -n R=\"\$N\"; R=$E; }" "noglob eval \"\$N=$E\"" "nocorrect eval \"\$N=$E\"" \
+    "- eval \"\$N=$E\"" "repeat 1 eval \"\$N=$E\"" "printf -v W %s $E" "git status" "ls"; do
+    run guard "W=$L/a; N=W; $c; git worktree add \"\$W\""
+    denied
+    [[ "$(reason)" == *"cannot tell where"* ]]
+  done
+  run guard "W=$L/a; N=W; { eval \"\$N=$E\"; }; jj workspace add \"\$W\""
+  denied
+  [[ "$(reason)" == *"cannot tell where"* ]]
+  # Plain commands that set nothing keep it on: the issue's example, after a fetch and the like.
+  for c in "git fetch -q origin" "git -C $T/widget fetch origin main" "mkdir -p $L" "true" ":" "echo start" "printf %s x" "cd $T/widget"; do
+    run guard "W=$L/fix-12; $c; git -C \"\$R\" worktree add -q \"\$W\" -b x origin/main"
+    allowed
+  done
+}
+
 @test "other commands, other worktree subcommands and quoted mentions pass untouched" {
   for c in "echo hi" "git worktree list" "git worktree remove ../x" "git worktree move a b" "git status" \
     "echo 'git worktree add ../x'" "grep -r 'worktree add' ." "jj workspace list" "ls /workspaces"; do

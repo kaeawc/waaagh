@@ -11,10 +11,12 @@
 #   Allowed besides: a path built by "$(wt-root.sh path NAME)", and $TMPDIR. $NAME or ${NAME}
 #   (alone or before /...) is read as the literal an earlier `NAME=literal; ...` in the same command
 #   set it to (#700), when the command is a plain list (no subshell, pipe into it, compound, comment,
-#   here-document, backquote or arithmetic), NAME is not one the shell sets itself, nothing in between
-#   names it and nothing before can set a variable by another name (printf -v, read, export, trap,
-#   alias, a function ...). A path built from any other variable or substitution is denied: the hook cannot tell where
-#   it lands.
+#   here-document, substitution or arithmetic), NAME is not one the shell sets itself, nothing in
+#   between names it, and every other simple command in it is one the hook knows sets no variable:
+#   only assignments, true, :, mkdir, echo, printf (no -v), cd DIR, git [-C DIR] fetch, each with
+#   plain literal words, and the worktree command itself. Anything else (eval, a keyword, a
+#   redirection or $ before the command name ...) turns this off. A path built from any other
+#   variable or substitution is denied: the hook cannot tell where it lands.
 #   Temp dirs: $WAAAGH_LANE_TEMP (colon list), default /tmp:/private/tmp:/var/folders:$TMPDIR.
 #   Active on macOS (Spotlight's host) unless WAAAGH_WORKTREE_GUARD=off; =on makes it active
 #   everywhere. A payload without `worktree` or `workspace` followed by whitespace and, later, `add`
@@ -167,24 +169,36 @@ mentioned() {
   done
   return 1
 }
+# safe K: the simple command whose name is word K is one known to set no variable (#700): a plain,
+# unquoted name from a short list with plain literal words, or the worktree command analyze just
+# judged. Anything else (a keyword, a precommand modifier, a redirection or $ as the name, eval,
+# printf -v ...) is not: the list fails closed.
+safe() {
+  local k=$1 a
+  local -a args=("${words[@]:k+1}")
+  ((wqs[k] < 0)) || return 1
+  if [[ "$wt_cmd" == yes ]]; then case "${words[k]}" in git | jj) return 0 ;; esac; fi
+  for a in ${args[@]+"${args[@]}"}; do literal "$a" || return 1; done
+  case "${words[k]}" in
+    true | : | mkdir | echo) return 0 ;;
+    printf) [[ "${args[0]:-}" != -* ]] ;;
+    cd) ((${#args[@]} == 1)) ;;
+    git) [[ "${args[0]:-}" == fetch || ("${args[0]:-}" == -C && "${args[2]:-}" == fetch) ]] ;;
+    *) return 1 ;;
+  esac
+}
 # track SEP: what one simple command (words, wqs), ended by SEP, does to the known variables. Only
 # a command of nothing but assignments, run in this shell in sequence (after the start, ; & or a
-# newline, before ; && a newline or the end), records them.
+# newline, before ; && a newline or the end), records them; one that is not safe forgets them all.
 track() {
-  local sep=$1 k head="" all=yes seq=no
+  local sep=$1 k all=yes seq=no
   case "$prev_sep" in "" | ';' | '&' | nl) case "$sep" in ';' | '&&' | nl | end) seq=yes ;; esac ;; esac
   for ((k = 0; k < ${#words[@]}; k++)); do
     is_assign "$k" && continue
-    all=no; head=${words[k]}; break
+    all=no
+    safe "$k" || off
+    break
   done
-  case "$head" in
-    if | then | else | elif | fi | do | done | while | until | for | case | 'esac' | select | repeat | foreach | coproc | '{' | '}') straight=no ;;
-    # Each can set a variable by a computed name, run code later or elsewhere, or change how a
-    # later command runs: from here on nothing is known (#700).
-    eval | source | . | builtin | command | exec | enable | disable | typeset | declare | local | export | readonly | integer | float | private) off ;;
-    read | mapfile | readarray | getopts | let | unset | printf | print | vared | wait | zparseopts | zstyle | strftime | sysread | zformat | zstat | getln | zle) off ;;
-    trap | alias | unalias | function | set | setopt | unsetopt | shopt | emulate | autoload | zmodload | fc | r | test | '[' | '[[') off ;;
-  esac
   for ((k = 0; k < ${#words[@]}; k++)); do
     case "${words[k]}" in
       *IFS* | *'['* | *']'* | command_not_found_handl* | precmd* | preexec* | chpwd* | periodic* | zshexit* | TRAP*) off ;;
@@ -254,6 +268,7 @@ analyze() {
         esac
       done
       [[ "${1:-}" == worktree && "${2:-}" == add ]] || return 0
+      wt_cmd=yes
       shift 2
       while (($#)); do
         case "$1" in
@@ -275,6 +290,7 @@ analyze() {
         esac
       done
       [[ "${1:-}" == workspace && "${2:-}" == add ]] || return 0
+      wt_cmd=yes
       shift 2
       while (($#)); do
         case "$1" in
@@ -295,10 +311,10 @@ analyze() {
 # quoted or escaped, becomes $\ so it is never read as $NAME either), separators ; & | ( ) and
 # newlines end a command. Expansions are not performed. wqs[k] is where word k's first quote or
 # escape starts (-1: none), so a quoted "NAME=..." is not taken for an assignment.
-words=() wqs=() w="" inword=no i=0 n=${#cmd} q="" qstart=-1
+wt_cmd=no words=() wqs=() w="" inword=no i=0 n=${#cmd} q="" qstart=-1
 # What the splitter does not model hides where an assignment runs: trust none (#700).
-# $(( )) and $[ ] can assign by a computed name (#700).
-case "$cmd" in *'#'* | *'<<'* | *'`'* | *"\$'"* | *'$(('* | *'$['*) straight=no ;; esac
+# $(( )) and $[ ] can assign by a computed name, and $( ), <( ) and >( ) run commands (#700).
+case "$cmd" in *'#'* | *'<<'* | *'`'* | *"\$'"* | *'$('* | *'<('* | *'>('* | *'$['*) straight=no ;; esac
 rest=$cmd
 while [[ "$straight" == yes && "$rest" == *'${'* ]]; do
   rest=${rest#*'${'}
@@ -308,6 +324,7 @@ flush_word() { if [[ "$inword" == yes ]]; then words+=("$w"); wqs+=("$qstart"); 
 flush_cmd() {
   flush_word
   if ((${#words[@]})); then
+    wt_cmd=no
     analyze "${words[@]}"
     track "$1"
   fi
