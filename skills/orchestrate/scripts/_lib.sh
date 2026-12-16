@@ -409,11 +409,14 @@ _orch_git_net_env() {
   done
   ((c == 0)) || export GIT_CONFIG_COUNT=$c
 }
-# _orch_url_slug_into VAR URL: VAR=OWNER/REPO of a github.com remote URL (https with or without
-# credentials, ssh:// with or without a port, scp-like git@), a trailing / or .git dropped; else "".
+# _orch_url_slug_into VAR URL: VAR=OWNER/REPO of a github.com or $GH_HOST (GitHub Enterprise) remote
+# URL (https with or without credentials, ssh:// with or without a port, scp-like user@ such as
+# git@ or a certificate's org-N@), a trailing / or .git dropped; else "".
 _orch_url_slug_into() {
-  local _orch_u=${2%/} _orch_s="" _orch_re='^(https://([^@/]*@)?|ssh://([^@/]*@)?|git@)?github\.com(:[0-9]+)?[:/]([^/]+)/([^/]+)$'
-  if [[ "$_orch_u" =~ $_orch_re ]]; then _orch_s="${BASH_REMATCH[5]}/${BASH_REMATCH[6]}"; _orch_s=${_orch_s%.git}; fi
+  local _orch_u=${2%/} _orch_s="" _orch_h='github\.com' _orch_re
+  [[ -z "${GH_HOST:-}" || "$GH_HOST" =~ [^A-Za-z0-9.-] ]] || _orch_h+="|${GH_HOST//./\\.}"
+  _orch_re='^(https://([^@/]*@)?|ssh://([^@/]*@)?|[A-Za-z0-9._-]+@)?('"$_orch_h"')(:[0-9]+)?[:/]([^/]+)/([^/]+)$'
+  if [[ "$_orch_u" =~ $_orch_re ]]; then _orch_s="${BASH_REMATCH[6]}/${BASH_REMATCH[7]}"; _orch_s=${_orch_s%.git}; fi
   printf -v "$1" '%s' "$_orch_s"
 }
 

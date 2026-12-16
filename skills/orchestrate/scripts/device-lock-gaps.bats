@@ -127,7 +127,7 @@ wait_file() { local i; for ((i = 0; i < 100; i++)); do [ -s "$1" ] && return 0; 
   dl release --name b --path "$L"
   [ "$output" = "not held by b" ]
   dl release --token "$ta" --path "$L"
-  [ "$output" = released ]
+  [ "$output" = released ] || { echo "release said: $output"; false; }
   dl claim --name b --pid $$ --path "$L"
   [ "$status" -eq 0 ]
   before=$(cat "$L")
@@ -174,7 +174,7 @@ wait_file() { local i; for ((i = 0; i < 100; i++)); do [ -s "$1" ] && return 0; 
   # A live pid whose start time differs (PID reuse) is no holder.
   mkdir "$L.guard"; echo $$ >"$L.guard/pid"; echo "Mon Jan 1 00:00:00 1990" >"$L.guard/start"
   dl release --name a --path "$L"
-  [ "$output" = released ]
+  [ "$output" = released ] || { echo "release said: $output"; false; }
   [ ! -e "$L.guard" ]
 }
 
@@ -220,7 +220,7 @@ EOF
   run flock_free "$L.flock"
   [ "$status" -eq 0 ]
   PATH="$BIN:$PATH" dl release --token "$tok" --path "$L"
-  [ "$output" = released ]
+  [ "$output" = released ] || { echo "release said: $output"; false; }
   run flock_free "$L.flock"
   [ "$status" -eq 0 ]
   [ -s "$BATS_TEST_TMPDIR/sleepers" ]
@@ -269,7 +269,7 @@ EOF
   # The host lock file holds only the marker older copies read (#563), not measure's claim.
   [ "$(sed -n 1p "$L")" = "0 9999999999 per-device-locks" ]
   dl release --name lane-a --path "$L"
-  [ "$output" = released ]
+  [ "$output" = released ] || { echo "release said: $output"; false; }
   [ ! -e "$L" ]
   dl claim --name measure --pid $$ --host --path "$L"
   [ "$status" -eq 0 ]
@@ -313,11 +313,11 @@ EOF
   dl check --token "$tb" --device emulator-5556 --path "$L"
   [ "$status" -eq 0 ]
   dl release --token "$tb" --path "$L"
-  [ "$output" = released ]
+  [ "$output" = released ] || { echo "release said: $output"; false; }
   dl status --path "$L"
   [ "$output" = "held name=lane-c pid=0 age=0 live=yes devices=emulator-5558" ]
   dl release --name lane-c --path "$L"
-  [ "$output" = released ]
+  [ "$output" = released ] || { echo "release said: $output"; false; }
   dl status --path "$L"
   [ "$output" = free ]
 }
@@ -356,12 +356,12 @@ old() { run "$BATS_TEST_TMPDIR/old/device-lock.sh" "$@"; }
   dl status --path "$L"
   [[ "$output" == "held name=lane1 pid=$$ age=0 live=yes devices=emulator-5554" ]]
   dl release --name lane1 --path "$L"
-  [ "$output" = released ]
+  [ "$output" = released ] || { echo "release said: $output"; false; }
   [ ! -e "$L" ]
   old claim --name old --pid $$ --device emulator-5554 --path "$L"
   [ "$status" -eq 0 ]
   old release --name old --path "$L"
-  [ "$output" = released ]
+  [ "$output" = released ] || { echo "release said: $output"; false; }
   old claim --name old --pid $$ --path "$L"
   [ "$status" -eq 0 ]
   # The reverse: the older copy's host claim refuses this copy's device claim.
@@ -557,7 +557,7 @@ old() { run "$BATS_TEST_TMPDIR/old/device-lock.sh" "$@"; }
   [ "$status" -eq 3 ]
   [ "$output" = "held by lane-a (pid $$, 0s) for the whole host" ]
   dl release --token "$t" --path "$L"
-  [ "$output" = released ]
+  [ "$output" = released ] || { echo "release said: $output"; false; }
   dl status --path "$L"
   [ "$output" = free ]
 }
@@ -606,7 +606,7 @@ repo_dir() {
   dl status --host
   [[ "$output" == "held name=measure pid=0 age="*" live=yes" ]]
   dl release --name measure
-  [ "$output" = released ]
+  [ "$output" = released ] || { echo "release said: $output"; false; }
   dl status --host
   [ "$output" = free ]
   # The other way: a device lock in repo B keeps a host claim made from repo A (or none) out.
@@ -656,7 +656,7 @@ repo_dir() {
   [[ "$output" == "held name=measure pid=0 age="*" live=yes" ]]
   [ -e "$ORCHESTRATE_STATE_DIR/o__a/device.lock" ]
   dl release --name measure --repo o/a
-  [ "$output" = released ]
+  [ "$output" = released ] || { echo "release said: $output"; false; }
   [ ! -e "$ORCHESTRATE_STATE_DIR/o__a/device.lock" ]
   old claim --name old --pid $$ --device emulator-5554 --repo o/a
   [ "$status" -eq 0 ]
@@ -694,7 +694,7 @@ pre626() {
   [ "$status" -eq 3 ]
   [ "$(tail -n 1 "$ORCHESTRATE_STATE_DIR/o__b/device.lock")" = copy=host-claim ]
   dl release --token "$tok"
-  [ "$output" = released ]
+  [ "$output" = released ] || { echo "release said: $output"; false; }
   [ ! -e "$ORCHESTRATE_STATE_DIR/o__a/device.lock" ]
   [ ! -e "$ORCHESTRATE_STATE_DIR/o__b/device.lock" ]
   run "$P/device-lock.sh" claim --name lane --pid $$ --device emulator-5554 --repo o/a
@@ -715,7 +715,7 @@ pre626() {
   dl where --path "$ORCHESTRATE_STATE_DIR/o__a/device.lock"
   [ "$output" = "path $ORCHESTRATE_STATE_DIR/o__a/device.lock"$'\n'"host $ORCHESTRATE_STATE_DIR/host-claim.lock" ]
   dl release --name measure --path "$ORCHESTRATE_STATE_DIR/device.lock"
-  [ "$output" = released ]
+  [ "$output" = released ] || { echo "release said: $output"; false; }
   [ ! -e "$ORCHESTRATE_STATE_DIR/host-claim.lock" ]
   [ ! -e "$ORCHESTRATE_STATE_DIR/o__a/device.lock" ]
 }
@@ -788,7 +788,7 @@ race_stubs() {
   mkdir "$C.guard"
   printf '%s\n' "$$" >"$C.guard/pid"
   PATH="$BATS_TEST_TMPDIR/bin:$PATH" dl release --token "$tok"
-  [ "$output" = released ]
+  [ "$output" = released ] || { echo "release said: $output"; false; }
   wait_file "$RACE_DIR/done"
   [ "$(sed -n 2p "$B")" = "token=newtok start=" ]
   [ -e "$C" ]
@@ -814,7 +814,7 @@ race_stubs() {
   race_stubs
   export RACE_B="$B" RACE_ON=swap
   PATH="$BATS_TEST_TMPDIR/bin:$PATH" dl release --token "$tok"
-  [ "$output" = released ]
+  [ "$output" = released ] || { echo "release said: $output"; false; }
   [ -d "$RACE_DIR/seen" ]
   [ "$(cat "$B.guard/pid")" = "$$" ]
   [ ! -e "$B.guard/start" ]
