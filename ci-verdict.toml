@@ -20,6 +20,7 @@ nothing = [
     "_typos.toml",
     "bazel/**",
     "docs/**",
+    "mek/**",
     "scripts/template/**",
 ]
 
